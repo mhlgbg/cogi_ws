@@ -39,6 +39,7 @@ import AssessmentRandomQuestionModal from '../components/AssessmentRandomQuestio
 import AssessmentSectionEditorModal from '../components/AssessmentSectionEditorModal'
 import AssessmentValidationSummary from '../components/AssessmentValidationSummary'
 import AssessmentVersionEditorModal from '../components/AssessmentVersionEditorModal'
+import ExamQualityModal from '../../exam-management/components/ExamQualityModal'
 import {
   addAssessmentQuestion,
   cloneAssessmentVersion,
@@ -61,6 +62,7 @@ import {
   updateAssessmentSection,
   updateAssessmentVersion,
   validateAssessmentVersion,
+  checkAssessmentVersionQuality,
 } from '../services/assessmentService'
 import {
   computeSectionKnowledgeDifficultyStats,
@@ -365,6 +367,9 @@ export default function AssessmentDetailPage() {
   const [previewQuestionDirty, setPreviewQuestionDirty] = useState(false)
   const [pendingPreviewAnchorId, setPendingPreviewAnchorId] = useState('')
   const [previewScrollRestoreContext, setPreviewScrollRestoreContext] = useState(null)
+  const [showQualityModal, setShowQualityModal] = useState(false)
+  const [qualityReport, setQualityReport] = useState(null)
+  const [qualityLoading, setQualityLoading] = useState(false)
 
   const requestedTab = String(searchParams.get('tab') || '').trim()
   const selectedVersionId = String(searchParams.get('version') || '').trim()
@@ -556,6 +561,56 @@ export default function AssessmentDetailPage() {
     } finally {
       setValidationLoading(false)
     }
+  }
+
+  async function runQualityCheck(versionId = getEntityId(currentVersionSummary)) {
+    if (!versionId) return
+    setQualityLoading(true)
+    setQualityReport(null)
+    setShowQualityModal(true)
+    try {
+      const report = await checkAssessmentVersionQuality(versionId)
+      setQualityReport(report)
+    } catch (requestError) {
+      setQualityReport({
+        canUseForExam: false,
+        errorCount: 1,
+        warningCount: 0,
+        totalSections: 0,
+        totalQuestions: 0,
+        totalPoints: 0,
+        errors: [{
+          severity: 'error',
+          code: 'QUALITY_CHECK_FAILED',
+          message: getApiMessage(requestError, 'Không kiểm tra được chất lượng đề'),
+        }],
+        warnings: [],
+      })
+    } finally {
+      setQualityLoading(false)
+    }
+  }
+
+  function handleEditQualityQuestion(issue) {
+    const sections = Array.isArray(versionDetail?.sections) ? versionDetail.sections : []
+    for (const section of sections) {
+      const placements = Array.isArray(section?.assessmentQuestions)
+        ? section.assessmentQuestions
+        : (Array.isArray(section?.questions) ? section.questions : [])
+      const placement = placements.find((item) =>
+        String(issue?.questionId || '') === String(item?.id || item?.documentId || '')
+        || String(issue?.questionDocumentId || '') === String(item?.documentId || '')
+      )
+      if (!placement) continue
+      setShowQualityModal(false)
+      setActiveTab('preview')
+      void handleEditPreviewQuestion({
+        section,
+        question: placement?.question || placement,
+      })
+      return
+    }
+    setError('Không tìm thấy câu hỏi trong phiên bản đang xem')
   }
 
   async function handleAssessmentSubmit(payload) {
@@ -991,6 +1046,7 @@ export default function AssessmentDetailPage() {
                     </CDropdownMenu>
                   </CDropdown>
                   <CButton color='info' variant='outline' onClick={() => navigate(`/assessment-runner/start/${getEntityId(currentVersionSummary)}`)} disabled={!currentVersionCanTest} title={currentVersionCanTest ? 'Chạy thử phiên bản hiện tại bằng Assessment Runner. Dữ liệu thử không tính vào kết quả thật.' : 'Chưa có phiên bản hợp lệ để làm thử.'}>Làm thử</CButton>
+                  <CButton color='warning' variant='outline' onClick={() => runQualityCheck(getEntityId(currentVersionSummary))} disabled={!currentVersionSummary}>Kiểm tra đề</CButton>
                   <CButton color='success' variant='outline' onClick={handlePublishVersion} disabled={!currentVersionIsDraft || savingVersion || !versionDetail}>Publish</CButton>
                   <CButton color='warning' variant='outline' onClick={handleRetireVersion} disabled={savingVersion || !versionDetail}>Retire</CButton>
                   <CButton color='danger' variant='outline' onClick={handleDeleteVersion} disabled={!currentVersionIsDraft || savingVersion || !currentVersionSummary}>Xóa version</CButton>
@@ -1145,6 +1201,13 @@ export default function AssessmentDetailPage() {
       ) : null}
 
       <AssessmentEditorModal visible={showAssessmentEditor} saving={savingAssessment} assessment={assessment} subjects={subjects} onClose={() => { if (!savingAssessment) setShowAssessmentEditor(false) }} onSubmit={handleAssessmentSubmit} />
+      <ExamQualityModal
+        visible={showQualityModal}
+        report={qualityReport}
+        loading={qualityLoading}
+        onClose={() => setShowQualityModal(false)}
+        onEditQuestion={handleEditQualityQuestion}
+      />
       <AssessmentVersionEditorModal visible={showVersionEditor} saving={savingVersion} mode={versionEditorMode} cloneMode={versionCloneMode} assessment={assessment} version={versionEditorValue} onClose={() => { if (!savingVersion) { setShowVersionEditor(false); setVersionEditorValue(null) } }} onSubmit={handleVersionSubmit} />
       <AssessmentSectionEditorModal visible={showSectionEditor} saving={savingSection} section={editingSection} versionId={getEntityId(versionDetail || currentVersionSummary)} skills={skills} stimuli={sectionStimuli} assessmentQuestions={editingSection?.assessmentQuestions || []} onClose={() => { if (!savingSection) { setShowSectionEditor(false); setEditingSection(null) } }} onSubmit={handleSectionSubmit} />
       <AssessmentQuestionPickerModal visible={showQuestionPicker} section={pickerSection} assessmentSubject={assessment?.subject || null} bootstrap={bootstrap} saving={savingQuestion} onClose={() => { if (!savingQuestion) { setShowQuestionPicker(false); setPickerSection(null) } }} onAdd={handleAddQuestions} />

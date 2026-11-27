@@ -11,6 +11,7 @@ import LearnerExamListPage from '../pages/LearnerExamListPage'
 import LearnerExamRegisterProfilePlaceholderPage from '../pages/LearnerExamRegisterProfilePlaceholderPage'
 import LearnerExamRegistrationPage from '../pages/LearnerExamRegistrationPage'
 import LearnerExamRegistrationDetailPage from '../pages/LearnerExamRegistrationDetailPage'
+import LearnerExamSessionsPage from '../pages/LearnerExamSessionsPage'
 
 const DETAIL_FEATURE_KEYS = ['exam-round.manage', 'exam-round.approve']
 const LEARNER_FEATURE_KEY = 'exam-registration.self'
@@ -69,6 +70,12 @@ const examManagementRoutes = [
     title: 'Đăng ký dự thi',
     featureKey: LEARNER_FEATURE_KEY,
     component: LearnerExamListPage,
+  },
+  {
+    path: '/learner/exam-sessions',
+    title: 'Các phiên thi của tôi',
+    featureKey: 'exam-registration.self',
+    component: LearnerExamSessionsPage,
   },
   {
     path: '/learner/exams/:id',

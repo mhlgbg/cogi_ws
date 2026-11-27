@@ -11,6 +11,7 @@ import {
   CFormInput,
   CFormLabel,
   CFormSelect,
+  CFormTextarea,
   CNav,
   CNavItem,
   CNavLink,
@@ -32,6 +33,7 @@ import {
 import SessionExamFormModal from '../components/SessionExamFormModal'
 import ApplySessionExamFormsModal from '../components/ApplySessionExamFormsModal'
 import AssessmentSessionCandidateImportModal from '../components/AssessmentSessionCandidateImportModal'
+import ExamQualityModal from '../components/ExamQualityModal'
 import { getAssessments, getAssessmentVersions } from '../../assessments/services/assessmentService'
 import {
   addSessionCandidateManual,
@@ -47,6 +49,14 @@ import {
   lookupSessionCandidateLearner,
   previewApplySessionExamForms,
   removeSessionCandidate,
+  checkSessionExamFormQuality,
+  checkAssessmentSessionFinalization,
+  finalizeAssessmentSessionPreparation,
+  openExamPrecheck,
+  openAssessmentSessionExam,
+  closeAssessmentSessionExam,
+  getAssessmentSessionMonitoring,
+  grantAssessmentSessionRetry,
 } from '../services/examSessionApi'
 
 function normalizeRows(result) {
@@ -136,6 +146,24 @@ export default function AssessmentSessionDetailPage() {
   const [applyFormsConfirmResult, setApplyFormsConfirmResult] = useState(null)
   const [applyFormsModalKey, setApplyFormsModalKey] = useState(0)
   const [activeTab, setActiveTab] = useState('overview')
+  const [showQualityModal, setShowQualityModal] = useState(false)
+  const [qualityReport, setQualityReport] = useState(null)
+  const [qualityLoading, setQualityLoading] = useState(false)
+  const [showFinalizationModal, setShowFinalizationModal] = useState(false)
+  const [finalizationCheck, setFinalizationCheck] = useState(null)
+  const [checkingFinalization, setCheckingFinalization] = useState(false)
+  const [finalizingPreparation, setFinalizingPreparation] = useState(false)
+  const [openPrecheck, setOpenPrecheck] = useState(null)
+  const [checkingOpen, setCheckingOpen] = useState(false)
+  const [changingOpenStatus, setChangingOpenStatus] = useState(false)
+  const [showOpenConfirm, setShowOpenConfirm] = useState(false)
+  const [successNotice, setSuccessNotice] = useState('')
+  const [monitoring, setMonitoring] = useState(null)
+  const [loadingMonitoring, setLoadingMonitoring] = useState(false)
+  const [retryCandidate, setRetryCandidate] = useState(null)
+  const [retryReason, setRetryReason] = useState('')
+  const [grantingRetry, setGrantingRetry] = useState(false)
+  const [historyCandidate, setHistoryCandidate] = useState(null)
 
   async function loadSession() {
     setLoading(true)
@@ -143,6 +171,7 @@ export default function AssessmentSessionDetailPage() {
     try {
       const result = await getAssessmentSession(sessionId)
       setRow(result)
+      return result
     } catch (err) {
       setError(err?.response?.data?.error?.message || 'Không tải được phiên thi')
     } finally {
@@ -189,6 +218,40 @@ export default function AssessmentSessionDetailPage() {
     }
   }
 
+  async function loadMonitoring() {
+    if (!sessionId) return
+    setLoadingMonitoring(true)
+    try {
+      const result = await getAssessmentSessionMonitoring(sessionId)
+      setMonitoring(result)
+    } catch (err) {
+      setMonitoring(null)
+      setError(err?.response?.data?.error?.message || 'Không tải được dữ liệu theo dõi thi')
+    } finally {
+      setLoadingMonitoring(false)
+    }
+  }
+
+  async function handleGrantRetry() {
+    if (!retryCandidate || !retryReason.trim()) return
+    setGrantingRetry(true)
+    setError('')
+    try {
+      await grantAssessmentSessionRetry(sessionId, {
+        candidateId: retryCandidate.candidateId,
+        reason: retryReason.trim(),
+      })
+      setRetryCandidate(null)
+      setRetryReason('')
+      setSuccessNotice('Đã cấp lượt thi chính thức mới.')
+      await loadMonitoring()
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || 'Không thể cấp lượt thi lại')
+    } finally {
+      setGrantingRetry(false)
+    }
+  }
+
   useEffect(() => {
     if (sessionId) {
       loadSession()
@@ -196,6 +259,10 @@ export default function AssessmentSessionDetailPage() {
       loadCandidates({ page: 1, pageSize: 20, keyword: '' })
     }
   }, [sessionId])
+
+  useEffect(() => {
+    if (activeTab === 'monitoring' && sessionId) loadMonitoring()
+  }, [activeTab, sessionId])
 
   useEffect(() => {
     async function loadAssessmentOptions() {
@@ -299,6 +366,31 @@ export default function AssessmentSessionDetailPage() {
     }
   }
 
+  async function handleCheckExamFormQuality(formId) {
+    if (!formId) return
+    setQualityLoading(true)
+    setQualityReport(null)
+    setShowQualityModal(true)
+    try {
+      const report = await checkSessionExamFormQuality(formId)
+      setQualityReport(report)
+    } catch (err) {
+      setQualityReport({
+        canUseForExam: false,
+        errorCount: 1,
+        warningCount: 0,
+        errors: [{
+          severity: 'error',
+          code: 'QUALITY_CHECK_FAILED',
+          message: err?.response?.data?.error?.message || 'Không kiểm tra được chất lượng đề',
+        }],
+        warnings: [],
+      })
+    } finally {
+      setQualityLoading(false)
+    }
+  }
+
   async function handleCheckExamForms() {
     if (!sessionId) return
     setCheckingForms(true)
@@ -337,6 +429,98 @@ export default function AssessmentSessionDetailPage() {
       setError(err?.response?.data?.error?.message || 'Không chốt được bộ đề')
     } finally {
       setFinalizingForms(false)
+    }
+  }
+
+  async function handleOpenFinalizationModal() {
+    if (!sessionId) return
+    setCheckingFinalization(true)
+    setError('')
+    try {
+      const result = await checkAssessmentSessionFinalization(sessionId)
+      setFinalizationCheck(result)
+      setShowFinalizationModal(true)
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || 'Không kiểm tra được điều kiện chốt phiên')
+    } finally {
+      setCheckingFinalization(false)
+    }
+  }
+
+  async function handleFinalizePreparation() {
+    if (!sessionId) return
+    setFinalizingPreparation(true)
+    setError('')
+    try {
+      const result = await finalizeAssessmentSessionPreparation(sessionId)
+      const current = result?.sessions?.[0]
+      if (current?.status === 'failed') {
+        setError(current.errors?.join('; ') || 'Không chốt được phiên thi')
+        return
+      }
+      setShowFinalizationModal(false)
+      await Promise.all([loadSession(), loadForms(), loadCandidates({ page: 1 })])
+      setFinalizationCheck(null)
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || 'Không chốt được phiên thi')
+    } finally {
+      setFinalizingPreparation(false)
+    }
+  }
+
+  async function handleCheckOpenExam() {
+    if (!sessionId) return
+    setCheckingOpen(true)
+    setError('')
+    try {
+      const result = await openExamPrecheck(sessionId)
+      setOpenPrecheck(result?.sessions?.[0] || result || null)
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || 'Không kiểm tra được điều kiện mở thi')
+    } finally {
+      setCheckingOpen(false)
+    }
+  }
+
+  async function handleOpenExam() {
+    if (!sessionId) return
+    setChangingOpenStatus(true)
+    setError('')
+    setSuccessNotice('')
+    try {
+      const result = await openAssessmentSessionExam(sessionId)
+      const failedSession = (result?.sessions || []).find((item) => item.status === 'failed')
+      if (failedSession) {
+        throw new Error((failedSession.errors || ['Không thể mở thi'])[0])
+      }
+      const reloaded = await loadSession()
+      if (String(reloaded?.settings?.examAccessStatus || '').toLowerCase() !== 'open') {
+        throw new Error('Backend chưa xác nhận trạng thái mở thi')
+      }
+      setOpenPrecheck(null)
+      setSuccessNotice('Đã mở thi chính thức.')
+      return true
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || err?.message || 'Không mở được thi')
+      return false
+    } finally {
+      setChangingOpenStatus(false)
+    }
+  }
+
+  async function handleCloseExam() {
+    if (!sessionId) return
+    if (!window.confirm('Đóng tiếp nhận lượt thi mới? Các bài đang làm vẫn giữ nguyên theo deadline hiện có.')) return
+    setChangingOpenStatus(true)
+    setError('')
+    try {
+      await closeAssessmentSessionExam(sessionId)
+      await loadSession()
+      setOpenPrecheck(null)
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || 'Không đóng được thi')
+    } finally {
+      setChangingOpenStatus(false)
     }
   }
 
@@ -477,10 +661,43 @@ export default function AssessmentSessionDetailPage() {
           </CCardHeader>
           <CCardBody>
             {error ? <CAlert color='danger'>{error}</CAlert> : null}
+            {successNotice ? <CAlert color='success'>{successNotice}</CAlert> : null}
 
             <div className='d-flex align-items-center gap-2 mb-3 flex-wrap'>
               <h4 className='mb-0'>{row.name}</h4>
               <CBadge color={row.status === 'ready' ? 'success' : row.status === 'draft' ? 'secondary' : 'warning'}>{formatStatusLabel(row.status)}</CBadge>
+              {String(row?.settings?.examMode || '').toLowerCase() === 'official' ? (
+                <CBadge color={row?.settings?.examAccessStatus === 'open' ? 'success' : row?.settings?.examAccessStatus === 'closed' ? 'dark' : 'secondary'}>
+                  {row?.settings?.examAccessStatus === 'open' ? 'Đã mở thi' : row?.settings?.examAccessStatus === 'closed' ? 'Đã đóng thi' : 'Chưa mở thi'}
+                </CBadge>
+              ) : null}
+              {row.status === 'draft' ? (
+                <CButton size='sm' color='success' onClick={handleOpenFinalizationModal} disabled={checkingFinalization}>
+                  {checkingFinalization ? 'Đang kiểm tra...' : 'Kiểm tra và chốt phiên'}
+                </CButton>
+              ) : null}
+              {String(row?.settings?.examMode || '').toLowerCase() === 'official' ? (
+                <CButton size='sm' color='secondary' variant='outline' onClick={handleCheckOpenExam} disabled={checkingOpen || changingOpenStatus}>
+                  {checkingOpen ? 'Đang kiểm tra...' : 'Kiểm tra điều kiện mở thi'}
+                </CButton>
+              ) : null}
+              {String(row?.settings?.examMode || '').toLowerCase() === 'official'
+                && row.status === 'ready'
+                && row?.settings?.examAccessStatus !== 'open'
+                && row?.settings?.examAccessStatus !== 'closed' ? (
+                <CButton size='sm' color='success' onClick={async () => {
+                  await handleCheckOpenExam()
+                  setShowOpenConfirm(true)
+                }} disabled={changingOpenStatus}>
+                  {changingOpenStatus ? 'Đang mở...' : 'Mở thi'}
+                </CButton>
+              ) : null}
+              {String(row?.settings?.examMode || '').toLowerCase() === 'official'
+                && row?.settings?.examAccessStatus === 'open' ? (
+                <CButton size='sm' color='danger' variant='outline' onClick={handleCloseExam} disabled={changingOpenStatus}>
+                  {changingOpenStatus ? 'Đang đóng...' : 'Đóng tiếp nhận'}
+                </CButton>
+              ) : null}
             </div>
 
             <CNav variant='tabs' className='mb-3'>
@@ -657,11 +874,15 @@ export default function AssessmentSessionDetailPage() {
                             <CTableDataCell>{version.durationMinutes || 0} phút</CTableDataCell>
                             <CTableDataCell><CBadge color={formStatus === 'locked' ? 'success' : 'secondary'}>{formStatus === 'locked' ? 'Đã chốt' : 'Nháp'}</CBadge></CTableDataCell>
                             <CTableDataCell>
-                              {row.status === 'draft' ? (
-                                <CButton size='sm' color='danger' variant='outline' onClick={() => handleRemoveExamForm(item.id || item.documentId)}>Gỡ</CButton>
-                              ) : (
-                                <span className='text-body-secondary'>Khóa</span>
-                              )}
+                              <div className='d-flex gap-2'>
+                                <CButton size='sm' variant='outline' color='secondary' onClick={() => setHistoryCandidate(item)}>Xem lịch sử</CButton>
+                                <CButton size='sm' color='info' variant='outline' onClick={() => handleCheckExamFormQuality(item.id || item.documentId)}>Kiểm tra đề</CButton>
+                                {row.status === 'draft' ? (
+                                  <CButton size='sm' color='danger' variant='outline' onClick={() => handleRemoveExamForm(item.id || item.documentId)}>Gỡ</CButton>
+                                ) : (
+                                  <span className='text-body-secondary'>Khóa</span>
+                                )}
+                              </div>
                             </CTableDataCell>
                           </CTableRow>
                         )
@@ -786,7 +1007,80 @@ export default function AssessmentSessionDetailPage() {
               </CTabPane>
 
               <CTabPane visible={activeTab === 'monitoring'}>
-                <CAlert color='secondary'>Theo dõi thi sẽ được triển khai ở bước sau.</CAlert>
+                {loadingMonitoring ? <CAlert color='secondary'>Đang tải dữ liệu theo dõi...</CAlert> : null}
+                {!loadingMonitoring && monitoring ? (
+                  <>
+                    <CRow className='g-2 mb-3'>
+                      {[
+                        ['Tổng Candidate', monitoring.counts?.totalCandidates || 0],
+                        ['Chưa bắt đầu', monitoring.counts?.notStarted || 0],
+                        ['Đang làm bài', monitoring.counts?.inProgress || 0],
+                        ['Đã nộp', monitoring.counts?.submitted || 0],
+                        ['Hết giờ', monitoring.counts?.expired || 0],
+                        ['Cần xử lý', monitoring.counts?.needsAction || 0],
+                      ].map(([label, value]) => (
+                        <CCol md={2} key={label}>
+                          <div className='border rounded p-3 h-100'>
+                            <div className='small text-body-secondary'>{label}</div>
+                            <div className='fs-5 fw-semibold'>{value}</div>
+                          </div>
+                        </CCol>
+                      ))}
+                    </CRow>
+                    <CTable responsive hover>
+                      <CTableHead>
+                        <CTableRow>
+                          <CTableHeaderCell>Mã học viên</CTableHeaderCell>
+                          <CTableHeaderCell>Họ tên</CTableHeaderCell>
+                          <CTableHeaderCell>Tham gia</CTableHeaderCell>
+                          <CTableHeaderCell>Số Attempt</CTableHeaderCell>
+                          <CTableHeaderCell>Bắt đầu</CTableHeaderCell>
+                          <CTableHeaderCell>Deadline</CTableHeaderCell>
+                          <CTableHeaderCell>Đã trả lời</CTableHeaderCell>
+                          <CTableHeaderCell>Trạng thái</CTableHeaderCell>
+                          <CTableHeaderCell>Thao tác</CTableHeaderCell>
+                        </CTableRow>
+                      </CTableHead>
+                      <CTableBody>
+                        {(monitoring.rows || []).map((item) => (
+                          <CTableRow key={item.candidateId}>
+                            <CTableDataCell>{item.studentCode || '—'}</CTableDataCell>
+                            <CTableDataCell>{item.fullName || '—'}</CTableDataCell>
+                            <CTableDataCell>{item.enrollmentStatus === 'enrolled' ? 'Đã ghi danh' : item.enrollmentStatus}</CTableDataCell>
+                            <CTableDataCell>{item.attemptCount}</CTableDataCell>
+                            <CTableDataCell>{item.startedAt ? new Date(item.startedAt).toLocaleString('vi-VN') : '—'}</CTableDataCell>
+                            <CTableDataCell>{item.deadlineAt ? new Date(item.deadlineAt).toLocaleString('vi-VN') : '—'}</CTableDataCell>
+                            <CTableDataCell>{item.answerCount}{item.totalQuestions ? `/${item.totalQuestions}` : ''}</CTableDataCell>
+                            <CTableDataCell>
+                              <CBadge color={
+                                item.displayStatus === 'submitted' ? 'success'
+                                  : item.displayStatus === 'expired' ? 'warning'
+                                    : item.displayStatus === 'in_progress' ? 'primary'
+                                      : 'secondary'
+                              }>
+                                {item.displayStatus === 'submitted' ? 'Đã nộp'
+                                  : item.displayStatus === 'expired' ? 'Hết thời gian'
+                                    : item.displayStatus === 'in_progress' ? 'Đang làm bài'
+                                      : item.displayStatus === 'cancelled' ? 'Đã hủy'
+                                        : 'Chưa bắt đầu'}
+                              </CBadge>
+                            </CTableDataCell>
+                            <CTableDataCell>
+                              <div className='d-flex gap-2'>
+                                {item.needsAction ? (
+                                  <CButton size='sm' color='warning' variant='outline' onClick={() => {
+                                    setRetryCandidate(item)
+                                    setRetryReason('')
+                                  }}>Cho phép lượt thi mới</CButton>
+                                ) : null}
+                              </div>
+                            </CTableDataCell>
+                          </CTableRow>
+                        ))}
+                      </CTableBody>
+                    </CTable>
+                  </>
+                ) : null}
               </CTabPane>
 
               <CTabPane visible={activeTab === 'results'}>
@@ -800,6 +1094,14 @@ export default function AssessmentSessionDetailPage() {
           </CCardBody>
         </CCard>
       </CCol>
+
+      <ExamQualityModal
+        visible={showQualityModal}
+        report={qualityReport}
+        loading={qualityLoading}
+        onClose={() => setShowQualityModal(false)}
+        onEditQuestion={() => setError('Chức năng sửa câu hỏi đã có tại Assessment Detail/Question Bank.')}
+      />
 
       <SessionExamFormModal
         visible={showExamFormModal}
@@ -837,6 +1139,113 @@ export default function AssessmentSessionDetailPage() {
         onPreview={handlePreviewApplyForms}
         onConfirm={handleConfirmApplyForms}
       />
+
+      <CModal visible={Boolean(historyCandidate)} onClose={() => setHistoryCandidate(null)} size='lg' alignment='center'>
+        <CModalHeader><CModalTitle>Lịch sử Attempt</CModalTitle></CModalHeader>
+        <CModalBody>
+          {historyCandidate ? (
+            <>
+              <div><strong>Thí sinh:</strong> {historyCandidate.studentCode} - {historyCandidate.fullName}</div>
+              <div><strong>Phiên:</strong> {row?.code}</div>
+              <div><strong>Số Attempt:</strong> {historyCandidate.attemptCount}</div>
+              {historyCandidate.latestAttempt ? (
+                <div className='mt-2'>
+                  <div><strong>Attempt gần nhất:</strong> {historyCandidate.latestAttempt.documentId || historyCandidate.latestAttempt.id}</div>
+                  <div><strong>Trạng thái:</strong> {historyCandidate.displayStatus}</div>
+                  <div><strong>Chế độ lưu:</strong> {historyCandidate.latestAttempt.examMode || 'Không có metadata cũ'}</div>
+                </div>
+              ) : <CAlert color='secondary' className='mt-2 mb-0'>Chưa có Attempt.</CAlert>}
+            </>
+          ) : null}
+        </CModalBody>
+        <CModalFooter>
+          <CButton color='secondary' variant='outline' onClick={() => setHistoryCandidate(null)}>Đóng</CButton>
+        </CModalFooter>
+      </CModal>
+
+      <CModal visible={Boolean(retryCandidate)} backdrop='static' onClose={() => !grantingRetry && setRetryCandidate(null)} size='lg' alignment='center'>
+        <CModalHeader><CModalTitle>Xác nhận cấp lượt thi mới</CModalTitle></CModalHeader>
+        <CModalBody>
+          {retryCandidate ? (
+            <div className='d-flex flex-column gap-2'>
+              <div><strong>Thí sinh:</strong> {retryCandidate.studentCode} - {retryCandidate.fullName}</div>
+              <div><strong>Phiên:</strong> {row?.code} - {row?.name}</div>
+              <div><strong>Attempt hiện tại:</strong> {retryCandidate.latestAttempt?.documentId || retryCandidate.latestAttempt?.id || '—'}</div>
+              <CFormLabel htmlFor='retryReason'>Lý do cấp lại</CFormLabel>
+              <CFormTextarea id='retryReason' rows={3} value={retryReason} onChange={(event) => setRetryReason(event.target.value)} />
+              <CAlert color='warning'>Thao tác giữ nguyên toàn bộ Attempt cũ và không đổi đề phân phối. Lượt mới chỉ được Learner bắt đầu sau khi cán bộ xác nhận.</CAlert>
+            </div>
+          ) : null}
+        </CModalBody>
+        <CModalFooter>
+          <CButton color='secondary' variant='outline' disabled={grantingRetry} onClick={() => setRetryCandidate(null)}>Hủy</CButton>
+          <CButton color='warning' disabled={grantingRetry || retryReason.trim().length < 3} onClick={handleGrantRetry}>
+            {grantingRetry ? 'Đang cấp...' : 'Cấp lượt thi mới'}
+          </CButton>
+        </CModalFooter>
+      </CModal>
+
+      <CModal visible={showOpenConfirm} backdrop='static' onClose={() => !changingOpenStatus && setShowOpenConfirm(false)} size='lg' alignment='center'>
+        <CModalHeader><CModalTitle>Xác nhận mở thi chính thức</CModalTitle></CModalHeader>
+        <CModalBody>
+          <div className='d-flex flex-column gap-2'>
+            <div><strong>Phiên:</strong> {row.code} - {row.name}</div>
+            <div><strong>Thí sinh hợp lệ:</strong> {openPrecheck?.eligibleCandidates ?? 0}</div>
+            <div><strong>Assignment confirmed:</strong> {openPrecheck?.confirmedAssignments ?? 0}</div>
+            <div><strong>Đề đã khóa:</strong> {openPrecheck?.lockedExamForms ?? 0}</div>
+            {openPrecheck?.errors?.length ? (
+              <CAlert color='danger'>
+                <div className='fw-semibold mb-2'>Không thể mở thi</div>
+                <ul className='mb-0'>{openPrecheck.errors.map((item) => <li key={item}>{item}</li>)}</ul>
+              </CAlert>
+            ) : <CAlert color='success'>Phiên đủ điều kiện mở thi chính thức.</CAlert>}
+          </div>
+        </CModalBody>
+        <CModalFooter>
+          <CButton color='secondary' variant='outline' disabled={changingOpenStatus} onClick={() => setShowOpenConfirm(false)}>Hủy</CButton>
+          <CButton color='success' disabled={changingOpenStatus || openPrecheck?.canOpen !== true} onClick={async () => {
+            const succeeded = await handleOpenExam()
+            if (succeeded) setShowOpenConfirm(false)
+          }}>{changingOpenStatus ? 'Đang mở...' : 'Xác nhận mở thi'}</CButton>
+        </CModalFooter>
+      </CModal>
+
+      <CModal visible={showFinalizationModal} backdrop='static' onClose={() => !finalizingPreparation && setShowFinalizationModal(false)} size='lg' alignment='center'>
+        <CModalHeader><CModalTitle>Xác nhận chốt phiên thi</CModalTitle></CModalHeader>
+        <CModalBody>
+          {(() => {
+            const check = finalizationCheck?.sessions?.[0] || null
+            return (
+              <div className='d-flex flex-column gap-3'>
+                <div><strong>Mã phiên:</strong> {check?.sessionCode || row.code}</div>
+                <div><strong>Số đề sẽ khóa snapshot:</strong> {check?.examForms ?? 0}</div>
+                <div><strong>Thí sinh hợp lệ:</strong> {check?.eligibleCandidates ?? 0}</div>
+                <div><strong>Assignment đã phân phối:</strong> {check?.alreadyAssigned ?? 0}</div>
+                <div><strong>Assignment sẽ xác nhận:</strong> {check?.provisionalAssignments ?? 0}</div>
+                {check?.errors?.length ? (
+                  <CAlert color='danger'>
+                    <div className='fw-semibold mb-2'>Không thể chốt</div>
+                    <ul className='mb-0'>{check.errors.map((item) => <li key={item}>{item}</li>)}</ul>
+                  </CAlert>
+                ) : null}
+                {check?.warnings?.length ? (
+                  <CAlert color='warning'>
+                    <div className='fw-semibold mb-2'>Cảnh báo</div>
+                    <ul className='mb-0'>{check.warnings.map((item) => <li key={item}>{item}</li>)}</ul>
+                  </CAlert>
+                ) : null}
+                {check?.canFinalize ? <CAlert color='success'>Phiên đủ điều kiện chốt tổng thể.</CAlert> : null}
+              </div>
+            )
+          })()}
+        </CModalBody>
+        <CModalFooter>
+          <CButton color='secondary' variant='outline' disabled={finalizingPreparation} onClick={() => setShowFinalizationModal(false)}>Hủy</CButton>
+          <CButton color='success' disabled={finalizingPreparation || !finalizationCheck?.sessions?.[0]?.canFinalize} onClick={handleFinalizePreparation}>
+            {finalizingPreparation ? 'Đang chốt...' : 'Xác nhận chốt'}
+          </CButton>
+        </CModalFooter>
+      </CModal>
 
       <AssessmentSessionCandidateImportModal
         visible={showCandidateImportModal}

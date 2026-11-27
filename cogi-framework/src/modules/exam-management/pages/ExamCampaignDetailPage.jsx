@@ -25,6 +25,8 @@ import {
 import ExamCampaignFormModal, { formatDisplayDate, toCampaignFormValues } from '../components/ExamCampaignFormModal'
 import AssessmentSessionModal, { DEFAULT_SESSION_FORM, toIsoDateTime, toSessionFormValues } from '../components/AssessmentSessionModal'
 import AssessmentSessionCloneModal from '../components/AssessmentSessionCloneModal'
+import ExamDistributionTab from '../components/ExamDistributionTab'
+import SessionFinalizationTab from '../components/SessionFinalizationTab'
 import ExamSlotFormModal, { DEFAULT_SLOT_FORM, formatSlotDateTime, toIsoDateTime as toSlotIsoDateTime, toSlotFormValues } from '../components/ExamSlotFormModal'
 import { useFeature } from '../../../contexts/FeatureContext'
 import api from '../../../api/axios'
@@ -45,27 +47,6 @@ function normalizeRowList(result) {
   if (Array.isArray(result?.data)) return result.data
   if (Array.isArray(result?.results)) return result.results
   return []
-}
-
-function formatDateRange(startAt, endAt) {
-  const start = startAt ? new Date(startAt) : null
-  const end = endAt ? new Date(endAt) : null
-  if (!start && !end) return '—'
-  const fmt = (value) => {
-    if (!value || Number.isNaN(value.getTime())) return '—'
-    return value.toLocaleString('vi-VN', { dateStyle: 'short', timeStyle: 'short' })
-  }
-  return `${fmt(start)} → ${fmt(end)}`
-}
-
-function formatCampaignRange(startDate, endDate) {
-  const startText = formatDisplayDate(startDate)
-  const endText = formatDisplayDate(endDate)
-
-  if (startText === '—' && endText === '—') return '—'
-  if (startText === '—') return `Đến ${endText}`
-  if (endText === '—') return `Từ ${startText}`
-  return `${startText} - ${endText}`
 }
 
 function statusBadge(status) {
@@ -305,6 +286,12 @@ export default function ExamCampaignDetailPage() {
         roomCode: String(nextForm?.roomCode || '').trim() || null,
         roomName: String(nextForm?.roomName || '').trim() || null,
         roomCapacity: nextForm?.roomCapacity === '' || nextForm?.roomCapacity === null || nextForm?.roomCapacity === undefined ? null : Number(nextForm.roomCapacity),
+        settings: {
+          ...(sessionEditingId ? (sessions.find((item) => String(item.id || item.documentId) === String(sessionEditingId))?.settings || {}) : {}),
+          examMode: nextForm?.settings?.examMode
+            ? nextForm.settings.examMode
+            : nextForm?.examMode || 'official',
+        },
       }
 
       if (!payload.slot || !payload.subject || !payload.code || !payload.name) {
@@ -410,6 +397,8 @@ export default function ExamCampaignDetailPage() {
           <CButton color={activeTab === 'overview' ? 'primary' : 'light'} onClick={() => setActiveTab('overview')}>Tổng quan</CButton>
           {canViewSlots ? <CButton color={activeTab === 'slots' ? 'primary' : 'light'} onClick={() => setActiveTab('slots')}>Ca thi</CButton> : null}
           {canViewSessions ? <CButton color={activeTab === 'sessions' ? 'primary' : 'light'} onClick={() => setActiveTab('sessions')}>Phiên thi</CButton> : null}
+          {canManageCampaign ? <CButton color={activeTab === 'distribution' ? 'primary' : 'light'} onClick={() => setActiveTab('distribution')}>Phân phối đề</CButton> : null}
+          {canManageCampaign ? <CButton color={activeTab === 'finalization' ? 'primary' : 'light'} onClick={() => setActiveTab('finalization')}>Chốt phiên thi</CButton> : null}
         </div>
         <CTabContent>
           <CTabPane visible={activeTab === 'overview'}>
@@ -637,6 +626,29 @@ export default function ExamCampaignDetailPage() {
                   </CTable>
                 </CCardBody>
               </CCard>
+            </CTabPane>
+          ) : null}
+          {canManageCampaign ? (
+            <CTabPane visible={activeTab === 'distribution'}>
+              <ExamDistributionTab
+                campaignId={campaign?.documentId || campaignId}
+                sessions={sessions}
+                onOpenSession={(row) => navigate('/assessment-sessions/' + (row.documentId || row.id), {
+                  state: { returnTo: `/exam-campaigns/${campaignId}`, returnTab: 'distribution' },
+                })}
+              />
+            </CTabPane>
+          ) : null}
+          {canManageCampaign ? (
+            <CTabPane visible={activeTab === 'finalization'}>
+              <SessionFinalizationTab
+                campaignId={campaign?.documentId || campaignId}
+                sessions={sessions}
+                onRefreshSessions={loadSessions}
+                onOpenSession={(row) => navigate('/assessment-sessions/' + (row.documentId || row.id), {
+                  state: { returnTo: `/exam-campaigns/${campaignId}`, returnTab: 'finalization' },
+                })}
+              />
             </CTabPane>
           ) : null}
         </CTabContent>

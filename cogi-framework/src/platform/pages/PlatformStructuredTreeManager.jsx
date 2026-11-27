@@ -34,6 +34,7 @@ import {
   deleteStructuredNode,
   deleteStructuredNodeType,
   deleteStructuredTree,
+  exportStructuredTreeJson,
   getApiMessage,
   getStructuredImportBatches,
   getStructuredNodeTypes,
@@ -234,6 +235,7 @@ export default function PlatformStructuredTreeManager() {
   const [importPreview, setImportPreview] = useState(null)
   const [importLoading, setImportLoading] = useState(false)
   const [confirmingImport, setConfirmingImport] = useState(false)
+  const [exportingTree, setExportingTree] = useState(false)
 
   async function fetchAllData() {
     setLoading(true)
@@ -527,6 +529,39 @@ export default function PlatformStructuredTreeManager() {
     }
   }
 
+  async function handleExportTree() {
+    if (!selectedTreeId || !selectedTree) {
+      setError('Vui lòng chọn Tree trước khi Export JSON')
+      return
+    }
+
+    setExportingTree(true)
+    setError('')
+    setSuccess('')
+
+    try {
+      const result = await exportStructuredTreeJson(selectedTreeId)
+      if (!(result?.blob instanceof Blob)) {
+        throw new Error('API Export JSON không trả về tệp dữ liệu hợp lệ')
+      }
+
+      const url = URL.createObjectURL(result.blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = result.fileName || `${selectedTree.treeCode || 'structured-tree'}-export.json`
+      document.body.appendChild(link)
+      link.click()
+      document.body.removeChild(link)
+      URL.revokeObjectURL(url)
+
+      setSuccess(`Đã Export JSON cây "${selectedTree.treeCode}" thành công`)
+    } catch (requestError) {
+      setError(getApiMessage(requestError, 'Không Export được JSON của Tree'))
+    } finally {
+      setExportingTree(false)
+    }
+  }
+
   async function handleTreeSubmit() {
     if (!treeForm.treeCode || !treeForm.title) {
       setError('treeCode và title không được để trống')
@@ -668,6 +703,8 @@ export default function PlatformStructuredTreeManager() {
       const text = await file.text()
       const parsed = JSON.parse(text)
       const payloadNodes = Array.isArray(parsed?.nodes) ? parsed.nodes : Array.isArray(parsed) ? parsed : []
+      const payloadNodeTypes = Array.isArray(parsed?.nodeTypes) ? parsed.nodeTypes : null
+      const payloadTreeCode = typeof parsed?.treeCode === 'string' ? parsed.treeCode : null
 
       if (!payloadNodes.length) {
         setImportPreview(null)
@@ -675,7 +712,12 @@ export default function PlatformStructuredTreeManager() {
         return
       }
 
-      const result = await previewStructuredImport({ treeId: selectedTreeId, nodes: payloadNodes })
+      const result = await previewStructuredImport({
+        treeId: selectedTreeId,
+        nodes: payloadNodes,
+        nodeTypes: payloadNodeTypes,
+        treeCode: payloadTreeCode,
+      })
       setImportPreview(result)
       setImportFileName(file.name)
       setSuccess('Preview import đã được tạo')
@@ -850,6 +892,16 @@ export default function PlatformStructuredTreeManager() {
                               setEditingTreeId(selectedTree.id)
                               setTreeModalOpen(true)
                             }}>Edit</CButton>
+                            <CButton
+                              size='sm'
+                              color='success'
+                              variant='outline'
+                              onClick={handleExportTree}
+                              disabled={exportingTree}
+                            >
+                              {exportingTree && <CSpinner size='sm' className='me-1' />}
+                              {exportingTree ? 'Đang Export...' : 'Export JSON'}
+                            </CButton>
                             <CButton size='sm' color='danger' variant='outline' onClick={() => handleDeleteTree(selectedTree)}>Archive</CButton>
                           </div>
                         </div>
@@ -1132,6 +1184,20 @@ export default function PlatformStructuredTreeManager() {
                       <CBadge color='success' className='me-2'>Unchanged: {importPreview.summary?.unchanged || 0}</CBadge>
                       <CBadge color='danger'>Conflict: {importPreview.summary?.conflicts || 0}</CBadge>
                     </div>
+
+                    {importPreview.nodeTypeSummary && (
+                      <div className='mb-2'>
+                        <CBadge color='success' className='me-2'>Node Types đã có: {importPreview.nodeTypeSummary.existing?.length || 0}</CBadge>
+                        <CBadge color='primary' className='me-2'>Node Types sẽ tạo: {importPreview.nodeTypeSummary.missing?.length || 0}</CBadge>
+                        <CBadge color='warning'>Định nghĩa khác: {importPreview.nodeTypeSummary.conflicts?.length || 0}</CBadge>
+                      </div>
+                    )}
+
+                    {importPreview.treeCodeMismatch && (
+                      <CAlert color='warning' className='mt-3'>
+                        {importPreview.treeCodeMismatch.message} Mã trong file: <strong>{importPreview.treeCodeMismatch.exportedTreeCode}</strong>; cây đang chọn: <strong>{importPreview.treeCodeMismatch.selectedTreeCode}</strong>.
+                      </CAlert>
+                    )}
 
                     {(importPreview.validationErrors || []).length > 0 && (
                       <div className='mt-3'>

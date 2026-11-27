@@ -175,3 +175,96 @@ export async function removeSessionCandidate(sessionId, candidateId) {
   const response = await api.delete(`/assessment-sessions/${sessionId}/candidates/${candidateId}`)
   return unwrap(response.data)
 }
+
+export async function checkCampaignExamDistribution(campaignId, payload = {}) {
+  const response = await api.post(`/exam-campaigns/${campaignId}/exam-distribution/check`, { data: payload })
+  return unwrap(response.data)
+}
+
+export async function distributeCampaignExams(campaignId, sessionIds) {
+  const response = await api.post(`/exam-campaigns/${campaignId}/exam-distribution/distribute`, {
+    data: { sessionIds },
+  })
+  return unwrap(response.data)
+}
+
+export async function verifyCampaignExamDistribution(campaignId, sessionIds) {
+  const response = await api.post(`/exam-campaigns/${campaignId}/exam-distribution/verify`, {
+    data: { sessionIds },
+  })
+  return unwrap(response.data)
+}
+
+export async function checkSessionExamFormQuality(formId) {
+  const response = await api.post(`/session-exam-forms/${formId}/quality-check`)
+  return unwrap(response.data)
+}
+
+export async function checkAssessmentVersionQuality(versionId) {
+  const response = await api.post(`/assessment-versions/${versionId}/quality-check`)
+  return unwrap(response.data)
+}
+
+export async function openExamPrecheck(sessionId) {
+  const response = await api.get(`/assessment-sessions/${sessionId}/open-precheck`)
+  return unwrap(response.data)
+}
+
+export async function openAssessmentSessionExam(sessionId) {
+  const response = await api.post(`/assessment-sessions/${sessionId}/open-exam`)
+  return unwrap(response.data)
+}
+
+export async function getAssessmentSessionMonitoring(sessionId) {
+  const response = await api.get(`/assessment-sessions/${sessionId}/monitoring`)
+  return unwrap(response.data)
+}
+
+export async function grantAssessmentSessionRetry(sessionId, payload) {
+  const response = await api.post(`/assessment-sessions/${sessionId}/grant-retry`, { data: payload })
+  return unwrap(response.data)
+}
+
+export async function closeAssessmentSessionExam(sessionId) {
+  const response = await api.post(`/assessment-sessions/${sessionId}/close-exam`)
+  return unwrap(response.data)
+}
+
+export async function openExamPrecheckByCampaign(campaignId, sessionIds) {
+  const response = await api.post(`/exam-campaigns/${campaignId}/open-exam/precheck`, { data: { sessionIds } })
+  return unwrap(response.data)
+}
+
+export async function openCampaignExams(campaignId, sessionIds) {
+  const response = await api.post(`/exam-campaigns/${campaignId}/open-exam`, { data: { sessionIds } })
+  return unwrap(response.data)
+}
+
+export async function closeCampaignExams(campaignId, sessionIds) {
+  const response = await api.post(`/exam-campaigns/${campaignId}/close-exam`, { data: { sessionIds } })
+  return unwrap(response.data)
+}
+
+export async function checkCampaignSessionFinalization(campaignId, sessionIds) {
+  const response = await api.post(`/exam-campaigns/${campaignId}/finalization/check`, {
+    data: { sessionIds },
+  })
+  return unwrap(response.data)
+}
+
+export async function finalizeCampaignPreparedSessions(campaignId, sessionIds) {
+  const response = await api.post(`/exam-campaigns/${campaignId}/finalize-preparation`, {
+    data: { sessionIds },
+  })
+  return unwrap(response.data)
+}
+
+export async function checkAssessmentSessionFinalization(sessionId) {
+  const response = await api.post(`/assessment-sessions/${sessionId}/finalization/check`)
+  return unwrap(response.data)
+}
+
+export async function finalizeAssessmentSessionPreparation(sessionId) {
+  const response = await api.post(`/assessment-sessions/${sessionId}/finalize-preparation`)
+  return unwrap(response.data)
+}

@@ -1,5 +1,6 @@
 import { createElement } from 'react'
 import LearningObjectManagementPage from '../pages/LearningObjectManagementPage'
+import LearningObjectEditorPage from '../pages/LearningObjectEditorPage'
 import QuestionBankWorkspacePage, { LearningManagementTabRedirect } from '../pages/QuestionBankWorkspacePage'
 import LearningPackageImport from '../../learning/pages/LearningPackageImport.jsx'
 
@@ -9,6 +10,12 @@ const learningManagementRoutes = [
     title: 'Đối tượng học tập',
     featureKey: 'learning.learning-object.manage',
     component: LearningObjectManagementPage,
+  },
+  {
+    path: '/learning/learning-objects/:id/edit',
+    title: 'Biên tập học liệu',
+    featureKey: 'learning.learning-object.manage',
+    component: LearningObjectEditorPage,
   },
   {
     path: '/learning/grades',

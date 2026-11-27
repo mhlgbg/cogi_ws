@@ -6,6 +6,7 @@ export default function RunnerHeader({ attempt, version, progress, remainingSeco
   const status = String(attempt?.status || '').trim()
   const submitted = status === 'submitted'
   const testMode = String(attempt?.sourceType || '').trim() === 'admin_test'
+  const sessionMode = String(attempt?.sourceType || '').trim() === 'exam'
   return (
     <div className='assessment-runner-header'>
       <div>
@@ -26,7 +27,7 @@ export default function RunnerHeader({ attempt, version, progress, remainingSeco
       </div>
       <div className='d-flex gap-2 flex-wrap align-items-center'>
         {!submitted ? <RunnerTimer remainingSeconds={remainingSeconds} expired={expired} /> : null}
-        {!readOnlyMode ? <CButton color='primary' onClick={onOpenSubmit} disabled={expired}>Nộp bài</CButton> : null}
+        {!readOnlyMode && !sessionMode ? <CButton color='primary' onClick={onOpenSubmit} disabled={expired}>Nộp bài</CButton> : null}
       </div>
     </div>
   )

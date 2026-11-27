@@ -54,6 +54,11 @@ export async function validateAssessmentVersion(id) {
   return unwrapSuccess(res.data)
 }
 
+export async function checkAssessmentVersionQuality(id) {
+  const res = await api.post(`/assessment-versions/${id}/quality-check`)
+  return unwrapSuccess(res.data)
+}
+
 export async function createAssessmentVersion(data) {
   const res = await api.post('/assessment-management/assessment-versions', data)
   return unwrapSuccess(res.data)

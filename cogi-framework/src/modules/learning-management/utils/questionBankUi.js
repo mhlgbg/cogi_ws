@@ -38,6 +38,42 @@ export function getEntityId(entity) {
   return entity.documentId || entity.id || ''
 }
 
+function collectRelationIds(value, targetSet) {
+  if (value === null || value === undefined || value === '') return
+  if (Array.isArray(value)) {
+    value.forEach((item) => collectRelationIds(item, targetSet))
+    return
+  }
+  if (typeof value === 'object') {
+    if (value.data !== undefined) {
+      collectRelationIds(value.data, targetSet)
+    }
+    if (value.id !== undefined && value.id !== null && value.id !== '') {
+      targetSet.add(String(value.id))
+    }
+    if (value.documentId !== undefined && value.documentId !== null && value.documentId !== '') {
+      targetSet.add(String(value.documentId))
+    }
+    return
+  }
+  targetSet.add(String(value))
+}
+
+export function relationMatchesRef(relationValue, selectedRef) {
+  const selectedIds = new Set()
+  collectRelationIds(selectedRef, selectedIds)
+  if (selectedIds.size === 0) return false
+
+  const relationIds = new Set()
+  collectRelationIds(relationValue, relationIds)
+  if (relationIds.size === 0) return false
+
+  for (const id of selectedIds) {
+    if (relationIds.has(id)) return true
+  }
+  return false
+}
+
 export function getQuestionTypeLabel(type) {
   return QUESTION_TYPE_LABELS[String(type || '').trim()] || type || '-'
 }

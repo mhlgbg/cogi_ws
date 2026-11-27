@@ -29,7 +29,7 @@ import QuestionPreview from './QuestionPreview'
 import QuestionStimulusEditorModal from './QuestionStimulusEditorModal'
 import { normalizeStimulusContentType, STIMULUS_CONTENT_TYPE_OPTIONS } from './StimulusContent'
 import StimulusPreview from './StimulusPreview'
-import { canAccessAnyFeature, getApiMessage, getEntityId, getFileAssetUrl, getQuestionTypeLabel, parseOptionalJson } from '../utils/questionBankUi'
+import { canAccessAnyFeature, getApiMessage, getEntityId, getFileAssetUrl, getQuestionTypeLabel, parseOptionalJson, relationMatchesRef } from '../utils/questionBankUi'
 
 function normalizeArray(value) {
   return Array.isArray(value) ? value : []
@@ -186,13 +186,17 @@ export default function QuestionEditorModal({
 
   const subjects = bootstrap?.subjects || []
   const grades = bootstrap?.grades || []
-  const knowledgeNodes = bootstrap?.knowledgeNodes || []
+  const knowledgeNodes = useMemo(() => bootstrap?.knowledgeNodes || [], [bootstrap?.knowledgeNodes])
   const skills = bootstrap?.skills || []
   const formulas = bootstrap?.formulas || []
   const questionTypes = bootstrap?.questionTypes || []
   const questionStatuses = bootstrap?.questionStatuses || []
   const difficulties = bootstrap?.difficulties || []
   const skillLevels = bootstrap?.skillLevels || ['remember', 'understand', 'apply', 'analyze', 'evaluate', 'create']
+  const filteredKnowledgeNodes = useMemo(() => {
+    if (!form.subject) return knowledgeNodes
+    return knowledgeNodes.filter((item) => relationMatchesRef(item?.subject ?? item?.subjectId ?? null, form.subject))
+  }, [form.subject, knowledgeNodes])
 
   useEffect(() => {
     if (!visible) return
@@ -212,6 +216,15 @@ export default function QuestionEditorModal({
     if (form.stimulusEntity) return form.stimulusEntity
     return questionStimuli.find((item) => String(getEntityId(item)) === String(form.stimulus || '')) || null
   }, [form.stimulus, form.stimulusEntity, questionStimuli])
+
+  useEffect(() => {
+    if (!form.knowledgeNode) return
+    const scopedKnowledgeNodes = form.subject ? filteredKnowledgeNodes : knowledgeNodes
+    const stillAvailable = scopedKnowledgeNodes.some((item) => relationMatchesRef(item, form.knowledgeNode))
+    if (!stillAvailable) {
+      setForm((prev) => (prev.knowledgeNode ? { ...prev, knowledgeNode: '' } : prev))
+    }
+  }, [filteredKnowledgeNodes, form.knowledgeNode, form.subject, knowledgeNodes])
 
   const showOptions = shouldShowOptions(form.type)
   const canCreateSubject = canAccessAnyFeature(feature, ['learning.subject.manage', 'learning.learning-object.manage'])
@@ -470,7 +483,20 @@ export default function QuestionEditorModal({
                 <CCol md={6}>
                   <CFormLabel>Môn học</CFormLabel>
                   <div className='d-flex gap-2'>
-                    <CFormSelect value={form.subject} onChange={(event) => setForm((prev) => ({ ...prev, subject: event.target.value }))} disabled={saving}><option value=''>Không chọn</option>{subjects.map((item) => <option key={getEntityId(item)} value={getEntityId(item)}>{item.title || item.code}</option>)}</CFormSelect>
+                    <CFormSelect value={form.subject} onChange={(event) => {
+                      const nextSubject = event.target.value
+                      setForm((prev) => {
+                        const scopedKnowledgeNodes = nextSubject
+                          ? knowledgeNodes.filter((item) => relationMatchesRef(item?.subject ?? item?.subjectId ?? null, nextSubject))
+                          : knowledgeNodes
+                        const keepKnowledgeNode = Boolean(prev.knowledgeNode) && scopedKnowledgeNodes.some((item) => relationMatchesRef(item, prev.knowledgeNode))
+                        return {
+                          ...prev,
+                          subject: nextSubject,
+                          knowledgeNode: keepKnowledgeNode ? prev.knowledgeNode : '',
+                        }
+                      })
+                    }} disabled={saving}><option value=''>Không chọn</option>{subjects.map((item) => <option key={getEntityId(item)} value={getEntityId(item)}>{item.title || item.code}</option>)}</CFormSelect>
                     {canCreateSubject ? <CButton color='secondary' variant='outline' onClick={() => openQuickCreate('subject')}>+</CButton> : null}
                   </div>
                 </CCol>
@@ -484,7 +510,7 @@ export default function QuestionEditorModal({
                 <CCol md={6}>
                   <CFormLabel>Chủ đề kiến thức</CFormLabel>
                   <div className='d-flex gap-2'>
-                    <CFormSelect value={form.knowledgeNode} onChange={(event) => setForm((prev) => ({ ...prev, knowledgeNode: event.target.value }))} disabled={saving}><option value=''>Không chọn</option>{knowledgeNodes.map((item) => <option key={getEntityId(item)} value={getEntityId(item)}>{item.title || item.code}</option>)}</CFormSelect>
+                    <CFormSelect value={form.knowledgeNode} onChange={(event) => setForm((prev) => ({ ...prev, knowledgeNode: event.target.value }))} disabled={saving}><option value=''>Không chọn</option>{filteredKnowledgeNodes.map((item) => <option key={getEntityId(item)} value={getEntityId(item)}>{item.title || item.code}</option>)}</CFormSelect>
                     {canCreateKnowledgeNode ? <CButton color='secondary' variant='outline' onClick={() => openQuickCreate('knowledgeNode')}>+</CButton> : null}
                   </div>
                 </CCol>

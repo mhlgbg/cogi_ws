@@ -27,13 +27,73 @@ export async function createLearningObject(data) {
   return unwrapSuccess(res.data)
 }
 
+export async function quickCreateLearningObject(data) {
+  const res = await api.post('/learning-management/learning-objects/quick-create', data)
+  return unwrapSuccess(res.data)
+}
+
 export async function updateLearningObject(id, data) {
   const res = await api.put(`/learning-management/learning-objects/${id}`, data)
   return unwrapSuccess(res.data)
 }
 
+export async function patchLearningObject(id, data) {
+  const res = await api.patch(`/learning-management/learning-objects/${id}`, data)
+  return unwrapSuccess(res.data)
+}
+
+export async function publishLearningObject(id, data = {}) {
+  const res = await api.post(`/learning-management/learning-objects/${id}/publish`, data)
+  return unwrapSuccess(res.data)
+}
+
+export async function unpublishLearningObject(id, data = {}) {
+  const res = await api.post(`/learning-management/learning-objects/${id}/unpublish`, data)
+  return unwrapSuccess(res.data)
+}
+
+export async function archiveLearningObject(id, data = {}) {
+  const res = await api.post(`/learning-management/learning-objects/${id}/archive`, data)
+  return unwrapSuccess(res.data)
+}
+
 export async function deleteLearningObject(id) {
   const res = await api.delete(`/learning-management/learning-objects/${id}`)
+  return unwrapSuccess(res.data)
+}
+
+export async function getCurriculumTrees(params = {}) {
+  const res = await api.get('/learning-management/curriculum-trees', { params })
+  return unwrapSuccess(res.data)
+}
+
+export async function getCurriculumNodes(treeRef, params = {}) {
+  const res = await api.get(`/learning-management/curriculum-trees/${encodeURIComponent(treeRef)}/nodes`, { params })
+  return unwrapSuccess(res.data)
+}
+
+export async function getCurriculumHierarchy(treeRef) {
+  const res = await api.get(`/learning-management/curriculum-trees/${encodeURIComponent(treeRef)}/hierarchy`)
+  return unwrapSuccess(res.data)
+}
+
+export async function getLearningObjectCurriculumLinks(learningObjectRef, params = {}) {
+  const res = await api.get(`/learning-management/learning-objects/${encodeURIComponent(learningObjectRef)}/curriculum-links`, { params })
+  return unwrapSuccess(res.data)
+}
+
+export async function attachLearningObjectCurriculumLinks(learningObjectRef, data) {
+  const res = await api.post(`/learning-management/learning-objects/${encodeURIComponent(learningObjectRef)}/curriculum-links`, data)
+  return unwrapSuccess(res.data)
+}
+
+export async function archiveLearningObjectCurriculumLink(linkRef, reason = '') {
+  const res = await api.post(`/learning-management/curriculum-links/${encodeURIComponent(linkRef)}/archive`, { reason })
+  return unwrapSuccess(res.data)
+}
+
+export async function getLearningObjectsForCurriculumNode(nodeRef, params = {}) {
+  const res = await api.get(`/learning-management/curriculum-nodes/${encodeURIComponent(nodeRef)}/learning-objects`, { params })
   return unwrapSuccess(res.data)
 }
 
@@ -175,6 +235,11 @@ export async function updateContentBlock(id, data) {
 
 export async function deleteContentBlock(id) {
   const res = await api.delete(`/learning-management/content-blocks/${id}`)
+  return unwrapSuccess(res.data)
+}
+
+export async function reorderContentBlocks(data) {
+  const res = await api.post('/learning-management/content-blocks/reorder', data)
   return unwrapSuccess(res.data)
 }
 

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import {
   CAlert,
   CBadge,
@@ -32,6 +33,9 @@ import SimpleHtmlEditor from '../../admission-management/components/SimpleHtmlEd
 import { normalizeStimulusContentType, STIMULUS_CONTENT_TYPE_OPTIONS } from '../components/StimulusContent'
 import {
   attachQuestionToLearningObject,
+  archiveLearningObjectCurriculumLink,
+  attachLearningObjectCurriculumLinks,
+  quickCreateLearningObject,
   createContentBlock,
   createFormula,
   createGrade,
@@ -51,6 +55,10 @@ import {
   getLearningManagementBootstrap,
   getLearningObject,
   getLearningObjects,
+  getCurriculumNodes,
+  getCurriculumTrees,
+  getLearningObjectCurriculumLinks,
+  getLearningObjectsForCurriculumNode,
   getQuestions,
   getSkills,
   getSubjects,
@@ -131,6 +139,14 @@ function emptyLearningObjectForm() {
     visualAssets: [],
     tags: '',
     learningObjectStatus: 'draft',
+  }
+}
+
+function emptyQuickCreateForm() {
+  return {
+    title: '',
+    initType: 'text',
+    description: '',
   }
 }
 
@@ -322,6 +338,7 @@ function normalizeContentBlockForm(block, learningObjectId) {
 }
 
 export default function LearningObjectManagementPage() {
+  const navigate = useNavigate()
   const [bootstrapping, setBootstrapping] = useState(true)
   const [tableLoading, setTableLoading] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -337,8 +354,19 @@ export default function LearningObjectManagementPage() {
   const [pageSize, setPageSize] = useState(10)
 
   const [showLearningObjectModal, setShowLearningObjectModal] = useState(false)
+  const [showQuickCreateModal, setShowQuickCreateModal] = useState(false)
   const [editingLearningObject, setEditingLearningObject] = useState(null)
   const [learningObjectForm, setLearningObjectForm] = useState(emptyLearningObjectForm())
+  const [quickCreateForm, setQuickCreateForm] = useState(emptyQuickCreateForm())
+  const [curriculumTrees, setCurriculumTrees] = useState([])
+  const [selectedCurriculumTree, setSelectedCurriculumTree] = useState('')
+  const [curriculumNodes, setCurriculumNodes] = useState([])
+  const [curriculumNodeSearch, setCurriculumNodeSearch] = useState('')
+  const [selectedCurriculumNodes, setSelectedCurriculumNodes] = useState([])
+  const [selectedCurriculumPurposes, setSelectedCurriculumPurposes] = useState(['learn'])
+  const [curriculumLinks, setCurriculumLinks] = useState([])
+  const [reverseLookupNode, setReverseLookupNode] = useState('')
+  const [reverseLookupObjects, setReverseLookupObjects] = useState([])
 
   const [quickModal, setQuickModal] = useState('')
   const [subjectForm, setSubjectForm] = useState(emptySubjectForm())
@@ -456,7 +484,55 @@ export default function LearningObjectManagementPage() {
   function openCreateLearningObjectModal() {
     setEditingLearningObject(null)
     setLearningObjectForm(emptyLearningObjectForm())
+    setCurriculumTrees([])
+    setSelectedCurriculumTree('')
+    setCurriculumNodes([])
+    setSelectedCurriculumNodes([])
+    setCurriculumLinks([])
+    setReverseLookupObjects([])
+    setReverseLookupNode('')
     setShowLearningObjectModal(true)
+  }
+
+  function openQuickCreateModal() {
+    setQuickCreateForm(emptyQuickCreateForm())
+    setShowQuickCreateModal(true)
+    setError('')
+  }
+
+  function closeQuickCreateModal() {
+    setShowQuickCreateModal(false)
+    setQuickCreateForm(emptyQuickCreateForm())
+  }
+
+  async function handleSubmitQuickCreate() {
+    if (!String(quickCreateForm.title || '').trim()) {
+      setError('Tên học liệu là bắt buộc')
+      return
+    }
+
+    setSaving(true)
+    setError('')
+    setSuccess('')
+    try {
+      const created = await quickCreateLearningObject({
+        title: quickCreateForm.title,
+        initType: quickCreateForm.initType,
+        description: quickCreateForm.description || null,
+      })
+      closeQuickCreateModal()
+      setSuccess('Đã tạo bản nháp')
+      const ref = getEntityId(created)
+      if (ref) {
+        navigate(`/learning/learning-objects/${encodeURIComponent(ref)}/edit`)
+      } else {
+        await loadRows()
+      }
+    } catch (requestError) {
+      setError(getApiMessage(requestError, 'Không thể tạo bản nháp Learning Object'))
+    } finally {
+      setSaving(false)
+    }
   }
 
   async function openEditLearningObjectModal(item) {
@@ -466,6 +542,7 @@ export default function LearningObjectManagementPage() {
       const detail = await getLearningObject(getEntityId(item))
       setEditingLearningObject(detail)
       setLearningObjectForm(normalizeLearningObjectForm(detail))
+      await loadCurriculumManager(detail)
       setShowLearningObjectModal(true)
     } catch (requestError) {
       setError(getApiMessage(requestError, 'Không thể tải Learning Object'))
@@ -478,6 +555,162 @@ export default function LearningObjectManagementPage() {
     setShowLearningObjectModal(false)
     setEditingLearningObject(null)
     setLearningObjectForm(emptyLearningObjectForm())
+    setSelectedCurriculumNodes([])
+    setCurriculumLinks([])
+    setReverseLookupObjects([])
+  }
+
+  async function loadCurriculumManager(detail) {
+    const learningObjectRef = getEntityId(detail)
+    if (!learningObjectRef) return
+    const [treePayload, linkPayload] = await Promise.all([
+      getCurriculumTrees({ status: 'draft', page: 1, pageSize: 100 }),
+      getLearningObjectCurriculumLinks(learningObjectRef, { status: 'active', page: 1, pageSize: 100 }),
+    ])
+    const draftTrees = Array.isArray(treePayload?.data) ? treePayload.data : []
+    const activePayload = await getCurriculumTrees({ status: 'active', page: 1, pageSize: 100 }).catch(() => null)
+    const activeTrees = Array.isArray(activePayload?.data) ? activePayload.data : []
+    const trees = [...draftTrees, ...activeTrees].filter((tree, index, all) =>
+      all.findIndex((item) => getEntityId(item) === getEntityId(tree)) === index,
+    )
+    setCurriculumTrees(trees)
+    setCurriculumLinks(Array.isArray(linkPayload?.data) ? linkPayload.data : [])
+  }
+
+  async function loadCurriculumNodes(treeRef) {
+    setSelectedCurriculumTree(treeRef)
+    setSelectedCurriculumNodes([])
+    setCurriculumNodeSearch('')
+    if (!treeRef) {
+      setCurriculumNodes([])
+      return
+    }
+    const payload = await getCurriculumNodes(treeRef, { status: 'draft', page: 1, pageSize: 100 })
+    setCurriculumNodes(Array.isArray(payload?.data) ? payload.data : [])
+  }
+
+  async function searchCurriculumNodes() {
+    if (!selectedCurriculumTree) return
+    setSaving(true)
+    setError('')
+    try {
+      const payload = await getCurriculumNodes(selectedCurriculumTree, {
+        status: 'draft',
+        search: curriculumNodeSearch,
+        page: 1,
+        pageSize: 100,
+      })
+      setCurriculumNodes(Array.isArray(payload?.data) ? payload.data : [])
+    } catch (requestError) {
+      setError(getApiMessage(requestError, 'Không thể tải Structured Nodes'))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  function toggleCurriculumNode(nodeRef) {
+    setSelectedCurriculumNodes((previous) =>
+      previous.includes(nodeRef)
+        ? previous.filter((item) => item !== nodeRef)
+        : [...previous, nodeRef],
+    )
+  }
+
+  function toggleCurriculumPurpose(purpose) {
+    setSelectedCurriculumPurposes((previous) =>
+      previous.includes(purpose)
+        ? previous.filter((item) => item !== purpose)
+        : [...previous, purpose],
+    )
+  }
+
+  async function refreshCurriculumLinks() {
+    if (!editingLearningObject) return
+    const payload = await getLearningObjectCurriculumLinks(getEntityId(editingLearningObject), {
+      page: 1,
+      pageSize: 100,
+    })
+    setCurriculumLinks(Array.isArray(payload?.data) ? payload.data : [])
+  }
+
+  async function handleAttachCurriculumLinks() {
+    if (!editingLearningObject) return
+    if (!selectedCurriculumNodes.length) {
+      setError('Chọn ít nhất một Structured Node')
+      return
+    }
+    if (!selectedCurriculumPurposes.length) {
+      setError('Chọn ít nhất một purpose')
+      return
+    }
+    setSaving(true)
+    setError('')
+    setSuccess('')
+    try {
+      await attachLearningObjectCurriculumLinks(getEntityId(editingLearningObject), {
+        structuredNodes: selectedCurriculumNodes,
+        purposes: selectedCurriculumPurposes,
+      })
+      setSuccess('Đã lưu liên kết chương trình')
+      setSelectedCurriculumNodes([])
+      await refreshCurriculumLinks()
+    } catch (requestError) {
+      setError(getApiMessage(requestError, 'Không thể lưu liên kết chương trình'))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function handleArchiveCurriculumLink(link) {
+    setSaving(true)
+    setError('')
+    setSuccess('')
+    try {
+      await archiveLearningObjectCurriculumLink(getEntityId(link))
+      setSuccess('Đã archive liên kết')
+      await refreshCurriculumLinks()
+    } catch (requestError) {
+      setError(getApiMessage(requestError, 'Không thể archive liên kết'))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function handleReattachCurriculumLink(link) {
+    if (!editingLearningObject || !link?.structuredNode) return
+    setSaving(true)
+    setError('')
+    setSuccess('')
+    try {
+      await attachLearningObjectCurriculumLinks(getEntityId(editingLearningObject), {
+        structuredNode: getEntityId(link.structuredNode),
+        purpose: link.purpose,
+      })
+      setSuccess('Đã tái kích hoạt liên kết')
+      await refreshCurriculumLinks()
+    } catch (requestError) {
+      setError(getApiMessage(requestError, 'Không thể tái kích hoạt liên kết'))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  async function handleReverseLookup(nodeRef) {
+    setReverseLookupNode(nodeRef)
+    if (!nodeRef) {
+      setReverseLookupObjects([])
+      return
+    }
+    setSaving(true)
+    setError('')
+    try {
+      const payload = await getLearningObjectsForCurriculumNode(nodeRef, { page: 1, pageSize: 100 })
+      setReverseLookupObjects(Array.isArray(payload?.data) ? payload.data : [])
+    } catch (requestError) {
+      setError(getApiMessage(requestError, 'Không thể tra cứu Learning Objects'))
+    } finally {
+      setSaving(false)
+    }
   }
 
   function updateLearningObjectField(key, value) {
@@ -928,7 +1161,10 @@ export default function LearningObjectManagementPage() {
             <strong>Quản lý Learning Object</strong>
             <div className='small text-body-secondary mt-1'>Quản lý nội dung học tập, content block và câu hỏi gắn với Learning Object.</div>
           </div>
-          <CButton color='primary' onClick={openCreateLearningObjectModal}>Thêm Learning Object</CButton>
+          <div className='d-flex gap-2'>
+            <CButton color='primary' onClick={openQuickCreateModal}>Tạo học liệu</CButton>
+            <CButton color='secondary' variant='outline' onClick={openCreateLearningObjectModal}>Tạo nâng cao</CButton>
+          </div>
         </CCardHeader>
         <CCardBody>
           {success ? <CAlert color='success'>{success}</CAlert> : null}
@@ -1065,6 +1301,51 @@ export default function LearningObjectManagementPage() {
         </CCardBody>
       </CCard>
 
+      <CModal visible={showQuickCreateModal} backdrop='static' onClose={() => !saving && closeQuickCreateModal()}>
+        <CModalHeader>
+          <CModalTitle>Tạo học liệu</CModalTitle>
+        </CModalHeader>
+        <CModalBody>
+          <CRow className='g-3'>
+            <CCol xs={12}>
+              <CFormLabel>Tên học liệu</CFormLabel>
+              <CFormInput
+                value={quickCreateForm.title}
+                onChange={(event) => setQuickCreateForm((prev) => ({ ...prev, title: event.target.value }))}
+                disabled={saving}
+              />
+            </CCol>
+            <CCol xs={12}>
+              <CFormLabel>Kiểu khởi tạo</CFormLabel>
+              <CFormSelect
+                value={quickCreateForm.initType}
+                onChange={(event) => setQuickCreateForm((prev) => ({ ...prev, initType: event.target.value }))}
+                disabled={saving}
+              >
+                <option value='blank'>Trống</option>
+                <option value='text'>Văn bản</option>
+                <option value='html'>HTML</option>
+                <option value='video'>Video</option>
+                <option value='question'>Câu hỏi</option>
+              </CFormSelect>
+            </CCol>
+            <CCol xs={12}>
+              <CFormLabel>Mô tả (tùy chọn)</CFormLabel>
+              <CFormTextarea
+                rows={3}
+                value={quickCreateForm.description}
+                onChange={(event) => setQuickCreateForm((prev) => ({ ...prev, description: event.target.value }))}
+                disabled={saving}
+              />
+            </CCol>
+          </CRow>
+        </CModalBody>
+        <CModalFooter>
+          <CButton color='secondary' variant='outline' onClick={closeQuickCreateModal} disabled={saving}>Hủy</CButton>
+          <CButton color='primary' onClick={handleSubmitQuickCreate} disabled={saving}>{saving ? 'Đang tạo...' : 'Tạo bản nháp'}</CButton>
+        </CModalFooter>
+      </CModal>
+
       <CModal visible={showLearningObjectModal} backdrop='static' size='xl' onClose={() => !saving && closeLearningObjectModal()}>
         <CModalHeader>
           <CModalTitle>{editingLearningObject ? 'Sửa Learning Object' : 'Thêm Learning Object'}</CModalTitle>
@@ -1132,6 +1413,139 @@ export default function LearningObjectManagementPage() {
                 <CButton color='secondary' variant='outline' onClick={() => openQuickModal('knowledgeNode')}>+</CButton>
               </div>
             </CCol>
+            {editingLearningObject ? (
+              <CCol xs={12}>
+                <CCard className='border'>
+                  <CCardHeader><strong>Liên kết chương trình / Tiêu chí cần đạt</strong></CCardHeader>
+                  <CCardBody>
+                    <CRow className='g-3'>
+                      <CCol md={5}>
+                        <CFormLabel>Structured Tree</CFormLabel>
+                        <CFormSelect
+                          value={selectedCurriculumTree}
+                          onChange={(event) => loadCurriculumNodes(event.target.value)}
+                          disabled={saving}
+                        >
+                          <option value=''>Chọn cây chương trình</option>
+                          {curriculumTrees.map((tree) => (
+                            <option key={getEntityId(tree)} value={getEntityId(tree)}>
+                              {tree.treeCode} - {tree.title} ({tree.status})
+                            </option>
+                          ))}
+                        </CFormSelect>
+                        <div className='d-flex gap-2 mt-2'>
+                          <CFormInput
+                            value={curriculumNodeSearch}
+                            onChange={(event) => setCurriculumNodeSearch(event.target.value)}
+                            placeholder='Tìm node theo mã, tiêu đề hoặc nội dung'
+                            disabled={saving}
+                          />
+                          <CButton color='secondary' variant='outline' onClick={searchCurriculumNodes} disabled={saving || !selectedCurriculumTree}>
+                            Tìm
+                          </CButton>
+                        </div>
+                        <div className='border rounded mt-2 p-2' style={{ maxHeight: 220, overflowY: 'auto' }}>
+                          {curriculumNodes.map((node) => (
+                            <label key={getEntityId(node)} className='d-flex gap-2 align-items-start py-1'>
+                              <input
+                                type='checkbox'
+                                checked={selectedCurriculumNodes.includes(getEntityId(node))}
+                                onChange={() => toggleCurriculumNode(getEntityId(node))}
+                                disabled={saving || node.status === 'archived'}
+                              />
+                              <span>
+                                <strong>{node.keyCode}</strong> {node.title || node.body || ''}
+                                <div className='small text-body-secondary'>
+                                  {node.nodeType?.typeCode || 'node'} · {node.status}
+                                </div>
+                              </span>
+                            </label>
+                          ))}
+                          {curriculumNodes.length === 0 ? <div className='small text-body-secondary'>Chưa có node phù hợp</div> : null}
+                        </div>
+                      </CCol>
+                      <CCol md={7}>
+                        <CFormLabel>Purpose</CFormLabel>
+                        <div className='d-flex gap-3 mb-3'>
+                          {['learn', 'practice', 'assess'].map((purpose) => (
+                            <label key={purpose} className='d-flex gap-2 align-items-center'>
+                              <input
+                                type='checkbox'
+                                checked={selectedCurriculumPurposes.includes(purpose)}
+                                onChange={() => toggleCurriculumPurpose(purpose)}
+                                disabled={saving}
+                              />
+                              {purpose}
+                            </label>
+                          ))}
+                        </div>
+                        <CButton color='primary' onClick={handleAttachCurriculumLinks} disabled={saving}>
+                          Lưu liên kết
+                        </CButton>
+                        <div className='mt-3'>
+                          <strong>Liên kết hiện có</strong>
+                          <div className='mt-2 d-flex flex-column gap-2'>
+                            {curriculumLinks.map((link) => (
+                              <div key={getEntityId(link)} className='border rounded p-2 d-flex justify-content-between gap-2 align-items-center'>
+                                <div>
+                                  <strong>{link.structuredNode?.keyCode}</strong>
+                                  <span className='ms-2'>{link.structuredNode?.title || ''}</span>
+                                  <CBadge color={link.status === 'active' ? 'success' : 'secondary'} className='ms-2'>
+                                    {link.status}
+                                  </CBadge>
+                                  <CBadge color='info' className='ms-2'>{link.purpose}</CBadge>
+                                </div>
+                                {link.status === 'active' ? (
+                                  <CButton size='sm' color='secondary' variant='outline' onClick={() => handleArchiveCurriculumLink(link)} disabled={saving}>
+                                    Archive
+                                  </CButton>
+                                ) : (
+                                  <CButton size='sm' color='success' variant='outline' onClick={() => handleReattachCurriculumLink(link)} disabled={saving}>
+                                    Reattach
+                                  </CButton>
+                                )}
+                              </div>
+                            ))}
+                            {curriculumLinks.length === 0 ? <div className='small text-body-secondary'>Chưa có liên kết</div> : null}
+                          </div>
+                        </div>
+                      </CCol>
+                    </CRow>
+                    <hr />
+                    <CRow className='g-3'>
+                      <CCol md={5}>
+                        <CFormLabel>Tra cứu Learning Object từ node</CFormLabel>
+                        <CFormSelect
+                          value={reverseLookupNode}
+                          onChange={(event) => handleReverseLookup(event.target.value)}
+                          disabled={saving}
+                        >
+                          <option value=''>Chọn Structured Node</option>
+                          {curriculumNodes.map((node) => (
+                            <option key={getEntityId(node)} value={getEntityId(node)}>
+                              {node.keyCode} - {node.title || node.body || ''}
+                            </option>
+                          ))}
+                        </CFormSelect>
+                      </CCol>
+                      <CCol md={7}>
+                        <strong>Learning Objects của tenant</strong>
+                        <div className='mt-2 d-flex flex-column gap-2'>
+                          {reverseLookupObjects.map((item) => (
+                            <div key={getEntityId(item)} className='border rounded p-2'>
+                              <strong>{item.code}</strong> - {item.title}
+                            </div>
+                          ))}
+                          {reverseLookupNode && reverseLookupObjects.length === 0 ? (
+                            <div className='small text-body-secondary'>Không có học liệu thuộc tenant cho node này</div>
+                          ) : null}
+                        </div>
+                      </CCol>
+                    </CRow>
+                  </CCardBody>
+                </CCard>
+              </CCol>
+            ) : null}
             <CCol md={6}>
               <CFormLabel>Prerequisites</CFormLabel>
               <CFormSelect multiple value={learningObjectForm.prerequisites} onChange={(event) => handleMultiSelect(event, 'prerequisites')} disabled={saving} style={{ minHeight: 120 }}>

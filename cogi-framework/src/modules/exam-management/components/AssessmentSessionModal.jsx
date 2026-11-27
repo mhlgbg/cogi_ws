@@ -26,6 +26,7 @@ export const DEFAULT_SESSION_FORM = {
   roomCode: '',
   roomName: '',
   roomCapacity: '',
+  examMode: 'official',
   status: 'draft',
 }
 
@@ -82,6 +83,9 @@ export function toSessionFormValues(values = {}) {
     roomCode: String(values?.roomCode || ''),
     roomName: String(values?.roomName || ''),
     roomCapacity: values?.roomCapacity === null || values?.roomCapacity === undefined || values?.roomCapacity === '' ? '' : String(values.roomCapacity),
+    examMode: ['practice', 'official'].includes(String(values?.settings?.examMode || values?.examMode || '').toLowerCase())
+      ? String(values.settings?.examMode || values.examMode).toLowerCase()
+      : 'official',
   }
 }
 
@@ -136,6 +140,9 @@ export default function AssessmentSessionModal({
       roomCode: String(form.roomCode || '').trim(),
       roomName: String(form.roomName || '').trim(),
       roomCapacity: form.roomCapacity === '' || form.roomCapacity === null || form.roomCapacity === undefined ? null : Number(form.roomCapacity),
+      settings: {
+        examMode: form.examMode === 'practice' ? 'practice' : 'official',
+      },
     }
 
     if (!nextForm.slot) {
@@ -236,6 +243,18 @@ export default function AssessmentSessionModal({
           <CCol md={6}>
             <CFormLabel htmlFor='session-status'>Trạng thái</CFormLabel>
             <CFormInput id='session-status' value='draft' disabled readOnly />
+          </CCol>
+
+          <CCol md={6}>
+            <CFormLabel htmlFor='session-exam-mode'>Chế độ thi</CFormLabel>
+            <CFormSelect
+              id='session-exam-mode'
+              value={form.examMode}
+              onChange={(event) => setForm((prev) => ({ ...prev, examMode: event.target.value }))}
+            >
+              <option value='official'>Thi chính thức</option>
+              <option value='practice'>Thi thử / Practice</option>
+            </CFormSelect>
           </CCol>
 
           <CCol md={4}>

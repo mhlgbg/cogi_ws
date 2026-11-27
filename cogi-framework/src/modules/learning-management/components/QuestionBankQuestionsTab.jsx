@@ -41,7 +41,7 @@ import QuestionBulkPrefixCleanupModal from './QuestionBulkPrefixCleanupModal'
 import QuestionEditorModal from './QuestionEditorModal'
 import QuestionStimulusEditorModal from './QuestionStimulusEditorModal'
 import StimulusPreview from './StimulusPreview'
-import { buildPages, getApiMessage, getEntityId, getQuestionTypeLabel, getStatusBadgeColor, normalizePagination, truncateText } from '../utils/questionBankUi'
+import { buildPages, getApiMessage, getEntityId, getQuestionTypeLabel, getStatusBadgeColor, normalizePagination, relationMatchesRef, truncateText } from '../utils/questionBankUi'
 
 const QUESTION_TEXT_CLAMP_STYLE = {
   display: '-webkit-box',
@@ -98,7 +98,7 @@ export default function QuestionBankQuestionsTab({ bootstrap, feature, setWorksp
   const [reloadTick, setReloadTick] = useState(0)
 
   const subjects = bootstrap?.subjects || []
-  const knowledgeNodes = bootstrap?.knowledgeNodes || []
+  const knowledgeNodes = useMemo(() => bootstrap?.knowledgeNodes || [], [bootstrap?.knowledgeNodes])
   const grades = bootstrap?.grades || []
   const skills = bootstrap?.skills || []
   const questionTypes = bootstrap?.questionTypes || []
@@ -106,7 +106,7 @@ export default function QuestionBankQuestionsTab({ bootstrap, feature, setWorksp
   const difficulties = bootstrap?.difficulties || []
   const filteredKnowledgeNodes = useMemo(() => {
     if (!filters.subjectId) return knowledgeNodes
-    return knowledgeNodes.filter((item) => String(item?.subject?.id ?? item?.subjectId ?? '') === String(filters.subjectId) || !item?.subject)
+    return knowledgeNodes.filter((item) => relationMatchesRef(item?.subject ?? item?.subjectId ?? null, filters.subjectId))
   }, [filters.subjectId, knowledgeNodes])
   const pagination = normalizePagination(meta?.pagination)
   const pages = useMemo(() => buildPages(page, pagination.pageCount), [page, pagination.pageCount])
@@ -161,6 +161,15 @@ export default function QuestionBankQuestionsTab({ bootstrap, feature, setWorksp
   useEffect(() => {
     loadStimuli()
   }, [])
+
+  useEffect(() => {
+    if (!filters.knowledgeNodeId) return
+    const scopedKnowledgeNodes = filters.subjectId ? filteredKnowledgeNodes : knowledgeNodes
+    const stillAvailable = scopedKnowledgeNodes.some((item) => relationMatchesRef(item, filters.knowledgeNodeId))
+    if (!stillAvailable) {
+      setFilters((prev) => (prev.knowledgeNodeId ? { ...prev, knowledgeNodeId: '' } : prev))
+    }
+  }, [filteredKnowledgeNodes, filters.knowledgeNodeId, filters.subjectId, knowledgeNodes])
 
   async function loadStimuli() {
     try {
@@ -270,7 +279,21 @@ export default function QuestionBankQuestionsTab({ bootstrap, feature, setWorksp
           <CRow className='g-3 align-items-end'>
             <CCol md={4}><CFormInput label='Từ khóa' value={qDraft} onChange={(event) => setQDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { setFilters((prev) => ({ ...prev, q: String(qDraft || '').trim() })); setPage(1) } }} placeholder='Tìm theo code, title, question text...' /></CCol>
             <CCol md={2}><CFormLabel>Loại</CFormLabel><CFormSelect value={filters.type} onChange={(event) => { setFilters((prev) => ({ ...prev, type: event.target.value })); setPage(1) }}><option value=''>Tất cả</option>{questionTypes.map((item) => <option key={item} value={item}>{getQuestionTypeLabel(item)}</option>)}</CFormSelect></CCol>
-            <CCol md={2}><CFormLabel>Môn học</CFormLabel><CFormSelect value={filters.subjectId} onChange={(event) => { setFilters((prev) => ({ ...prev, subjectId: event.target.value, knowledgeNodeId: '' })); setPage(1) }}><option value=''>Tất cả</option>{subjects.map((item) => <option key={getEntityId(item)} value={getEntityId(item)}>{item.title || item.code}</option>)}</CFormSelect></CCol>
+            <CCol md={2}><CFormLabel>Môn học</CFormLabel><CFormSelect value={filters.subjectId} onChange={(event) => {
+              const nextSubjectId = event.target.value
+              setFilters((prev) => {
+                const scopedKnowledgeNodes = nextSubjectId
+                  ? knowledgeNodes.filter((item) => relationMatchesRef(item?.subject ?? item?.subjectId ?? null, nextSubjectId))
+                  : knowledgeNodes
+                const keepKnowledgeNode = Boolean(prev.knowledgeNodeId) && scopedKnowledgeNodes.some((item) => relationMatchesRef(item, prev.knowledgeNodeId))
+                return {
+                  ...prev,
+                  subjectId: nextSubjectId,
+                  knowledgeNodeId: keepKnowledgeNode ? prev.knowledgeNodeId : '',
+                }
+              })
+              setPage(1)
+            }}><option value=''>Tất cả</option>{subjects.map((item) => <option key={getEntityId(item)} value={getEntityId(item)}>{item.title || item.code}</option>)}</CFormSelect></CCol>
             <CCol md={2}><CFormLabel>Chủ đề kiến thức</CFormLabel><CFormSelect value={filters.knowledgeNodeId} onChange={(event) => { setFilters((prev) => ({ ...prev, knowledgeNodeId: event.target.value })); setPage(1) }}><option value=''>Tất cả</option>{filteredKnowledgeNodes.map((item) => <option key={getEntityId(item)} value={getEntityId(item)}>{item.title || item.code}</option>)}</CFormSelect></CCol>
             <CCol md={2}><CFormLabel>Khối</CFormLabel><CFormSelect value={filters.gradeId} onChange={(event) => { setFilters((prev) => ({ ...prev, gradeId: event.target.value })); setPage(1) }}><option value=''>Tất cả</option>{grades.map((item) => <option key={getEntityId(item)} value={getEntityId(item)}>{item.title || item.code}</option>)}</CFormSelect></CCol>
             <CCol md={2}><CFormLabel>Kỹ năng</CFormLabel><CFormSelect value={filters.skillId} onChange={(event) => { setFilters((prev) => ({ ...prev, skillId: event.target.value })); setPage(1) }}><option value=''>Tất cả</option>{skills.map((item) => <option key={getEntityId(item)} value={getEntityId(item)}>{item.title || item.code}</option>)}</CFormSelect></CCol>

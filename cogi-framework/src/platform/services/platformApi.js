@@ -413,6 +413,19 @@ export async function getStructuredTreeById(treeId) {
   return response?.data || null
 }
 
+export async function exportStructuredTreeJson(treeId) {
+  const response = await platformApi.get(`/platform/structured-tree/${treeId}/export`, {
+    responseType: 'blob',
+  })
+  const disposition = response?.headers?.['content-disposition'] || ''
+  const match = disposition.match(/filename="?([^";]+)"?/i)
+
+  return {
+    blob: response?.data,
+    fileName: match?.[1] || null,
+  }
+}
+
 export async function createStructuredTree(payload) {
   const response = await platformApi.post('/platform/structured-tree', payload)
   return response?.data?.data || null
@@ -499,10 +512,12 @@ export async function deleteStructuredNode(treeId, nodeId) {
   return response?.data?.data || null
 }
 
-export async function previewStructuredImport({ treeId, nodes }) {
+export async function previewStructuredImport({ treeId, nodes, nodeTypes, treeCode }) {
   const response = await platformApi.post('/platform/structured-import/preview', {
     treeId,
     nodes,
+    ...(Array.isArray(nodeTypes) ? { nodeTypes } : {}),
+    ...(treeCode ? { treeCode } : {}),
   })
   return response?.data || {
     previewId: '',
