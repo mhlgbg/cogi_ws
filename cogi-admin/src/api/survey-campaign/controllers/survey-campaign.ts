@@ -82,6 +82,24 @@ function handleError(ctx: any, error: any) {
   return ctx.internalServerError(message);
 }
 
+function isSurveyAssignmentWriteFrozen() {
+  const flag = String(process.env.SURVEY_ASSIGNMENT_WRITE_FREEZE || '').trim().toLowerCase();
+  return flag === '1' || flag === 'true' || flag === 'yes' || flag === 'on';
+}
+
+function rejectWhenWriteFrozen(ctx: any, operation: string) {
+  if (!isSurveyAssignmentWriteFrozen()) return false;
+  ctx.status = 503;
+  ctx.body = {
+    success: false,
+    error: {
+      message: `Survey assignment write operation is temporarily frozen: ${operation}`,
+      code: 'SURVEY_ASSIGNMENT_WRITE_FROZEN',
+    },
+  };
+  return true;
+}
+
 export default {
   async find(ctx: any) {
     const authUser = await requireAuthenticatedUser(ctx);
@@ -170,6 +188,7 @@ export default {
   async importAssignments(ctx: any) {
     const authUser = await requireAuthenticatedUser(ctx);
     if (!authUser?.id) return;
+    if (rejectWhenWriteFrozen(ctx, 'importAssignments')) return;
 
     try {
       const files = ctx.request?.files || {};

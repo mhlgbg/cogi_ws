@@ -1,6 +1,8 @@
 const ASSESSMENT_MANAGE_POLICY = {
   name: 'global::has-tenant-permission',
-  config: { key: 'learning.assessment.manage' },
+  config: {
+    keys: ['learning.assessment.manage', 'exam-campaign.manage'],
+  },
 };
 
 export default {
@@ -31,6 +33,8 @@ export default {
     { method: 'DELETE', path: '/assessment-management/assessment-sections/:id', handler: 'assessment-management.deleteAssessmentSection', config: { auth: false, policies: [ASSESSMENT_MANAGE_POLICY] } },
     { method: 'POST', path: '/assessment-management/assessment-versions/:versionId/sections/reorder', handler: 'assessment-management.reorderAssessmentSections', config: { auth: false, policies: [ASSESSMENT_MANAGE_POLICY] } },
 
+    { method: 'POST', path: '/assessment-management/assessment-sections/:sectionId/random-questions/preview', handler: 'assessment-management.previewRandomQuestionsInSection', config: { auth: false, policies: [ASSESSMENT_MANAGE_POLICY] } },
+    { method: 'POST', path: '/assessment-management/assessment-sections/:sectionId/random-questions/execute', handler: 'assessment-management.executeRandomQuestionsInSection', config: { auth: false, policies: [ASSESSMENT_MANAGE_POLICY] } },
     { method: 'POST', path: '/assessment-management/assessment-sections/:sectionId/questions', handler: 'assessment-management.addAssessmentQuestion', config: { auth: false, policies: [ASSESSMENT_MANAGE_POLICY] } },
     { method: 'PUT', path: '/assessment-management/assessment-questions/:id', handler: 'assessment-management.updateAssessmentQuestion', config: { auth: false, policies: [ASSESSMENT_MANAGE_POLICY] } },
     { method: 'DELETE', path: '/assessment-management/assessment-questions/:id', handler: 'assessment-management.removeAssessmentQuestion', config: { auth: false, policies: [ASSESSMENT_MANAGE_POLICY] } },

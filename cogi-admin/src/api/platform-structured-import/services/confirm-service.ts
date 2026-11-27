@@ -1,11 +1,20 @@
 import crypto from 'node:crypto'
+const {
+  buildUpdateDataForExistingNode,
+  getParentConflictMessageForExistingNode,
+  snapshotFromNode,
+} = require('./import-update-utils')
+const {
+  BODY_FORMAT_TEXT,
+  normalizeBodyFormat,
+  sanitizeBodyByFormat,
+  validateBodyFormatForNodeType,
+} = require('../../structured-node/services/structured-node-html')
 
 const TREE_UID = 'api::structured-tree.structured-tree'
 const NODE_UID = 'api::structured-node.structured-node'
 const NODE_TYPE_UID = 'api::structured-node-type.structured-node-type'
 const BATCH_UID = 'api::structured-import-batch.structured-import-batch'
-const ITEM_LOG_UID = 'api::structured-import-item-log.structured-import-item-log'
-
 const PREVIEW_STORE = (globalThis as any).__cogiStructuredImportPreviewStore || ((globalThis as any).__cogiStructuredImportPreviewStore = new Map())
 
 function normalizeKey(value: any): string {
@@ -68,7 +77,7 @@ async function findExistingNode(treeId: any, keyCode: any, trx?: any): Promise<a
 
   return (strapi.db.query(NODE_UID) as any).findOne({
     where: { tree: treeId, keyCode: normalized },
-    select: ['id', 'keyCode', 'title', 'body', 'requirement', 'criterion', 'sortOrder', 'metadata'],
+    select: ['id', 'keyCode', 'title', 'body', 'bodyFormat', 'requirement', 'criterion', 'sortOrder', 'metadata'],
     populate: { parent: { select: ['id', 'keyCode'] }, nodeType: { select: ['id', 'typeCode'] } },
     transacting: trx,
   })
@@ -89,34 +98,33 @@ async function resolveParentNode(treeId: any, parentKeyCode: any, trx?: any): Pr
   return parent?.id || null
 }
 
-function compareNodeData(existing: any, imported: any): boolean {
-  const existingSnapshot = {
-    title: existing.title || '',
-    body: existing.body || '',
-    requirement: existing.requirement || null,
-    criterion: existing.criterion || null,
-    metadata: existing.metadata || null,
-    parentId: (existing as any).parent?.id || null,
-    sortOrder: existing.sortOrder || 0,
-  }
+async function resolveParentForImportNode(treeId: any, parentKeyCode: any, importedNodeIdsByKey: Map<string, number>, trx?: any): Promise<number | null> {
+  const normalizedParentKeyCode = normalizeKey(parentKeyCode)
+  if (!normalizedParentKeyCode) return null
 
-  const importedSnapshot = {
-    title: imported.title || '',
-    body: imported.body || '',
-    requirement: imported.requirement || null,
-    criterion: imported.criterion || null,
-    metadata: imported.metadata || null,
-    parentId: imported.parentId || null,
-    sortOrder: imported.sortOrder || 0,
-  }
+  const importedParentId = importedNodeIdsByKey.get(normalizedParentKeyCode)
+  if (importedParentId) return Number(importedParentId)
 
-  return computeHash(existingSnapshot) === computeHash(importedSnapshot)
+  return (await resolveParentNode(treeId, normalizedParentKeyCode, trx)) || null
+}
+
+function compareNodeData(existing: any, nextData: any): boolean {
+  const existingSnapshot = snapshotFromNode({
+    ...existing,
+    parentId: (existing as any)?.parent?.id || null,
+  })
+  const nextSnapshot = snapshotFromNode({
+    ...nextData,
+    parentId: nextData?.parent ?? null,
+  })
+
+  return computeHash(existingSnapshot) === computeHash(nextSnapshot)
 }
 
 async function computeTreeSnapshotHash(treeId: any): Promise<string> {
   const rows = await strapi.db.query(NODE_UID).findMany({
     where: { tree: treeId },
-    select: ['id', 'keyCode', 'title', 'body', 'status', 'sortOrder', 'requirement', 'criterion', 'metadata'],
+    select: ['id', 'keyCode', 'title', 'body', 'bodyFormat', 'status', 'sortOrder', 'requirement', 'criterion', 'metadata'],
     populate: { nodeType: { select: ['id', 'typeCode'] }, parent: { select: ['id', 'keyCode'] } },
   })
 
@@ -126,6 +134,7 @@ async function computeTreeSnapshotHash(treeId: any): Promise<string> {
     parentKeyCode: normalizeKey(row.parent?.keyCode),
     title: row.title || '',
     body: row.body || '',
+    bodyFormat: normalizeBodyFormat(row.bodyFormat, BODY_FORMAT_TEXT),
     status: row.status || 'draft',
     sortOrder: row.sortOrder || 0,
     requirement: row.requirement || null,
@@ -156,7 +165,7 @@ export default {
         return ctx.badRequest('Preview expired')
       }
 
-      const { treeId, nodes: importNodes, summary, snapshotHash } = preview as any
+      const { treeId, nodes: importNodes, nodeTypes: importNodeTypes, summary, snapshotHash } = preview as any
       const currentSnapshotHash = await computeTreeSnapshotHash(treeId)
 
       if (snapshotHash !== currentSnapshotHash) {
@@ -183,6 +192,46 @@ export default {
         const errors: any[] = []
         let conflictFound = false
         const orderedImportNodes = sortImportNodesByParentDepth(importNodes)
+        const importedNodeIdsByKey = new Map<string, number>()
+
+        if (Array.isArray(importNodeTypes)) {
+          const seenTypeCodes = new Set<string>()
+          for (const definition of importNodeTypes) {
+            const typeCode = normalizeKey((definition as any)?.typeCode)
+            if (!typeCode || seenTypeCodes.has(typeCode)) continue
+            seenTypeCodes.add(typeCode)
+
+            const existingType = await (strapi.db.query(NODE_TYPE_UID) as any).findOne({
+              where: { typeCode },
+              select: ['id', 'typeCode'],
+              transacting: trx,
+            })
+            if (existingType) continue
+
+            const title = normalizeKey((definition as any)?.title)
+            if (!title) {
+              errors.push({
+                keyCode: typeCode,
+                error: `Node Type "${typeCode}" is missing title in JSON`,
+              })
+              conflictFound = true
+              continue
+            }
+
+            await strapi.db.query(NODE_TYPE_UID).create({
+              data: {
+                typeCode,
+                title,
+                description: (definition as any)?.description ?? null,
+                status: (definition as any)?.status === 'inactive' ? 'inactive' : 'active',
+                allowedParentTypes: (definition as any)?.allowedParentTypes ?? null,
+                metadata: (definition as any)?.metadata ?? null,
+                trees: [treeId],
+              },
+              transacting: trx,
+            } as any)
+          }
+        }
 
         for (const importNode of orderedImportNodes) {
           const typeId = await resolveNodeType(importNode.nodeTypeCode, trx)
@@ -196,48 +245,93 @@ export default {
           }
 
           const existingNode = await findExistingNode(treeId, importNode.keyCode, trx)
+          const existingNodeTypeCode = String((existingNode as any)?.nodeType?.typeCode || '').trim().toLowerCase()
+          const importNodeTypeCode = String(importNode.nodeTypeCode || '').trim().toLowerCase()
+          if (existingNode && existingNodeTypeCode && importNodeTypeCode && existingNodeTypeCode !== importNodeTypeCode) {
+            errors.push({
+              keyCode: importNode.keyCode,
+              error: `Node type change is not allowed for existing node "${importNode.keyCode}". Current type: ${existingNodeTypeCode}, requested: ${importNodeTypeCode}.`,
+            })
+            conflictFound = true
+            continue
+          }
+
+          const targetNodeTypeCode = existingNodeTypeCode || importNodeTypeCode
+          const resolvedBodyFormat = normalizeBodyFormat(importNode.bodyFormat, BODY_FORMAT_TEXT)
+          const bodyFormatValidationError = validateBodyFormatForNodeType(targetNodeTypeCode, resolvedBodyFormat)
+          if (bodyFormatValidationError) {
+            errors.push({
+              keyCode: importNode.keyCode,
+              error: bodyFormatValidationError,
+            })
+            conflictFound = true
+            continue
+          }
+
           let operation = 'created'
           let nodeId = null
 
           if (existingNode) {
-            const isSame = compareNodeData(existingNode, {
-              title: importNode.title,
-              body: importNode.body,
-              requirement: importNode.requirement,
-              criterion: importNode.criterion,
-              parentId: await resolveParentNode(treeId, importNode.parentKeyCode, trx),
-              sortOrder: importNode.sortOrder || 0,
-            })
+            const existingParentId = (existingNode as any)?.parent?.id || null
+            const parentConflictMessage = await getParentConflictMessageForExistingNode(
+              treeId,
+              importNode,
+              existingParentId,
+              (existingNode as any)?.parent?.keyCode || null,
+              resolveParentNode,
+              trx,
+            )
+
+            if (parentConflictMessage) {
+              errors.push({
+                keyCode: importNode.keyCode,
+                error: parentConflictMessage,
+              })
+              conflictFound = true
+              continue
+            }
+
+            const nextData = buildUpdateDataForExistingNode({
+              ...existingNode,
+              bodyFormat: normalizeBodyFormat((existingNode as any)?.bodyFormat, BODY_FORMAT_TEXT),
+            }, {
+              ...importNode,
+              bodyFormat: resolvedBodyFormat,
+            }, existingParentId)
+            const isSame = compareNodeData(existingNode, nextData)
 
             operation = isSame ? 'unchanged' : 'updated'
             nodeId = existingNode.id
+            importedNodeIdsByKey.set(normalizeKey(importNode.keyCode), Number(existingNode.id))
 
             if (operation === 'updated') {
-              const parentId = importNode.parentKeyCode ? await resolveParentNode(treeId, importNode.parentKeyCode, trx) : null
-              const nextMetadata = {
-                ...(existingNode.metadata || {}),
-                ...(importNode.metadata && typeof importNode.metadata === 'object' ? importNode.metadata : {}),
-              }
-              if (importNode.sourceReference !== undefined) {
-                nextMetadata.sourceReference = importNode.sourceReference || null
-              }
-
               await strapi.db.query(NODE_UID).update({
                 where: { id: nodeId },
                 data: {
-                  title: importNode.title || existingNode.title,
-                  body: importNode.body !== undefined ? importNode.body : existingNode.body,
-                  requirement: importNode.requirement !== undefined ? importNode.requirement : existingNode.requirement,
-                  criterion: importNode.criterion !== undefined ? importNode.criterion : existingNode.criterion,
-                  metadata: Object.keys(nextMetadata).length > 0 ? nextMetadata : null,
-                  parent: parentId !== undefined ? parentId : ((existingNode as any).parent?.id || null),
-                  sortOrder: importNode.sortOrder !== undefined ? importNode.sortOrder : existingNode.sortOrder,
+                  title: nextData.title,
+                  body: nextData.body,
+                  bodyFormat: nextData.bodyFormat,
+                  requirement: nextData.requirement,
+                  criterion: nextData.criterion,
+                  metadata: nextData.metadata,
+                  parent: nextData.parent,
+                  sortOrder: nextData.sortOrder,
                 },
                 transacting: trx,
               } as any)
             }
           } else {
-            const parentId = importNode.parentKeyCode ? await resolveParentNode(treeId, importNode.parentKeyCode, trx) : null
+            const parentKeyCode = normalizeKey(importNode.parentKeyCode)
+            const parentId = parentKeyCode ? await resolveParentForImportNode(treeId, parentKeyCode, importedNodeIdsByKey, trx) : null
+            if (parentKeyCode && !parentId) {
+              errors.push({
+                keyCode: importNode.keyCode,
+                error: `Parent keyCode "${parentKeyCode}" not found in this tree or in the current import batch`,
+              })
+              conflictFound = true
+              continue
+            }
+
             const nextMetadata = (() => {
               if (importNode.metadata && typeof importNode.metadata === 'object' && !Array.isArray(importNode.metadata)) {
                 return { ...importNode.metadata }
@@ -255,7 +349,8 @@ export default {
                 nodeType: typeId,
                 parent: parentId,
                 title: importNode.title || '',
-                body: importNode.body,
+                body: sanitizeBodyByFormat(importNode.body || '', resolvedBodyFormat),
+                bodyFormat: resolvedBodyFormat,
                 requirement: importNode.requirement,
                 criterion: importNode.criterion,
                 metadata: Object.keys(nextMetadata).length > 0 ? nextMetadata : null,
@@ -266,6 +361,7 @@ export default {
             } as any)
 
             nodeId = (createdNode as any).id
+            importedNodeIdsByKey.set(normalizeKey(importNode.keyCode), Number(nodeId))
           }
 
           operationLog.push({

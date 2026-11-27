@@ -1,0 +1,78 @@
+{
+  "kind": "collectionType",
+  "collectionName": "exam_retry_grants",
+  "info": {
+    "singularName": "exam-retry-grant",
+    "pluralName": "exam-retry-grants",
+    "displayName": "Exam Retry Grant"
+  },
+  "options": {
+    "draftAndPublish": false
+  },
+  "pluginOptions": {},
+  "attributes": {
+    "tenant": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::tenant.tenant",
+      "required": true
+    },
+    "assessmentSession": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::assessment-session.assessment-session",
+      "required": true
+    },
+    "sessionCandidate": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::assessment-session-candidate.assessment-session-candidate",
+      "required": true
+    },
+    "learner": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::learner.learner",
+      "required": true
+    },
+    "previousAttempt": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::assessment-attempt.assessment-attempt",
+      "required": true
+    },
+    "reason": {
+      "type": "text",
+      "required": true,
+      "minLength": 3
+    },
+    "status": {
+      "type": "enumeration",
+      "enum": ["pending", "used", "revoked", "expired"],
+      "required": true,
+      "default": "pending"
+    },
+    "grantKey": {
+      "type": "string",
+      "required": true
+    },
+    "grantedBy": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "plugin::users-permissions.user",
+      "required": true
+    },
+    "grantedAt": {
+      "type": "datetime",
+      "required": true
+    },
+    "usedAt": {
+      "type": "datetime"
+    },
+    "usedAttempt": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::assessment-attempt.assessment-attempt"
+    }
+  }
+}

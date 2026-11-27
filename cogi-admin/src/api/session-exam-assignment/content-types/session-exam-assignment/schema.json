@@ -1,0 +1,79 @@
+{
+  "kind": "collectionType",
+  "collectionName": "session_exam_assignments",
+  "info": {
+    "singularName": "session-exam-assignment",
+    "pluralName": "session-exam-assignments",
+    "displayName": "Session Exam Assignment",
+    "description": "Immutable exam form assignment for an enrolled candidate in an assessment session."
+  },
+  "options": {
+    "draftAndPublish": false
+  },
+  "pluginOptions": {
+    "content-manager": {
+      "visible": false
+    }
+  },
+  "attributes": {
+    "tenant": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::tenant.tenant",
+      "required": true
+    },
+    "assessmentSession": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::assessment-session.assessment-session",
+      "required": true
+    },
+    "sessionCandidate": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::assessment-session-candidate.assessment-session-candidate",
+      "required": true,
+      "private": true
+    },
+    "sessionExamForm": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::session-exam-form.session-exam-form",
+      "required": true,
+      "private": true
+    },
+    "attempt": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::assessment-attempt.assessment-attempt",
+      "private": true
+    },
+    "distributionKey": {
+      "type": "string",
+      "required": true,
+      "unique": true,
+      "private": true
+    },
+    "assignedAt": {
+      "type": "datetime",
+      "required": true
+    },
+    "assignmentStatus": {
+      "type": "enumeration",
+      "enum": [
+        "provisional",
+        "confirmed"
+      ]
+    },
+    "assignedBy": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "plugin::users-permissions.user",
+      "required": true
+    },
+    "metadata": {
+      "type": "json",
+      "private": true
+    }
+  }
+}

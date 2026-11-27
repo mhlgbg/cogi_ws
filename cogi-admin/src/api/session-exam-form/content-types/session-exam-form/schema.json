@@ -1,0 +1,59 @@
+{
+  "kind": "collectionType",
+  "collectionName": "session_exam_forms",
+  "info": {
+    "singularName": "session-exam-form",
+    "pluralName": "session-exam-forms",
+    "displayName": "Session Exam Form",
+    "description": "One assessment version included in an exam session's exam package."
+  },
+  "options": {
+    "draftAndPublish": false
+  },
+  "pluginOptions": {},
+  "attributes": {
+    "tenant": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::tenant.tenant",
+      "required": true
+    },
+    "assessmentSession": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::assessment-session.assessment-session",
+      "required": true
+    },
+    "assessment": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::assessment.assessment",
+      "required": true
+    },
+    "assessmentVersion": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::assessment-version.assessment-version",
+      "required": true
+    },
+    "status": {
+      "type": "enumeration",
+      "enum": ["draft", "locked"],
+      "required": true,
+      "default": "draft"
+    },
+    "snapshot": {
+      "type": "json"
+    },
+    "snapshotHash": {
+      "type": "string",
+      "maxLength": 255
+    },
+    "snapshotCompletedAt": {
+      "type": "datetime"
+    },
+    "metadata": {
+      "type": "json"
+    }
+  }
+}

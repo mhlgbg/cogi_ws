@@ -1,0 +1,55 @@
+{
+  "kind": "collectionType",
+  "collectionName": "survey_campaign_user_assignments",
+  "info": {
+    "singularName": "survey-campaign-user-assignment",
+    "pluralName": "survey-campaign-user-assignments",
+    "displayName": "Survey Campaign User Assignment",
+    "description": "Tenant-scoped assignment of user access to survey campaigns."
+  },
+  "options": {
+    "draftAndPublish": false
+  },
+  "pluginOptions": {},
+  "attributes": {
+    "tenant": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::tenant.tenant",
+      "required": true
+    },
+    "campaign": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::survey-campaign.survey-campaign",
+      "required": true
+    },
+    "user": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "plugin::users-permissions.user",
+      "required": true
+    },
+    "assignmentStatus": {
+      "type": "enumeration",
+      "enum": [
+        "active",
+        "inactive"
+      ],
+      "required": true,
+      "default": "active",
+      "index": true
+    },
+    "assignedAt": {
+      "type": "datetime"
+    },
+    "assignedBy": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "plugin::users-permissions.user"
+    },
+    "note": {
+      "type": "text"
+    }
+  }
+}

@@ -12,6 +12,7 @@ const QUESTION_STIMULUS_UID = 'api::question-stimulus.question-stimulus';
 const QUESTION_OPTION_UID = 'api::question-option.question-option';
 const FILE_ASSET_UID = 'api::file-asset.file-asset';
 const SUBJECT_UID = 'api::subject.subject';
+const KNOWLEDGE_NODE_UID = 'api::knowledge-node.knowledge-node';
 const SKILL_UID = 'api::skill.skill';
 const TENANT_UID = 'api::tenant.tenant';
 
@@ -28,6 +29,8 @@ class AssessmentManagementError extends Error {
 }
 
 const PUBLISHED_VERSION_METADATA_FIELDS = ['title', 'description', 'instructions'] as const;
+const ASSESSMENT_VERSION_CLONE_MODES = ['full', 'structure_only'] as const;
+type AssessmentVersionCloneMode = (typeof ASSESSMENT_VERSION_CLONE_MODES)[number];
 
 function extractBody(body: any) {
   if (body?.data && typeof body.data === 'object' && !Array.isArray(body.data)) return body.data;
@@ -124,6 +127,15 @@ function validateCefrValue(value: unknown, fieldName: string): CefrLevel | null 
     throw new AssessmentManagementError(400, `${fieldName} is invalid`);
   }
   return text as CefrLevel;
+}
+
+function parseAssessmentVersionCloneMode(value: unknown): AssessmentVersionCloneMode {
+  const mode = toText(value).toLowerCase();
+  if (!mode) return 'full';
+  if ((ASSESSMENT_VERSION_CLONE_MODES as readonly string[]).includes(mode)) {
+    return mode as AssessmentVersionCloneMode;
+  }
+  throw new AssessmentManagementError(400, 'mode must be one of: full, structure_only');
 }
 
 function buildPagination(query: any) {
@@ -280,6 +292,7 @@ function mapAssessmentSpeakingCriterion(row: any) {
 }
 
 function mapAssessmentVersion(row: any, options: { includeSections?: boolean } = {}) {
+  const sectionStats = summarizeAssessmentSections(row?.sections || []);
   return {
     id: normalizeId(row),
     documentId: row?.documentId || null,
@@ -301,6 +314,9 @@ function mapAssessmentVersion(row: any, options: { includeSections?: boolean } =
     assessment: mapSimpleRelation(row?.assessment),
     speakingCriteria: Array.isArray(row?.speakingCriteria) ? row.speakingCriteria.map(mapAssessmentSpeakingCriterion) : undefined,
     sections: options.includeSections && Array.isArray(row?.sections) ? row.sections.map(mapAssessmentSection) : undefined,
+    sectionCount: sectionStats.totalSections,
+    questionCount: sectionStats.totalQuestions,
+    totalPoints: sectionStats.totalPoints,
   };
 }
 
@@ -312,7 +328,21 @@ function getSectionAssessmentQuestions(section: any) {
 
 function summarizeAssessmentSections(sections: any[]) {
   return (Array.isArray(sections) ? sections : []).reduce((result, section) => {
-    const assessmentQuestions = getSectionAssessmentQuestions(section);
+    const rawAssessmentQuestions = getSectionAssessmentQuestions(section);
+    const dedupedAssessmentQuestions = [] as any[];
+    const seenIds = new Set<string>();
+    for (const item of rawAssessmentQuestions) {
+      const key = String(item?.documentId || item?.id || '').trim();
+      if (!key) {
+        dedupedAssessmentQuestions.push(item);
+        continue;
+      }
+      if (seenIds.has(key)) continue;
+      seenIds.add(key);
+      dedupedAssessmentQuestions.push(item);
+    }
+
+    const assessmentQuestions = dedupedAssessmentQuestions;
     const totalPoints = assessmentQuestions.reduce((sum: number, item: any) => sum + Number(item?.points || 0), 0);
     return {
       totalSections: result.totalSections + 1,
@@ -344,9 +374,9 @@ function toConnectRelation(ref: unknown) {
   return { connect: [relationRef] };
 }
 
-async function ensureEntityInTenant(uid: string, ref: unknown, tenantId: number | string, label: string) {
+async function ensureEntityInTenant(uid: string, ref: unknown, tenantId: number | string, label: string, populate?: unknown) {
   if (ref === null || ref === undefined || ref === '') return null;
-  const entity = await findEntityByRef(uid, ref, {
+  const entity = await findEntityByRef(uid, ref, populate ?? {
     tenant: { select: ['id', 'documentId'] },
   });
   if (!entity) throw new AssessmentManagementError(400, `${label} is invalid`);
@@ -445,7 +475,7 @@ async function findAssessmentOrThrow(id: unknown, tenantId: number | string, opt
           sections: {
             select: ['id'],
             populate: {
-              questions: { select: ['id'] },
+              questions: { select: ['id', 'documentId', 'points'] },
             },
           },
         },
@@ -532,7 +562,17 @@ async function findAssessmentSectionOrThrow(id: unknown, tenantId: number | stri
           imageAsset: { select: ['id', 'documentId', 'code', 'moduleKey', 'originalName', 'fileName', 'mimeType', 'url', 'relativePath', 'provider', 'status', 'isPublic'] },
         },
       },
-      assessmentVersion: { select: ['id', 'documentId', 'code', 'versionStatus'] },
+      assessmentVersion: {
+        select: ['id', 'documentId', 'code', 'versionStatus'],
+        populate: {
+          assessment: {
+            select: ['id', 'documentId', 'code', 'name'],
+            populate: {
+              subject: { select: ['id', 'documentId', 'code', 'title'] },
+            },
+          },
+        },
+      },
       questions: options.includeQuestions ? {
         populate: {
           question: {
@@ -544,6 +584,18 @@ async function findAssessmentSectionOrThrow(id: unknown, tenantId: number | stri
   });
   if (!row) throw new AssessmentManagementError(404, 'Assessment Section not found');
   return row;
+}
+
+function resolveAssessmentSubjectFromSection(section: any) {
+  const assessmentVersion = section?.assessmentVersion;
+  const assessment = assessmentVersion?.assessment;
+  const subject = assessment?.subject;
+  return {
+    assessmentVersion,
+    assessment,
+    subject,
+    subjectId: Number(extractRelationRef(subject) || subject?.id || 0) || null,
+  };
 }
 
 async function findAssessmentSpeakingCriterionOrThrow(id: unknown, tenantId: number | string) {
@@ -841,14 +893,7 @@ export async function getAssessmentDetail(id: unknown, tenantId: number | string
   const row = await findAssessmentOrThrow(id, tenantId, { includeVersions: true });
   return {
     ...mapAssessment(row),
-    versions: Array.isArray(row?.versions) ? row.versions.map((item: any) => {
-      const stats = summarizeAssessmentSections(item?.sections || []);
-      return {
-        ...mapAssessmentVersion(item),
-        sectionCount: stats.totalSections,
-        questionCount: stats.totalQuestions,
-      };
-    }) : [],
+    versions: Array.isArray(row?.versions) ? row.versions.map((item: any) => mapAssessmentVersion(item)) : [],
   };
 }
 
@@ -914,7 +959,7 @@ export async function listAssessmentVersions(query: Record<string, unknown> = {}
         sections: {
           select: ['id'],
           populate: {
-            questions: { select: ['id'] },
+            questions: { select: ['id', 'documentId', 'points'] },
           },
         },
       },
@@ -923,11 +968,7 @@ export async function listAssessmentVersions(query: Record<string, unknown> = {}
   ]);
 
   return {
-    data: (rows || []).map((row: any) => ({
-      ...mapAssessmentVersion(row),
-      sectionCount: summarizeAssessmentSections(row?.sections || []).totalSections,
-      questionCount: summarizeAssessmentSections(row?.sections || []).totalQuestions,
-    })),
+    data: (rows || []).map((row: any) => mapAssessmentVersion(row)),
     meta: { pagination: { page, pageSize, total, pageCount: Math.max(1, Math.ceil(total / pageSize)) } },
   };
 }
@@ -1085,6 +1126,7 @@ export async function deleteAssessmentVersion(id: unknown, tenantId: number | st
 export async function cloneAssessmentVersion(id: unknown, body: any, tenantId: number | string) {
   const source = await findAssessmentVersionOrThrow(id, tenantId, { includeSections: true });
   const payload = extractBody(body);
+  const cloneMode = parseAssessmentVersionCloneMode(payload.mode);
   const cloneData = await sanitizeAssessmentVersionPayload({
     code: payload.code,
     version: payload.version,
@@ -1106,68 +1148,76 @@ export async function cloneAssessmentVersion(id: unknown, body: any, tenantId: n
   await ensureAssessmentVersionCodeUnique(cloneData.code, tenantId);
   await ensureAssessmentVersionNumberUnique(Number(cloneData.assessment), Number(cloneData.version), tenantId);
 
-  const createdVersion = await strapi.db.query(ASSESSMENT_VERSION_UID).create({ data: cloneData });
-  const sections = Array.isArray(source?.sections) ? source.sections : [];
-  for (const section of sections) {
-    const createdSection = await strapi.db.query(ASSESSMENT_SECTION_UID).create({
-      data: {
-        code: section.code,
-        title: section.title,
-        description: section.description,
-        instruction: section.instruction,
-        instructionContentType: normalizeHtmlContentType(section.instructionContentType),
-        instructionImageAsset: extractRelationRef(section.instructionImageAsset) || section.instructionImageAsset?.id || null,
-        stimulus: extractRelationRef(section.stimulus) || section.stimulus?.id || null,
-        questionDisplayMode: normalizeQuestionDisplayMode(section.questionDisplayMode),
-        questionLayoutContent: section.questionLayoutContent || null,
-        questionLayoutContentType: normalizeQuestionLayoutContentType(section.questionLayoutContentType),
-        audioPlayLimit: section.audioPlayLimit ?? null,
-        order: section.order,
-        skill: extractRelationRef(section.skill) || section.skill?.id || null,
-        assessmentVersion: createdVersion.id,
-        tenant: tenantId,
-      },
-    });
-    const assessmentQuestions = getSectionAssessmentQuestions(section);
-    for (const assessmentQuestion of assessmentQuestions) {
-      await strapi.db.query(ASSESSMENT_QUESTION_UID).create({
+  const createdVersionId = await strapi.db.transaction(async ({ trx }: any) => {
+    const createdVersion = await strapi.db.query(ASSESSMENT_VERSION_UID).create({ data: cloneData, transacting: trx } as any);
+    const sections = Array.isArray(source?.sections) ? source.sections : [];
+    for (const section of sections) {
+      const createdSection = await strapi.db.query(ASSESSMENT_SECTION_UID).create({
         data: {
-          section: createdSection.id,
-          question: extractRelationRef(assessmentQuestion.question) || assessmentQuestion.question?.id,
-          order: assessmentQuestion.order,
-          points: assessmentQuestion.points,
-          required: assessmentQuestion.required,
-          audioPlayLimit: assessmentQuestion.audioPlayLimit,
-          allowSeek: assessmentQuestion.allowSeek,
-          minListenRatioBeforeAnswer: assessmentQuestion.minListenRatioBeforeAnswer,
-          minWords: assessmentQuestion.minWords,
-          maxWords: assessmentQuestion.maxWords,
-          config: assessmentQuestion.config,
+          code: section.code,
+          title: section.title,
+          description: section.description,
+          instruction: section.instruction,
+          instructionContentType: normalizeHtmlContentType(section.instructionContentType),
+          instructionImageAsset: extractRelationRef(section.instructionImageAsset) || section.instructionImageAsset?.id || null,
+          stimulus: extractRelationRef(section.stimulus) || section.stimulus?.id || null,
+          questionDisplayMode: normalizeQuestionDisplayMode(section.questionDisplayMode),
+          questionLayoutContent: section.questionLayoutContent || null,
+          questionLayoutContentType: normalizeQuestionLayoutContentType(section.questionLayoutContentType),
+          audioPlayLimit: section.audioPlayLimit ?? null,
+          order: section.order,
+          skill: extractRelationRef(section.skill) || section.skill?.id || null,
+          assessmentVersion: createdVersion.id,
           tenant: tenantId,
         },
-      });
+        transacting: trx,
+      } as any);
+      if (cloneMode === 'full') {
+        const assessmentQuestions = getSectionAssessmentQuestions(section);
+        for (const assessmentQuestion of assessmentQuestions) {
+          await strapi.db.query(ASSESSMENT_QUESTION_UID).create({
+            data: {
+              section: createdSection.id,
+              question: extractRelationRef(assessmentQuestion.question) || assessmentQuestion.question?.id,
+              order: assessmentQuestion.order,
+              points: assessmentQuestion.points,
+              required: assessmentQuestion.required,
+              audioPlayLimit: assessmentQuestion.audioPlayLimit,
+              allowSeek: assessmentQuestion.allowSeek,
+              minListenRatioBeforeAnswer: assessmentQuestion.minListenRatioBeforeAnswer,
+              minWords: assessmentQuestion.minWords,
+              maxWords: assessmentQuestion.maxWords,
+              config: assessmentQuestion.config,
+              tenant: tenantId,
+            },
+            transacting: trx,
+          } as any);
+        }
+      }
     }
-  }
 
-  for (const criterion of Array.isArray(source?.speakingCriteria) ? source.speakingCriteria : []) {
-    await strapi.db.query(ASSESSMENT_SPEAKING_CRITERION_UID).create({
-      data: {
-        assessmentVersion: createdVersion.id,
-        code: criterion.code,
-        label: criterion.label,
-        description: criterion.description,
-        guidance: criterion.guidance,
-        order: criterion.order,
-        maxScore: criterion.maxScore,
-        weight: criterion.weight,
-        required: criterion.required !== false,
-        status: criterion.status || 'active',
-        tenant: tenantId,
-      },
-    });
-  }
+    for (const criterion of Array.isArray(source?.speakingCriteria) ? source.speakingCriteria : []) {
+      await strapi.db.query(ASSESSMENT_SPEAKING_CRITERION_UID).create({
+        data: {
+          assessmentVersion: createdVersion.id,
+          code: criterion.code,
+          label: criterion.label,
+          description: criterion.description,
+          guidance: criterion.guidance,
+          order: criterion.order,
+          maxScore: criterion.maxScore,
+          weight: criterion.weight,
+          required: criterion.required !== false,
+          status: criterion.status || 'active',
+          tenant: tenantId,
+        },
+        transacting: trx,
+      } as any);
+    }
+    return normalizeId(createdVersion);
+  });
 
-  const row = await findAssessmentVersionOrThrow(createdVersion.id, tenantId, { includeSections: true });
+  const row = await findAssessmentVersionOrThrow(createdVersionId, tenantId, { includeSections: true });
   return mapAssessmentVersion(row, { includeSections: true });
 }
 
@@ -1299,11 +1349,347 @@ export async function reorderAssessmentSections(versionId: unknown, body: any, t
   return getAssessmentVersionDetail(version.id, tenantId);
 }
 
+function normalizeRandomQuestionDifficulty(value: unknown) {
+  const difficulty = toText(value).toLowerCase();
+  if (!['easy', 'medium', 'hard'].includes(difficulty)) {
+    throw new AssessmentManagementError(400, 'difficulty must be one of: easy, medium, hard');
+  }
+  return difficulty;
+}
+
+function shuffleList<T>(items: T[]) {
+  const copy = [...items];
+  for (let index = copy.length - 1; index > 0; index -= 1) {
+    const swapIndex = Math.floor(Math.random() * (index + 1));
+    [copy[index], copy[swapIndex]] = [copy[swapIndex], copy[index]];
+  }
+  return copy;
+}
+
+function getNextQuestionOrder(rows: any[] = []) {
+  return (Array.isArray(rows) ? rows : []).reduce((maxOrder, item) => Math.max(maxOrder, Number(item?.order || 0)), 0) + 1;
+}
+
+function parseIncludeDraftFlag(value: unknown): boolean {
+  if (value === undefined || value === null) return false;
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'true') return true;
+    if (normalized === 'false') return false;
+  }
+  throw new AssessmentManagementError(400, 'includeDraft must be a boolean');
+}
+
+async function getRandomQuestionSelectionContext(section: any, tenantId: number | string, subjectId: unknown, rows: any[], includeDraft = false) {
+  const sectionRef = extractRelationRef(section) || section?.id || section?.documentId;
+  if (!sectionRef) {
+    throw new AssessmentManagementError(400, 'section is invalid');
+  }
+
+  const subject = await ensureEntityInTenant(SUBJECT_UID, subjectId, tenantId, 'subject');
+  if (!subject) {
+    throw new AssessmentManagementError(400, 'subjectId is required');
+  }
+
+  const version = await findAssessmentVersionOrThrow(extractRelationRef(section?.assessmentVersion) || section?.assessmentVersion?.id || section?.assessmentVersion?.documentId, tenantId, { includeSections: true });
+  const versionUsedQuestionIds = new Set<number>();
+  for (const versionSection of Array.isArray(version?.sections) ? version.sections : []) {
+    for (const assessmentQuestion of getSectionAssessmentQuestions(versionSection)) {
+      const questionId = Number(extractRelationRef(assessmentQuestion?.question) || assessmentQuestion?.question?.id || 0);
+      if (Number.isInteger(questionId) && questionId > 0) {
+        versionUsedQuestionIds.add(questionId);
+      }
+    }
+  }
+
+  const normalizedRows = rows.map((row, index) => {
+    const knowledgeNodeRef = extractRelationRef(row?.knowledgeNodeId) ?? row?.knowledgeNodeId;
+    const knowledgeNodeId = toText(knowledgeNodeRef);
+    if (!knowledgeNodeId) {
+      throw new AssessmentManagementError(400, `rows[${index}].knowledgeNodeId is required`);
+    }
+    const difficulty = normalizeRandomQuestionDifficulty(row?.difficulty);
+    const count = parseRequiredInteger(row?.count, `rows[${index}].count`);
+    if (count <= 0) {
+      throw new AssessmentManagementError(400, `rows[${index}].count must be greater than 0`);
+    }
+    const points = parseOptionalDecimal(row?.points ?? 1, `rows[${index}].points`) ?? 1;
+    return {
+      knowledgeNodeId,
+      knowledgeNodeRef: row?.knowledgeNodeId,
+      difficulty,
+      count,
+      points,
+      order: index,
+    };
+  });
+
+  const mergedRows = new Map<string, { knowledgeNodeId: string; difficulty: string; count: number; points: number; order: number }>();
+  for (const row of normalizedRows) {
+    const key = `${row.knowledgeNodeId}::${row.difficulty}`;
+    const current = mergedRows.get(key);
+    if (current) {
+      current.count += row.count;
+      current.points = row.points;
+      current.order = Math.min(current.order, row.order);
+    } else {
+      mergedRows.set(key, { ...row });
+    }
+  }
+
+  const rowPlans = Array.from(mergedRows.values()).sort((left, right) => left.order - right.order);
+  const rowResults = [] as any[];
+  const warnings: string[] = [];
+  if (rowPlans.length !== normalizedRows.length) {
+    warnings.push('Có các hàng ma trận trùng điều kiện; câu hỏi đã chọn sẽ được gộp theo knowledge node + difficulty.');
+  }
+
+  for (const row of rowPlans) {
+    const knowledgeNode = await ensureEntityInTenant(KNOWLEDGE_NODE_UID, row.knowledgeNodeId, tenantId, 'knowledgeNode', {
+      subject: { select: ['id', 'documentId'] },
+      tenant: { select: ['id', 'documentId'] },
+    });
+    if (String(extractRelationRef(knowledgeNode?.subject) || knowledgeNode?.subject?.id || '') !== String(subject.id)) {
+      throw new AssessmentManagementError(400, `Knowledge node ${row.knowledgeNodeId} does not belong to the selected subject`);
+    }
+
+    const questionStatusFilter = includeDraft
+      ? { $or: [{ questionStatus: 'active' }, { questionStatus: 'draft' }] }
+      : { questionStatus: 'active' };
+
+    const candidateRows = await strapi.db.query(QUESTION_UID).findMany({
+      where: mergeTenantWhere({
+        $and: [
+          { subject: whereByParam(subject.id) },
+          { knowledgeNode: whereByParam(knowledgeNode.id) },
+          { difficulty: row.difficulty },
+          questionStatusFilter,
+        ],
+      }, tenantId),
+      select: ['id'],
+    });
+
+    const matchedIds = (candidateRows || [])
+      .map((entry: any) => Number(entry?.id || 0))
+      .filter((id: number) => Number.isInteger(id) && id > 0);
+
+    const existingIds = matchedIds.filter((id) => versionUsedQuestionIds.has(id));
+    const availableIds = matchedIds.filter((id) => !versionUsedQuestionIds.has(id));
+    const requestedCount = Number(row.count);
+    const shortageCount = Math.max(0, requestedCount - availableIds.length);
+
+    rowResults.push({
+      knowledgeNodeId: Number(knowledgeNode.id),
+      knowledgeNodeCode: knowledgeNode.code || knowledgeNode.title || '',
+      knowledgeNodeTitle: knowledgeNode.title || knowledgeNode.code || '',
+      difficulty: row.difficulty,
+      requestedCount,
+      points: Number(row.points),
+      matchedCount: matchedIds.length,
+      existingCount: existingIds.length,
+      availableCount: availableIds.length,
+      shortageCount,
+      status: availableIds.length >= requestedCount ? 'enough' : availableIds.length > 0 ? 'insufficient' : 'none',
+      isEnough: availableIds.length >= requestedCount,
+      candidateIds: availableIds,
+    });
+  }
+
+  const totalRequired = rowResults.reduce((sum, row) => sum + Number(row.requestedCount || 0), 0);
+  const totalPoints = rowResults.reduce((sum, row) => sum + Number(row.requestedCount || 0) * Number(row.points || 0), 0);
+  const globalAvailableIds = new Set<number>();
+  for (const row of rowResults) {
+    for (const id of row.candidateIds || []) {
+      globalAvailableIds.add(Number(id));
+    }
+  }
+  const globalAvailableCount = globalAvailableIds.size;
+  const globalShortageCount = Math.max(0, totalRequired - globalAvailableCount);
+  const isEnough = globalShortageCount === 0;
+
+  return {
+    subject,
+    version,
+    totalRequired,
+    totalPoints,
+    totalAvailable: globalAvailableCount,
+    totalShortage: globalShortageCount,
+    isEnough,
+    rows: rowResults,
+    warnings,
+  };
+}
+
+export async function previewRandomQuestionsInSection(sectionId: unknown, body: any, tenantId: number | string) {
+  const section = await findAssessmentSectionOrThrow(sectionId, tenantId, { includeQuestions: true });
+  ensureVersionDraft(section?.assessmentVersion);
+  const payload = extractBody(body);
+  const rows = Array.isArray(payload?.rows) ? payload.rows : [];
+  const includeDraft = parseIncludeDraftFlag(payload?.includeDraft);
+
+  const assessmentSubject = resolveAssessmentSubjectFromSection(section);
+  if (!assessmentSubject.subjectId) {
+    throw new AssessmentManagementError(400, 'Assessment subject is required before adding questions');
+  }
+
+  const requestedSubjectIdRaw = payload?.subjectId ?? payload?.subject;
+  if (requestedSubjectIdRaw !== undefined && requestedSubjectIdRaw !== null && requestedSubjectIdRaw !== '') {
+    const requestedSubjectId = Number(requestedSubjectIdRaw);
+    if (!Number.isInteger(requestedSubjectId) || requestedSubjectId <= 0 || requestedSubjectId !== Number(assessmentSubject.subjectId)) {
+      throw new AssessmentManagementError(400, 'subjectId does not match assessment subject');
+    }
+  }
+
+  if (!rows.length) {
+    throw new AssessmentManagementError(400, 'rows must contain at least one matrix row');
+  }
+
+  const context = await getRandomQuestionSelectionContext(section, tenantId, assessmentSubject.subjectId, rows, includeDraft);
+  const insufficientRows = context.rows.filter((row) => !row.isEnough);
+
+  return {
+    sectionId: section.id,
+    subjectId: context.subject.id,
+    totalRequired: context.totalRequired,
+    totalPoints: context.totalPoints,
+    totalAvailable: context.totalAvailable,
+    totalShortage: context.totalShortage,
+    isEnough: context.isEnough,
+    rows: context.rows.map((row) => ({
+      knowledgeNodeId: row.knowledgeNodeId,
+      knowledgeNodeCode: row.knowledgeNodeCode,
+      knowledgeNodeTitle: row.knowledgeNodeTitle,
+      difficulty: row.difficulty,
+      requestedCount: row.requestedCount,
+      matchedCount: row.matchedCount,
+      existingCount: row.existingCount,
+      availableCount: row.availableCount,
+      shortageCount: row.shortageCount,
+      status: row.status,
+      points: row.points,
+      isEnough: row.isEnough,
+    })),
+    warnings: context.warnings,
+    insufficientRows: insufficientRows.map((row) => ({
+      knowledgeNodeId: row.knowledgeNodeId,
+      difficulty: row.difficulty,
+      requestedCount: row.requestedCount,
+      matchedCount: row.matchedCount,
+      existingCount: row.existingCount,
+      availableCount: row.availableCount,
+      shortageCount: row.shortageCount,
+    })),
+  };
+}
+
+export async function executeRandomQuestionsInSection(sectionId: unknown, body: any, tenantId: number | string) {
+  const section = await findAssessmentSectionOrThrow(sectionId, tenantId, { includeQuestions: true });
+  ensureVersionDraft(section?.assessmentVersion);
+  const payload = extractBody(body);
+  const rows = Array.isArray(payload?.rows) ? payload.rows : [];
+  const includeDraft = parseIncludeDraftFlag(payload?.includeDraft);
+
+  const assessmentSubject = resolveAssessmentSubjectFromSection(section);
+  if (!assessmentSubject.subjectId) {
+    throw new AssessmentManagementError(400, 'Assessment subject is required before adding questions');
+  }
+
+  const requestedSubjectIdRaw = payload?.subjectId ?? payload?.subject;
+  if (requestedSubjectIdRaw !== undefined && requestedSubjectIdRaw !== null && requestedSubjectIdRaw !== '') {
+    const requestedSubjectId = Number(requestedSubjectIdRaw);
+    if (!Number.isInteger(requestedSubjectId) || requestedSubjectId <= 0 || requestedSubjectId !== Number(assessmentSubject.subjectId)) {
+      throw new AssessmentManagementError(400, 'subjectId does not match assessment subject');
+    }
+  }
+
+  if (!rows.length) {
+    throw new AssessmentManagementError(400, 'rows must contain at least one matrix row');
+  }
+
+  const context = await getRandomQuestionSelectionContext(section, tenantId, assessmentSubject.subjectId, rows, includeDraft);
+  const insufficientRows = context.rows.filter((row) => !row.isEnough);
+  if (!context.isEnough || insufficientRows.length > 0) {
+    throw new AssessmentManagementError(400, `Không đủ câu hỏi trong ngân hàng để đáp ứng ma trận. Thiếu ${context.totalShortage || 0} câu. Vui lòng giảm số câu hoặc đổi điều kiện lọc.`);
+  }
+
+  const sectionQuestions = getSectionAssessmentQuestions(section);
+  const baseOrder = getNextQuestionOrder(sectionQuestions);
+  const selectedRows: any[] = [];
+  const reservedIds = new Set<number>();
+  let createdCount = 0;
+
+  await strapi.db.transaction(async ({ trx }: any) => {
+    for (const row of context.rows) {
+      const availableIds = (row.candidateIds || []).filter((id: number) => !reservedIds.has(id));
+      if (availableIds.length < Number(row.requestedCount)) {
+        throw new AssessmentManagementError(400, `Không đủ câu hỏi cho knowledgeNode ${row.knowledgeNodeId} - ${row.difficulty}.`);
+      }
+
+      const selectedIds: number[] = shuffleList<number>(availableIds).slice(0, Number(row.requestedCount));
+      for (const questionId of selectedIds) {
+        reservedIds.add(questionId);
+      }
+
+      for (const questionId of selectedIds) {
+        const created = await strapi.db.query(ASSESSMENT_QUESTION_UID).create({
+          data: {
+            section: section.id,
+            question: questionId,
+            order: baseOrder + createdCount,
+            points: Number(row.points || 0),
+            required: true,
+            allowSeek: true,
+            tenant: tenantId,
+          },
+          transacting: trx,
+        } as any);
+
+        const mapped = await findAssessmentQuestionOrThrow(created?.id || created?.documentId || questionId, tenantId);
+        selectedRows.push(mapAssessmentQuestion(mapped));
+        createdCount += 1;
+      }
+    }
+  });
+
+  return {
+    sectionId: section.id,
+    subjectId: context.subject.id,
+    totalRequired: context.totalRequired,
+    totalPoints: context.totalPoints,
+    totalAdded: selectedRows.length,
+    rows: context.rows.map((row) => ({
+      knowledgeNodeId: row.knowledgeNodeId,
+      difficulty: row.difficulty,
+      requestedCount: row.requestedCount,
+      points: row.points,
+      addedCount: selectedRows.filter((item) => item?.question?.knowledgeNode?.id === row.knowledgeNodeId && item?.question?.difficulty === row.difficulty).length,
+    })),
+    questions: selectedRows,
+  };
+}
+
 export async function addAssessmentQuestion(body: any, tenantId: number | string) {
   const data = await sanitizeAssessmentQuestionPayload(body, tenantId);
   const section = await findAssessmentSectionOrThrow(data.section, tenantId, { includeQuestions: true });
   ensureVersionDraft(section?.assessmentVersion);
-  const questionEntity = await ensureEntityInTenant(QUESTION_UID, data.question, tenantId, 'question');
+  const questionEntity = await ensureEntityInTenant(QUESTION_UID, data.question, tenantId, 'question', {
+    tenant: { select: ['id', 'documentId'] },
+    subject: { select: ['id', 'documentId', 'code', 'title'] },
+  });
+  const assessmentSubject = resolveAssessmentSubjectFromSection(section);
+  if (!assessmentSubject.subjectId) {
+    throw new AssessmentManagementError(400, 'Assessment subject is required before adding questions');
+  }
+
+  const questionSubjectId = Number(extractRelationRef(questionEntity?.subject) || questionEntity?.subject?.id || 0) || null;
+  if (!questionSubjectId) {
+    throw new AssessmentManagementError(400, 'Question subject is required');
+  }
+  if (Number(questionSubjectId) !== Number(assessmentSubject.subjectId)) {
+    throw new AssessmentManagementError(400, 'Question subject does not match assessment subject');
+  }
+
   await ensureAssessmentQuestionUnique(Number(data.section), Number(data.question), tenantId);
   let created: any;
   try {

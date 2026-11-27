@@ -1,0 +1,60 @@
+{
+  "kind": "collectionType",
+  "collectionName": "exam_campaigns",
+  "info": {
+    "singularName": "exam-campaign",
+    "pluralName": "exam-campaigns",
+    "displayName": "Exam Campaign",
+    "description": "Tenant-scoped campaign organizing exam sessions across multiple slots."
+  },
+  "options": {
+    "draftAndPublish": false
+  },
+  "pluginOptions": {},
+  "attributes": {
+    "tenant": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::tenant.tenant",
+      "required": true
+    },
+    "code": {
+      "type": "string",
+      "required": true,
+      "maxLength": 100,
+      "index": true
+    },
+    "name": {
+      "type": "string",
+      "required": true,
+      "maxLength": 200
+    },
+    "description": {
+      "type": "richtext"
+    },
+    "startDate": {
+      "type": "date"
+    },
+    "endDate": {
+      "type": "date"
+    },
+    "status": {
+      "type": "enumeration",
+      "enum": ["draft", "ready", "archived"],
+      "required": true,
+      "default": "draft"
+    },
+    "slots": {
+      "type": "relation",
+      "relation": "oneToMany",
+      "target": "api::exam-slot.exam-slot",
+      "mappedBy": "campaign"
+    },
+    "sessions": {
+      "type": "relation",
+      "relation": "oneToMany",
+      "target": "api::assessment-session.assessment-session",
+      "mappedBy": "campaign"
+    }
+  }
+}

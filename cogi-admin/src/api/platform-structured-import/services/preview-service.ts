@@ -1,9 +1,18 @@
 import crypto from 'node:crypto'
+const {
+  buildUpdateDataForExistingNode,
+  getParentConflictMessageForExistingNode,
+  snapshotFromNode,
+} = require('./import-update-utils')
+const {
+  BODY_FORMAT_TEXT,
+  normalizeBodyFormat,
+  validateBodyFormatForNodeType,
+} = require('../../structured-node/services/structured-node-html')
 
 const TREE_UID = 'api::structured-tree.structured-tree'
 const NODE_UID = 'api::structured-node.structured-node'
 const NODE_TYPE_UID = 'api::structured-node-type.structured-node-type'
-const BATCH_UID = 'api::structured-import-batch.structured-import-batch'
 
 const MAX_FILE_BYTES = 5 * 1024 * 1024
 const MAX_NODES = 5000
@@ -13,7 +22,7 @@ const PREVIEW_TTL_MS = 15 * 60 * 1000
 async function computeTreeSnapshotHash(treeId: any): Promise<string> {
   const rows = await strapi.db.query(NODE_UID).findMany({
     where: { tree: treeId },
-    select: ['id', 'keyCode', 'title', 'body', 'status', 'sortOrder', 'requirement', 'criterion', 'metadata'],
+    select: ['id', 'keyCode', 'title', 'body', 'bodyFormat', 'status', 'sortOrder', 'requirement', 'criterion', 'metadata'],
     populate: { nodeType: { select: ['id', 'typeCode'] }, parent: { select: ['id', 'keyCode'] } },
   })
 
@@ -23,6 +32,7 @@ async function computeTreeSnapshotHash(treeId: any): Promise<string> {
     parentKeyCode: normalizeKey(row.parent?.keyCode),
     title: row.title || '',
     body: row.body || '',
+    bodyFormat: normalizeBodyFormat(row.bodyFormat, BODY_FORMAT_TEXT),
     status: row.status || 'draft',
     sortOrder: row.sortOrder || 0,
     requirement: row.requirement || null,
@@ -48,6 +58,9 @@ function validateNodeData(node: any): string[] {
   if (!node.nodeTypeCode) errors.push('nodeTypeCode is required')
   if (node.title !== undefined && typeof node.title !== 'string') errors.push('title must be a string')
   if (node.body !== undefined && typeof node.body !== 'string') errors.push('body must be a string')
+  if (node.bodyFormat !== undefined && !['text', 'html'].includes(String(node.bodyFormat).trim().toLowerCase())) {
+    errors.push('bodyFormat must be one of: text, html')
+  }
   return errors
 }
 
@@ -69,12 +82,26 @@ async function findExistingNode(treeId: any, keyCode: any): Promise<any> {
 
   return strapi.db.query(NODE_UID).findOne({
     where: { tree: treeId, keyCode: normalized },
-    select: ['id', 'keyCode', 'title', 'body', 'requirement', 'criterion', 'metadata', 'status', 'sortOrder'],
+    select: ['id', 'keyCode', 'title', 'body', 'bodyFormat', 'requirement', 'criterion', 'metadata', 'status', 'sortOrder'],
     populate: {
       nodeType: { select: ['id', 'typeCode'] },
       parent: { select: ['id', 'keyCode'] },
     },
   })
+}
+
+async function resolveParentNode(treeId: any, parentKeyCode: any): Promise<any> {
+  if (!parentKeyCode) return null
+
+  const normalized = normalizeKey(parentKeyCode)
+  if (!normalized) return null
+
+  const parent = await strapi.db.query(NODE_UID).findOne({
+    where: { tree: treeId, keyCode: normalized },
+    select: ['id'],
+  })
+
+  return parent?.id || null
 }
 
 function detectCycleInNodes(nodes: any[], nodeToParentMap: Map<any, any>): any[] {
@@ -108,7 +135,7 @@ function detectCycleInNodes(nodes: any[], nodeToParentMap: Map<any, any>): any[]
 
 export default {
   async preview(ctx: any) {
-    const { treeId, nodes } = ctx.request.body
+    const { treeId, nodes, nodeTypes, treeCode: exportedTreeCode } = ctx.request.body
 
     if (!treeId) {
       return ctx.badRequest('treeId is required')
@@ -128,7 +155,7 @@ export default {
         return ctx.notFound('Tree not found')
       }
 
-      const payloadHash = computeHash({ treeId, nodes })
+      const payloadHash = computeHash({ treeId, nodes, nodeTypes: nodeTypes || null, treeCode: exportedTreeCode || null })
       const currentSnapshotHash = await computeTreeSnapshotHash(treeId)
       const previewId = `preview-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`
 
@@ -136,6 +163,89 @@ export default {
       const nodeIndexMap = new Map()
       const parentRefMap = new Map()
       const summary: Record<string, any> = { new: 0, updated: 0, unchanged: 0, conflicts: 0, errors: [] }
+      const nodeTypeSummary: Record<string, any> = {
+        existing: [],
+        missing: [],
+        conflicts: [],
+      }
+      const missingTypeCodes = new Set<string>()
+
+      if (Array.isArray(nodeTypes)) {
+        const seenTypeCodes = new Set<string>()
+        for (const definition of nodeTypes) {
+          const typeCode = normalizeKey((definition as any)?.typeCode)
+          if (!typeCode) {
+            nodeTypeSummary.conflicts.push({
+              typeCode: '',
+              errors: ['Node type definition is missing typeCode'],
+            })
+            summary.conflicts++
+            continue
+          }
+          if (seenTypeCodes.has(typeCode)) {
+            nodeTypeSummary.conflicts.push({
+              typeCode,
+              errors: ['Duplicate typeCode within nodeTypes'],
+            })
+            summary.conflicts++
+            continue
+          }
+          seenTypeCodes.add(typeCode)
+
+          const existingType = await strapi.db.query(NODE_TYPE_UID).findOne({
+            where: { typeCode },
+            select: ['id', 'typeCode', 'title', 'description', 'status', 'allowedParentTypes', 'metadata'],
+          })
+
+          if (!existingType) {
+            if (!normalizeKey((definition as any)?.title)) {
+              nodeTypeSummary.conflicts.push({
+                typeCode,
+                errors: ['Missing Node Type title'],
+              })
+              summary.conflicts++
+              continue
+            }
+            missingTypeCodes.add(typeCode)
+            nodeTypeSummary.missing.push({
+              typeCode,
+              title: String((definition as any)?.title || ''),
+            })
+            continue
+          }
+
+          const definitionConflicts: string[] = []
+          for (const fieldName of ['title', 'description', 'status', 'allowedParentTypes', 'metadata']) {
+            if (!Object.prototype.hasOwnProperty.call(definition || {}, fieldName)) continue
+            const importedValue = (definition as any)[fieldName] ?? null
+            const existingValue = (existingType as any)[fieldName] ?? null
+            if (JSON.stringify(importedValue) !== JSON.stringify(existingValue)) {
+              definitionConflicts.push(fieldName)
+            }
+          }
+
+          if (definitionConflicts.length > 0) {
+            nodeTypeSummary.conflicts.push({
+              typeCode,
+              errors: [`Existing definition differs in: ${definitionConflicts.join(', ')}. Existing values will be preserved.`],
+            })
+          } else {
+            nodeTypeSummary.existing.push({
+              typeCode,
+              title: (existingType as any)?.title || '',
+            })
+          }
+        }
+      }
+
+      const treeCodeMismatch = exportedTreeCode
+        && normalizeKey(exportedTreeCode) !== normalizeKey((tree as any).treeCode)
+        ? {
+            exportedTreeCode: normalizeKey(exportedTreeCode),
+            selectedTreeCode: normalizeKey((tree as any).treeCode),
+            message: 'JSON treeCode does not match the selected tree. Import will use the selected treeId only.',
+          }
+        : null
 
       for (let i = 0; i < nodes.length; i++) {
         const nodeData = nodes[i]
@@ -187,8 +297,24 @@ export default {
           continue
         }
 
+        const parentKeyCode = normalizeKey((nodeData as any)?.parentKeyCode)
+        if (parentKeyCode) {
+          const parentExistsInTree = !!(await resolveParentNode(treeId, parentKeyCode))
+          const parentExistsInImport = nodeIndexMap.has(parentKeyCode)
+          if (!parentExistsInTree && !parentExistsInImport) {
+            validationErrors.push({
+              rowNumber: (nodeData as any).rowNumber,
+              keyCode: nodeData.keyCode,
+              errors: [`Parent keyCode "${parentKeyCode}" not found in this tree or in the current import batch`],
+            })
+            summary.conflicts++
+            continue
+          }
+        }
+
         const typeId = await resolveNodeType(treeId, nodeData.nodeTypeCode)
-        if (!typeId) {
+        const importedTypeCode = normalizeKey(nodeData.nodeTypeCode)
+        if (!typeId && !missingTypeCodes.has(importedTypeCode)) {
           validationErrors.push({
             rowNumber: (nodeData as any).rowNumber,
             keyCode: nodeData.keyCode,
@@ -199,26 +325,76 @@ export default {
         }
 
         const existingNode = await findExistingNode(treeId, nodeData.keyCode)
+        const existingNodeTypeCode = String((existingNode as any)?.nodeType?.typeCode || '').trim().toLowerCase()
+        const importNodeTypeCode = String((nodeData as any)?.nodeTypeCode || '').trim().toLowerCase()
+        if (existingNode && existingNodeTypeCode && importNodeTypeCode && existingNodeTypeCode !== importNodeTypeCode) {
+          validationErrors.push({
+            rowNumber: (nodeData as any).rowNumber,
+            keyCode: nodeData.keyCode,
+            errors: [`Node type change is not allowed for existing node "${nodeData.keyCode}". Current type: ${existingNodeTypeCode}, requested: ${importNodeTypeCode}.`],
+          })
+          summary.conflicts++
+          continue
+        }
+
+        const targetNodeTypeCode = existingNodeTypeCode || importNodeTypeCode
+        const resolvedBodyFormat = normalizeBodyFormat((nodeData as any)?.bodyFormat, BODY_FORMAT_TEXT)
+        const bodyFormatValidationError = validateBodyFormatForNodeType(targetNodeTypeCode, resolvedBodyFormat)
+        if (bodyFormatValidationError) {
+          validationErrors.push({
+            rowNumber: (nodeData as any).rowNumber,
+            keyCode: nodeData.keyCode,
+            errors: [bodyFormatValidationError],
+          })
+          summary.conflicts++
+          continue
+        }
 
         if (existingNode) {
+          const existingParentId = (existingNode as any)?.parent?.id || null
+          const parentConflictMessage = await getParentConflictMessageForExistingNode(
+            treeId,
+            nodeData,
+            existingParentId,
+            (existingNode as any)?.parent?.keyCode || null,
+            resolveParentNode,
+            null,
+          )
+
+          if (parentConflictMessage) {
+            validationErrors.push({
+              rowNumber: (nodeData as any).rowNumber,
+              keyCode: nodeData.keyCode,
+              errors: [parentConflictMessage],
+            })
+            summary.conflicts++
+            continue
+          }
+
+          const nextData = buildUpdateDataForExistingNode({
+            ...existingNode,
+            bodyFormat: normalizeBodyFormat((existingNode as any)?.bodyFormat, BODY_FORMAT_TEXT),
+          }, {
+            ...nodeData,
+            bodyFormat: resolvedBodyFormat,
+          }, existingParentId)
+
           const newDataHash = computeHash({
             keyCode: normalizedKeyCode,
             nodeTypeCode: nodeData.nodeTypeCode,
-            title: nodeData.title,
-            body: nodeData.body,
-            requirement: nodeData.requirement,
-            criterion: nodeData.criterion,
-            metadata: nodeData.metadata || { sourceReference: nodeData.sourceReference || null },
+            ...snapshotFromNode({
+              ...nextData,
+              parentId: nextData.parent ?? null,
+            }),
           })
 
           const existingDataHash = computeHash({
             keyCode: existingNode.keyCode,
             nodeTypeCode: (existingNode as any).nodeType?.typeCode,
-            title: existingNode.title,
-            body: existingNode.body,
-            requirement: existingNode.requirement,
-            criterion: existingNode.criterion,
-            metadata: existingNode.metadata || null,
+            ...snapshotFromNode({
+              ...existingNode,
+              parentId: (existingNode as any)?.parent?.id || null,
+            }),
           })
 
           if (newDataHash === existingDataHash) {
@@ -235,6 +411,9 @@ export default {
         previewId,
         treeId,
         treCode: (tree as any).treeCode,
+        treeCode: normalizeKey((tree as any).treeCode),
+        exportedTreeCode: exportedTreeCode ? normalizeKey(exportedTreeCode) : null,
+        treeCodeMismatch,
         timestamp: new Date().toISOString(),
         expiresAt: new Date(Date.now() + PREVIEW_TTL_MS).toISOString(),
         payloadHash,
@@ -243,6 +422,8 @@ export default {
         validationErrors,
         summary,
         nodes: Array.from(nodeIndexMap.values()),
+        nodeTypes: Array.isArray(nodeTypes) ? nodeTypes : null,
+        nodeTypeSummary,
       }
 
       PREVIEW_STORE.set(previewId, preview)
@@ -257,6 +438,8 @@ export default {
         summary,
         validationErrors: validationErrors.slice(0, 100),
         warnings: validationErrors.length > 100 ? `Showing first 100 errors, total: ${validationErrors.length}` : undefined,
+        nodeTypeSummary,
+        treeCodeMismatch,
       }
     } catch (error: any) {
       ctx.internalServerError(error.message)

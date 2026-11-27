@@ -1,0 +1,60 @@
+{
+  "kind": "collectionType",
+  "collectionName": "exam_slots",
+  "info": {
+    "singularName": "exam-slot",
+    "pluralName": "exam-slots",
+    "displayName": "Exam Slot",
+    "description": "An exam slot within a campaign; multiple sessions may operate in one slot."
+  },
+  "options": {
+    "draftAndPublish": false
+  },
+  "pluginOptions": {},
+  "attributes": {
+    "tenant": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::tenant.tenant",
+      "required": true
+    },
+    "campaign": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::exam-campaign.exam-campaign",
+      "inversedBy": "slots",
+      "required": true
+    },
+    "code": {
+      "type": "string",
+      "required": true,
+      "maxLength": 100,
+      "index": true
+    },
+    "name": {
+      "type": "string",
+      "required": true,
+      "maxLength": 200
+    },
+    "startAt": {
+      "type": "datetime",
+      "required": true
+    },
+    "endAt": {
+      "type": "datetime",
+      "required": true
+    },
+    "status": {
+      "type": "enumeration",
+      "enum": ["draft", "ready", "archived"],
+      "required": true,
+      "default": "draft"
+    },
+    "sessions": {
+      "type": "relation",
+      "relation": "oneToMany",
+      "target": "api::assessment-session.assessment-session",
+      "mappedBy": "slot"
+    }
+  }
+}

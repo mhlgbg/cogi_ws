@@ -1,5 +1,13 @@
 import { mergeTenantWhere } from '../../../utils/tenant-scope';
 import { buildRestoreData, buildSoftDeleteData, mergeTenantSoftDeleteWhere } from '../../../utils/soft-delete';
+import {
+  buildSurveyAssignmentDedupeKey,
+  buildSurveyAssignmentBusinessIdentity,
+  buildSurveyAssignmentIdentityWhere,
+  isSurveyAssignmentDedupeUniqueViolation,
+  normalizeSurveyAssignmentContextType,
+  SurveyAssignmentBusinessIdentity,
+} from './assignment-identity';
 
 const SURVEY_ASSIGNMENT_UID = 'api::survey-assignment.survey-assignment';
 const SURVEY_CAMPAIGN_UID = 'api::survey-campaign.survey-campaign';
@@ -28,8 +36,8 @@ function toTrimmedString(value: unknown): string {
 }
 
 function toContextType(value: unknown): 'COURSE_LECTURER' | 'GRADUATION_EXIT' {
-  const normalized = toTrimmedString(value).toUpperCase();
-  if (normalized === 'COURSE_LECTURER' || normalized === 'GRADUATION_EXIT') {
+  const normalized = normalizeSurveyAssignmentContextType(value);
+  if (normalized) {
     return normalized;
   }
 
@@ -143,47 +151,31 @@ function buildDeletedFilter(query: any) {
   };
 }
 
-function buildDuplicateWhere(options: {
-  tenantId: number | string;
-  campaignId: number;
-  respondentId: number;
-  contextType: 'COURSE_LECTURER' | 'GRADUATION_EXIT';
-  classSectionId?: string;
-  lecturerId?: string;
-}) {
-  const duplicateWhere: Record<string, unknown> = {
-    tenant: {
-      id: {
-        $eq: options.tenantId,
-      },
-    },
-    survey_campaign: {
-      id: {
-        $eq: options.campaignId,
-      },
-    },
-    respondent: {
-      id: {
-        $eq: options.respondentId,
-      },
-    },
-  };
+function buildAssignmentIdentityFromRow(row: any, tenantId: number | string): SurveyAssignmentBusinessIdentity {
+  return buildSurveyAssignmentBusinessIdentity({
+    tenantId,
+    campaignId: Number(row?.survey_campaign?.id || row?.survey_campaign || 0),
+    respondentId: Number(row?.respondent?.id || row?.respondent || 0),
+    contextType: toContextType(row?.contextType),
+    courseId: row?.courseId,
+    classSectionId: row?.classSectionId,
+    lecturerId: row?.lecturerId,
+  });
+}
 
-  if (options.contextType === 'COURSE_LECTURER') {
-    duplicateWhere.classSectionId = options.classSectionId || '';
-    duplicateWhere.lecturerId = options.lecturerId || '';
-  }
+async function findActiveAssignmentConflict(
+  identity: SurveyAssignmentBusinessIdentity,
+  excludeAssignmentId?: number | null,
+) {
+  const where = buildSurveyAssignmentIdentityWhere(identity, {
+    activeOnly: true,
+    excludeAssignmentId: Number.isInteger(excludeAssignmentId) ? Number(excludeAssignmentId) : null,
+  });
 
-  return {
-    $and: [
-      duplicateWhere,
-      {
-        isDeleted: {
-          $ne: true,
-        },
-      },
-    ],
-  };
+  return strapi.db.query(SURVEY_ASSIGNMENT_UID).findOne({
+    where,
+    select: ['id'],
+  });
 }
 
 async function buildAssignmentWhere(query: any, tenantId: number | string, campaignId: number) {
@@ -282,46 +274,55 @@ export async function createSurveyAssignment(payload: any, tenantId: number | st
   const campaign = await findCampaignOrThrow(payload?.campaignId, tenantId);
   const contextType = toContextType(payload?.contextType);
   const respondent = await findRespondentByStudentCode(payload?.studentCode);
-  const courseId = toTrimmedString(payload?.courseId);
+  const courseId = toTrimmedString(payload?.courseId).toUpperCase();
   const courseName = toTrimmedString(payload?.courseName);
-  const lecturerId = toTrimmedString(payload?.lecturerId);
+  const lecturerId = toTrimmedString(payload?.lecturerId).toUpperCase();
   const lecturerName = toTrimmedString(payload?.lecturerName);
-  const classSectionId = toTrimmedString(payload?.classSectionId);
+  const classSectionId = toTrimmedString(payload?.classSectionId).toUpperCase();
 
-  const duplicateWhere = buildDuplicateWhere({
+  const identity = buildSurveyAssignmentBusinessIdentity({
     tenantId,
     campaignId: Number(campaign.id),
     respondentId: Number(respondent.id),
     contextType,
+    courseId,
     classSectionId,
     lecturerId,
   });
 
-  const existing = await strapi.db.query(SURVEY_ASSIGNMENT_UID).findOne({
-    where: duplicateWhere,
-    select: ['id'],
-  });
+  const existing = await findActiveAssignmentConflict(identity);
 
   if (existing?.id) {
     throw new SurveyAssignmentError(409, 'Assignment already exists');
   }
 
-  const createdEntity = await strapi.entityService.create(SURVEY_ASSIGNMENT_UID, {
-    data: {
-      tenant: tenantId,
-      survey_campaign: campaign.id,
-      respondent: respondent.id,
-      contextType,
-      courseId,
-      courseName,
-      lecturerId,
-      lecturerName,
-      classSectionId,
-      isDeleted: false,
-      deletedAt: null,
-      deletedBy: null,
-    } as any,
-  }) as any;
+  const dedupeKey = buildSurveyAssignmentDedupeKey(identity);
+
+  let createdEntity: any;
+  try {
+    createdEntity = await strapi.entityService.create(SURVEY_ASSIGNMENT_UID, {
+      data: {
+        tenant: tenantId,
+        survey_campaign: campaign.id,
+        respondent: respondent.id,
+        contextType,
+        courseId,
+        courseName,
+        lecturerId,
+        lecturerName,
+        classSectionId,
+        dedupeKey,
+        isDeleted: false,
+        deletedAt: null,
+        deletedBy: null,
+      } as any,
+    }) as any;
+  } catch (error: any) {
+    if (isSurveyAssignmentDedupeUniqueViolation(error)) {
+      throw new SurveyAssignmentError(409, 'Assignment already exists');
+    }
+    throw error;
+  }
 
   const created = await strapi.db.query(SURVEY_ASSIGNMENT_UID).findOne({
     where: mergeTenantWhere({ id: createdEntity?.id }, tenantId),
@@ -376,20 +377,58 @@ export async function restoreSurveyAssignmentsByFilter(query: any, tenantId: num
 
   const rows = await strapi.db.query(SURVEY_ASSIGNMENT_UID).findMany({
     where,
-    select: ['id'],
+    select: ['id', 'contextType', 'courseId', 'classSectionId', 'lecturerId'],
+    populate: {
+      survey_campaign: {
+        select: ['id'],
+      },
+      respondent: {
+        select: ['id'],
+      },
+    },
   });
 
-  const assignmentIds = (rows || [])
-    .map((row: any) => Number(row?.id || 0))
-    .filter((value: number) => Number.isInteger(value) && value > 0);
+  const assignments = (rows || [])
+    .map((row: any) => ({
+      id: Number(row?.id || 0),
+      identity: buildAssignmentIdentityFromRow(row, tenantId),
+    }))
+    .filter((item: { id: number }) => Number.isInteger(item.id) && item.id > 0);
 
-  await Promise.all(assignmentIds.map((assignmentId) => strapi.db.query(SURVEY_ASSIGNMENT_UID).update({
-    where: mergeTenantWhere({ id: assignmentId }, tenantId),
-    data: buildRestoreData(),
-  })));
+  let conflictCount = 0;
+  for (const item of assignments) {
+    const conflict = await findActiveAssignmentConflict(item.identity, item.id);
+    if (conflict?.id) {
+      conflictCount += 1;
+    }
+  }
+
+  if (conflictCount > 0) {
+    throw new SurveyAssignmentError(409, `Cannot restore assignments because ${conflictCount} active conflict(s) were found`);
+  }
+
+  try {
+    await strapi.db.transaction(async ({ trx }: any) => {
+      for (const item of assignments) {
+        await strapi.db.query(SURVEY_ASSIGNMENT_UID).update({
+          where: mergeTenantWhere({ id: item.id }, tenantId),
+          data: {
+            ...buildRestoreData(),
+            dedupeKey: buildSurveyAssignmentDedupeKey(item.identity),
+          },
+          transacting: trx,
+        } as any);
+      }
+    });
+  } catch (error: any) {
+    if (isSurveyAssignmentDedupeUniqueViolation(error)) {
+      throw new SurveyAssignmentError(409, 'Cannot restore assignments because an active assignment already exists');
+    }
+    throw error;
+  }
 
   return {
-    restoredAssignments: assignmentIds.length,
+    restoredAssignments: assignments.length,
   };
 }
 
@@ -401,7 +440,11 @@ export async function restoreSurveyAssignment(id: unknown, tenantId: number | st
 
   const existing = await strapi.db.query(SURVEY_ASSIGNMENT_UID).findOne({
     where: mergeTenantSoftDeleteWhere({ id: assignmentId }, tenantId, { deletedOnly: true }),
+    select: ['id', 'contextType', 'courseId', 'classSectionId', 'lecturerId'],
     populate: {
+      survey_campaign: {
+        select: ['id'],
+      },
       respondent: {
         select: ['id', 'username', 'fullName', 'email'],
       },
@@ -415,10 +458,27 @@ export async function restoreSurveyAssignment(id: unknown, tenantId: number | st
     throw new SurveyAssignmentError(404, 'Survey assignment not found');
   }
 
-  await strapi.db.query(SURVEY_ASSIGNMENT_UID).update({
-    where: mergeTenantWhere({ id: existing.id }, tenantId),
-    data: buildRestoreData(),
-  });
+  const conflict = await findActiveAssignmentConflict(buildAssignmentIdentityFromRow(existing, tenantId), Number(existing.id));
+  if (conflict?.id) {
+    throw new SurveyAssignmentError(409, 'Cannot restore assignment because an active assignment already exists');
+  }
+
+  const restoreIdentity = buildAssignmentIdentityFromRow(existing, tenantId);
+
+  try {
+    await strapi.db.query(SURVEY_ASSIGNMENT_UID).update({
+      where: mergeTenantWhere({ id: existing.id }, tenantId),
+      data: {
+        ...buildRestoreData(),
+        dedupeKey: buildSurveyAssignmentDedupeKey(restoreIdentity),
+      },
+    });
+  } catch (error: any) {
+    if (isSurveyAssignmentDedupeUniqueViolation(error)) {
+      throw new SurveyAssignmentError(409, 'Cannot restore assignment because an active assignment already exists');
+    }
+    throw error;
+  }
 
   const restored = await strapi.db.query(SURVEY_ASSIGNMENT_UID).findOne({
     where: mergeTenantWhere({ id: existing.id }, tenantId),

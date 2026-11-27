@@ -1,0 +1,74 @@
+{
+  "kind": "collectionType",
+  "collectionName": "assessment_session_candidates",
+  "info": {
+    "singularName": "assessment-session-candidate",
+    "pluralName": "assessment-session-candidates",
+    "displayName": "Assessment Session Candidate",
+    "description": "Tenant-scoped candidate enrollment for assessment session."
+  },
+  "options": {
+    "draftAndPublish": false
+  },
+  "pluginOptions": {},
+  "attributes": {
+    "tenant": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::tenant.tenant",
+      "required": true
+    },
+    "assessmentSession": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::assessment-session.assessment-session",
+      "required": true
+    },
+    "learner": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::learner.learner",
+      "required": true
+    },
+    "user": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "plugin::users-permissions.user"
+    },
+    "studentCode": {
+      "type": "string",
+      "required": true
+    },
+    "fullName": {
+      "type": "string",
+      "required": true
+    },
+    "dateOfBirth": {
+      "type": "date"
+    },
+    "enrollmentStatus": {
+      "type": "enumeration",
+      "enum": [
+        "enrolled",
+        "cancelled"
+      ],
+      "required": true,
+      "default": "enrolled"
+    },
+    "source": {
+      "type": "enumeration",
+      "enum": [
+        "manual",
+        "excel_import"
+      ],
+      "required": true,
+      "default": "manual"
+    },
+    "enrolledAt": {
+      "type": "datetime"
+    },
+    "metadata": {
+      "type": "json"
+    }
+  }
+}

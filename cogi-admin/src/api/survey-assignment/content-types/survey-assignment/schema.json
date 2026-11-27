@@ -45,6 +45,10 @@
     "cohortId": {
       "type": "string"
     },
+    "dedupeKey": {
+      "type": "string",
+      "columnName": "dedupe_key"
+    },
     "survey_campaign": {
       "type": "relation",
       "relation": "manyToOne",

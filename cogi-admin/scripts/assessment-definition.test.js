@@ -354,7 +354,73 @@ test('Assessment definition model layer supports versioned test definitions over
   assert.equal(clonedListeningSection?.questionDisplayMode, 'all')
   assert.equal(clonedListeningSection?.instructionContentType, 'plain_text')
   assert.equal(clonedListeningSection?.instructionImageAssetCode, questionImageAsset.code || null)
+  const clonedListeningQuestions = Array.isArray(clonedListeningSection?.assessmentQuestions) ? clonedListeningSection.assessmentQuestions : []
+  assert.equal(clonedListeningQuestions.length, 2)
+  const clonedFirstQuestion = clonedListeningQuestions.find((item) => item.order === 1)
+  assert.equal(clonedFirstQuestion?.points, 1)
+  assert.equal(clonedFirstQuestion?.required, true)
+  const removableClonedQuestionId = entityRef(clonedListeningQuestions.find((item) => item.order === 2) || clonedListeningQuestions[0])
+  assert.ok(removableClonedQuestionId)
   results.sameQuestionAcrossVersions = 'PASS'
+
+  const versionHExplicitFull = await assessmentService.cloneAssessmentVersion(versionH.id, { code: 'VTF-LEVEL-H-V5', version: 5, title: 'Golden Pilot v5 · High School Level Check — Grade 10–12', mode: 'full' }, tenantA.id)
+  cleanup.push(() => destroyEntity('api::assessment-version.assessment-version', versionHExplicitFull.id))
+  const versionHExplicitFullDetail = await assessmentService.getAssessmentVersionDetail(versionHExplicitFull.id, tenantA.id)
+  const explicitFullListeningSection = versionHExplicitFullDetail.sections.find((item) => item.code === 'LISTENING')
+  assert.equal((explicitFullListeningSection?.assessmentQuestions || []).length, 2)
+  results.fullCloneMode = 'PASS'
+
+  const versionHStructureOnly = await assessmentService.cloneAssessmentVersion(versionH.id, { code: 'VTF-LEVEL-H-V6', version: 6, title: 'Golden Pilot v6 · High School Level Check — Grade 10–12', mode: 'structure_only' }, tenantA.id)
+  cleanup.push(() => destroyEntity('api::assessment-version.assessment-version', versionHStructureOnly.id))
+  const versionHStructureOnlyDetail = await assessmentService.getAssessmentVersionDetail(versionHStructureOnly.id, tenantA.id)
+  const structureOnlySections = versionHStructureOnlyDetail.sections || []
+  assert.equal(structureOnlySections.length, 4)
+  assert.ok(structureOnlySections.every((item) => (item.assessmentQuestions || []).length === 0))
+  assert.equal(versionHStructureOnlyDetail.versionStatus, 'draft')
+  results.structureOnlyCloneMode = 'PASS'
+
+  await expectReject(
+    () => assessmentService.cloneAssessmentVersion(versionH.id, { code: 'VTF-LEVEL-H-VX', version: 999, title: 'Invalid clone mode', mode: 'unsupported_mode' }, tenantA.id),
+    /mode must be one of: full, structure_only/i,
+  )
+  results.cloneModeValidation = 'PASS'
+
+  const rollbackCloneCode = 'VTF-LEVEL-H-V8'
+  const rollbackCloneVersionNumber = 8
+  const originalQuery = app.db.query.bind(app.db)
+  let injectedFailure = false
+  app.db.query = (uid) => {
+    const repository = originalQuery(uid)
+    if (uid !== 'api::assessment-question.assessment-question') return repository
+    return {
+      ...repository,
+      create: async (...args) => {
+        if (!injectedFailure) {
+          injectedFailure = true
+          throw new Error('forced clone failure')
+        }
+        return repository.create(...args)
+      },
+    }
+  }
+  try {
+    await expectReject(
+      () => assessmentService.cloneAssessmentVersion(versionH.id, { code: rollbackCloneCode, version: rollbackCloneVersionNumber, title: 'Rollback clone', mode: 'full' }, tenantA.id),
+      /forced clone failure/i,
+    )
+  } finally {
+    app.db.query = originalQuery
+  }
+  const rollbackCloneVersion = await app.db.query('api::assessment-version.assessment-version').findOne({
+    where: {
+      tenant: { id: { $eq: tenantA.id } },
+      code: { $eq: rollbackCloneCode },
+      version: { $eq: rollbackCloneVersionNumber },
+    },
+    select: ['id'],
+  })
+  assert.equal(rollbackCloneVersion, null)
+  results.cloneTransactionRollback = 'PASS'
 
   const updatedListeningConfig = await assessmentService.updateAssessmentQuestion(assessmentQuestionListening.id, {
     audioPlayLimit: 2,
@@ -407,9 +473,21 @@ test('Assessment definition model layer supports versioned test definitions over
   )
   results.publishedImmutability = 'PASS'
 
-  const removedQuestionId = assessmentQuestionListeningOtherVersion.id
+  const publishedStructureClone = await assessmentService.cloneAssessmentVersion(versionH.id, { code: 'VTF-LEVEL-H-V7', version: 7, title: 'Golden Pilot v7 · High School Level Check — Grade 10–12', mode: 'structure_only' }, tenantA.id)
+  cleanup.push(() => destroyEntity('api::assessment-version.assessment-version', publishedStructureClone.id))
+  const publishedStructureCloneDetail = await assessmentService.getAssessmentVersionDetail(publishedStructureClone.id, tenantA.id)
+  assert.equal(publishedStructureCloneDetail.versionStatus, 'draft')
+  assert.ok((publishedStructureCloneDetail.sections || []).every((item) => (item.assessmentQuestions || []).length === 0))
+  results.clonePublishedVersion = 'PASS'
+
+  const removedQuestionId = removableClonedQuestionId
   await assessmentService.removeAssessmentQuestion(removedQuestionId, tenantA.id)
-  const persistedQuestion = await app.db.query('api::question.question').findOne({ where: { id: essayQuestionA.id }, select: ['id', 'code'] })
+  const persistedQuestion = await app.db.query('api::question.question').findOne({
+    where: typeof essayQuestionA.id === 'number'
+      ? { id: essayQuestionA.id }
+      : { documentId: essayQuestionA.id },
+    select: ['id', 'documentId', 'code'],
+  })
   assert.ok(persistedQuestion?.id)
   results.removeRelationKeepsQuestion = 'PASS'
 
@@ -443,12 +521,17 @@ test('Assessment definition model layer supports versioned test definitions over
     addQuestion: 'PASS',
     duplicateQuestionGuard: 'PASS',
     sameQuestionAcrossVersions: 'PASS',
+    fullCloneMode: 'PASS',
+    structureOnlyCloneMode: 'PASS',
+    cloneModeValidation: 'PASS',
+    cloneTransactionRollback: 'PASS',
     audioConfig: 'PASS',
     writingConfig: 'PASS',
     invalidWordsGuard: 'PASS',
     crossTenantGuards: 'PASS',
     publish: 'PASS',
     publishedImmutability: 'PASS',
+    clonePublishedVersion: 'PASS',
     removeRelationKeepsQuestion: 'PASS',
     sectionConfig: 'PASS',
     b2Ceiling: 'PASS',
@@ -600,6 +683,123 @@ test('Assessment validation counts and section question ordering remain consiste
   const inactiveValidation = await assessmentService.validateAssessmentVersion(inactiveVersion.id, tenant.id)
   assert.equal(inactiveValidation.summary.totalQuestions, 3)
   assert.ok(inactiveValidation.checks.some((item) => item.key === 'question-status' && item.level === 'warning'))
+
+  await cleanupAssessmentTree(tenant.id)
+  while (cleanup.length > 0) {
+    const job = cleanup.pop()
+    await job()
+  }
+})
+
+test('Assessment random question selection preview and execute stay draft-safe and unique across a version', async () => {
+  const cleanup = []
+  const key = uniqueKey('random-question')
+  const tenant = await createTenant(`${key}-tenant`)
+  cleanup.push(() => destroyEntity('api::tenant.tenant', tenant.id))
+  const subject = await createSubject(tenant.id, `${key}-ENG`)
+  cleanup.push(() => destroyEntity('api::subject.subject', subject.id))
+  const skill = await createSkill(tenant.id, subject.id, `${key}-READING`, 'Reading')
+  cleanup.push(() => destroyEntity('api::skill.skill', skill.id))
+  const knowledgeNode = await app.db.query('api::knowledge-node.knowledge-node').create({
+    data: {
+      code: `${key}-KN-01`,
+      title: 'Random knowledge node',
+      subject: subject.id,
+      tenant: tenant.id,
+      knowledgeNodeStatus: 'active',
+    },
+    select: ['id', 'documentId', 'code', 'title'],
+  })
+  cleanup.push(() => destroyEntity('api::knowledge-node.knowledge-node', knowledgeNode.id))
+
+  const questions = []
+  for (let index = 1; index <= 3; index += 1) {
+    const question = await createQuestionViaService(tenant.id, {
+      code: `${key}-Q${index}`,
+      title: `Random Q${index}`,
+      questionText: `Question text ${index}`,
+      type: 'single_choice',
+      subject: subject.id,
+      knowledgeNode: knowledgeNode.id,
+      difficulty: 'easy',
+      skills: [skill.id],
+      questionStatus: 'active',
+      options: [
+        { label: 'A', value: 'A', content: `A${index}`, isCorrect: true, order: 1 },
+        { label: 'B', value: 'B', content: `B${index}`, isCorrect: false, order: 2 },
+      ],
+    })
+    questions.push(question)
+    cleanup.push(() => destroyEntity('api::question.question', question.id))
+  }
+
+  const assessment = await assessmentService.createAssessment({ code: `${key}-RANDOM`, name: 'Random Assessment', subject: subject.id }, tenant.id)
+  cleanup.push(() => destroyEntity('api::assessment.assessment', assessment.id))
+  const version = await assessmentService.createAssessmentVersion({ code: `${key}-RANDOM-V1`, version: 1, title: 'Random Version', assessment: assessment.id }, tenant.id)
+  cleanup.push(() => destroyEntity('api::assessment-version.assessment-version', version.id))
+  const section = await assessmentService.createAssessmentSection({ assessmentVersion: version.id, code: 'RANDOM', title: 'Random Section', order: 1, skill: skill.id }, tenant.id)
+  cleanup.push(() => destroyEntity('api::assessment-section.assessment-section', section.id))
+
+  const preview = await assessmentService.previewRandomQuestionsInSection(section.id, {
+    subjectId: subject.id,
+    includeDraft: false,
+    rows: [{ knowledgeNodeId: knowledgeNode.documentId, difficulty: 'easy', count: 2, points: 3 }],
+  }, tenant.id)
+  assert.equal(preview.isEnough, true)
+  assert.equal(preview.totalRequired, 2)
+
+  const execution = await assessmentService.executeRandomQuestionsInSection(section.id, {
+    subjectId: subject.id,
+    includeDraft: false,
+    rows: [{ knowledgeNodeId: knowledgeNode.id, difficulty: 'easy', count: 2, points: 3 }],
+  }, tenant.id)
+  assert.equal(execution.totalAdded, 2)
+  assert.equal(new Set(execution.questions.map((item) => item.question?.id)).size, 2)
+
+  const draftQuestion = await createQuestionViaService(tenant.id, {
+    code: `${key}-QDRAFT`,
+    title: 'Random QDRAFT',
+    questionText: 'Question text draft',
+    type: 'single_choice',
+    subject: subject.id,
+    knowledgeNode: knowledgeNode.id,
+    difficulty: 'easy',
+    skills: [skill.id],
+    questionStatus: 'draft',
+    options: [
+      { label: 'A', value: 'A', content: 'A draft', isCorrect: true, order: 1 },
+      { label: 'B', value: 'B', content: 'B draft', isCorrect: false, order: 2 },
+    ],
+  })
+  cleanup.push(() => destroyEntity('api::question.question', draftQuestion.id))
+
+  const previewWithDraft = await assessmentService.previewRandomQuestionsInSection(section.id, {
+    subjectId: subject.id,
+    includeDraft: true,
+    rows: [{ knowledgeNodeId: knowledgeNode.id, difficulty: 'easy', count: 1, points: 3 }],
+  }, tenant.id)
+  assert.equal(previewWithDraft.isEnough, true)
+  assert.equal(previewWithDraft.totalRequired, 1)
+
+  const detail = await assessmentService.getAssessmentVersionDetail(version.id, tenant.id)
+  const sectionDetail = detail.sections.find((item) => item.id === section.id || item.code === 'RANDOM')
+  assert.equal((sectionDetail?.assessmentQuestions || []).length, 2)
+
+  const secondPreview = await assessmentService.previewRandomQuestionsInSection(section.id, {
+    subjectId: subject.id,
+    includeDraft: false,
+    rows: [{ knowledgeNodeId: knowledgeNode.id, difficulty: 'easy', count: 1, points: 3 }],
+  }, tenant.id)
+  assert.equal(secondPreview.isEnough, false)
+
+  await expectReject(
+    () => assessmentService.executeRandomQuestionsInSection(section.id, {
+      subjectId: subject.id,
+      includeDraft: false,
+      rows: [{ knowledgeNodeId: knowledgeNode.id, difficulty: 'easy', count: 1, points: 3 }],
+    }, tenant.id),
+    /Không đủ câu hỏi|No question|insufficient/i,
+  )
 
   await cleanupAssessmentTree(tenant.id)
   while (cleanup.length > 0) {

@@ -97,6 +97,22 @@ export default {
       },
     },
     {
+      method: 'PATCH',
+      path: '/admin/tenant-users/:userTenantId/status',
+      handler: 'admin.updateTenantUserStatus',
+      config: {
+        auth: false,
+        policies: [
+          {
+            name: 'global::has-tenant-permission',
+            config: {
+              key: 'user.manage',
+            },
+          },
+        ],
+      },
+    },
+    {
       method: 'GET',
       path: '/admin/user-duplicate-cleanup/scan',
       handler: 'admin.scanUserDuplicateCleanup',

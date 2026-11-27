@@ -5,6 +5,7 @@ import {
   createGrade,
   createKnowledgeNode,
   createLearningObject,
+  quickCreateLearningObject,
   createQuestion,
   createQuestionStimulus,
   createQuestionOption,
@@ -21,6 +22,8 @@ import {
   deleteContentBlock,
   deleteLearningObject,
   detachQuestionFromLearningObject,
+  executeBulkDeleteImportedQuestions,
+  executeBulkPrefixCleanupQuestions,
   getContentBlocks,
   getFormulas,
   getGrades,
@@ -30,7 +33,10 @@ import {
   getQuestions,
   getQuestionStimulusDetail,
   getQuestionStimulusUsage,
+  getQuestionUsageProtection,
   listQuestionStimuli,
+  previewBulkDeleteImportedQuestions,
+  previewBulkPrefixCleanupQuestions,
   getSkills,
   getSubjects,
   getTenantIdFromContext,
@@ -43,9 +49,23 @@ import {
   updateQuestion,
   updateQuestionStimulus,
   updateLearningObject,
+  patchLearningObject,
+  publishLearningObject,
+  unpublishLearningObject,
+  archiveLearningObject,
   updateSkill,
   updateSubject,
+  reorderContentBlocks,
 } from '../services/learning-management';
+import {
+  archiveLearningObjectCurriculumLink,
+  attachLearningObjectCurriculumLinks,
+  getCurriculumHierarchy,
+  listCurriculumNodes,
+  listCurriculumTrees,
+  listLearningObjectCurriculumLinks,
+  listLearningObjectsForCurriculumNode,
+} from '../services/curriculum-mapping';
 
 type AuthUser = {
   id: number;
@@ -118,12 +138,12 @@ function handleError(ctx: any, error: any) {
   return ctx.internalServerError(message);
 }
 
-async function runHandler(ctx: any, handler: () => Promise<any>) {
+async function runHandler(ctx: any, handler: (authUser: AuthUser) => Promise<any>) {
   const authUser = await requireAuthenticatedUser(ctx);
   if (!authUser?.id) return;
 
   try {
-    const data = await handler();
+    const data = await handler(authUser);
     ctx.body = { success: true, data };
   } catch (error: any) {
     return handleError(ctx, error);
@@ -147,12 +167,74 @@ export default {
     return runHandler(ctx, () => createLearningObject(ctx.request?.body || {}, getTenantIdFromContext(ctx)));
   },
 
+  async quickCreateLearningObject(ctx: any) {
+    return runHandler(ctx, () => quickCreateLearningObject(ctx.request?.body || {}, getTenantIdFromContext(ctx)));
+  },
+
   async updateLearningObject(ctx: any) {
     return runHandler(ctx, () => updateLearningObject(ctx.params?.id, ctx.request?.body || {}, getTenantIdFromContext(ctx)));
   },
 
+  async patchLearningObject(ctx: any) {
+    return runHandler(ctx, () => patchLearningObject(ctx.params?.id, ctx.request?.body || {}, getTenantIdFromContext(ctx)));
+  },
+
+  async publishLearningObject(ctx: any) {
+    return runHandler(ctx, () => publishLearningObject(ctx.params?.id, ctx.request?.body || {}, getTenantIdFromContext(ctx)));
+  },
+
+  async unpublishLearningObject(ctx: any) {
+    return runHandler(ctx, () => unpublishLearningObject(ctx.params?.id, ctx.request?.body || {}, getTenantIdFromContext(ctx)));
+  },
+
+  async archiveLearningObject(ctx: any) {
+    return runHandler(ctx, () => archiveLearningObject(ctx.params?.id, ctx.request?.body || {}, getTenantIdFromContext(ctx)));
+  },
+
   async deleteLearningObject(ctx: any) {
     return runHandler(ctx, () => deleteLearningObject(ctx.params?.id, getTenantIdFromContext(ctx)));
+  },
+
+  async listCurriculumTrees(ctx: any) {
+    return runHandler(ctx, () => listCurriculumTrees(ctx.request?.query || {}, getTenantIdFromContext(ctx)));
+  },
+
+  async listCurriculumNodes(ctx: any) {
+    return runHandler(ctx, () => listCurriculumNodes(ctx.params?.treeRef, ctx.request?.query || {}, getTenantIdFromContext(ctx)));
+  },
+
+  async getCurriculumHierarchy(ctx: any) {
+    return runHandler(ctx, () => getCurriculumHierarchy(ctx.params?.treeRef, getTenantIdFromContext(ctx)));
+  },
+
+  async listLearningObjectCurriculumLinks(ctx: any) {
+    return runHandler(ctx, () => listLearningObjectCurriculumLinks(ctx.params?.ref, ctx.request?.query || {}, getTenantIdFromContext(ctx)));
+  },
+
+  async attachLearningObjectCurriculumLinks(ctx: any) {
+    return runHandler(ctx, (authUser) => attachLearningObjectCurriculumLinks(
+      ctx.params?.ref,
+      ctx.request?.body || {},
+      getTenantIdFromContext(ctx),
+      authUser,
+    ));
+  },
+
+  async archiveLearningObjectCurriculumLink(ctx: any) {
+    return runHandler(ctx, (authUser) => archiveLearningObjectCurriculumLink(
+      ctx.params?.ref,
+      getTenantIdFromContext(ctx),
+      authUser,
+      ctx.request?.body?.reason,
+    ));
+  },
+
+  async listLearningObjectsForCurriculumNode(ctx: any) {
+    return runHandler(ctx, () => listLearningObjectsForCurriculumNode(
+      ctx.params?.nodeRef,
+      ctx.request?.query || {},
+      getTenantIdFromContext(ctx),
+    ));
   },
 
   async listSubjects(ctx: any) {
@@ -255,6 +337,10 @@ export default {
     return runHandler(ctx, () => updateContentBlock(ctx.params?.id, ctx.request?.body || {}, getTenantIdFromContext(ctx)));
   },
 
+  async reorderContentBlocks(ctx: any) {
+    return runHandler(ctx, () => reorderContentBlocks(ctx.request?.body || {}, getTenantIdFromContext(ctx)));
+  },
+
   async deleteContentBlock(ctx: any) {
     return runHandler(ctx, () => deleteContentBlock(ctx.params?.id, getTenantIdFromContext(ctx)));
   },
@@ -297,8 +383,36 @@ export default {
     return runHandler(ctx, () => updateQuestion(ctx.params?.id, ctx.request?.body || {}, getTenantIdFromContext(ctx)));
   },
 
+  async getQuestionUsageProtection(ctx: any) {
+    return runHandler(ctx, () => getQuestionUsageProtection(ctx.params?.id, getTenantIdFromContext(ctx)));
+  },
+
   async deleteQuestion(ctx: any) {
     return runHandler(ctx, () => deleteQuestion(ctx.params?.id, getTenantIdFromContext(ctx)));
+  },
+
+  async previewBulkDeleteImportedQuestions(ctx: any) {
+    return runHandler(ctx, () => previewBulkDeleteImportedQuestions(ctx.request?.body || {}, getTenantIdFromContext(ctx)));
+  },
+
+  async executeBulkDeleteImportedQuestions(ctx: any) {
+    return runHandler(ctx, (authUser) => executeBulkDeleteImportedQuestions(
+      ctx.request?.body || {},
+      getTenantIdFromContext(ctx),
+      { performedBy: Number(authUser?.id || 0) || null },
+    ));
+  },
+
+  async previewBulkPrefixCleanupQuestions(ctx: any) {
+    return runHandler(ctx, () => previewBulkPrefixCleanupQuestions(ctx.request?.body || {}, getTenantIdFromContext(ctx)));
+  },
+
+  async executeBulkPrefixCleanupQuestions(ctx: any) {
+    return runHandler(ctx, (authUser) => executeBulkPrefixCleanupQuestions(
+      ctx.request?.body || {},
+      getTenantIdFromContext(ctx),
+      { performedBy: Number(authUser?.id || 0) || null },
+    ));
   },
 
   async createQuestionOption(ctx: any) {

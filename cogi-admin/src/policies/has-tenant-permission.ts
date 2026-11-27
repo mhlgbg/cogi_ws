@@ -18,6 +18,7 @@
 type PolicyConfig = {
   key?: string;
   keys?: string[];
+  requireAll?: boolean;
 };
 
 const USER_TENANT_UID = 'api::user-tenant.user-tenant';
@@ -153,6 +154,10 @@ export default async (policyContext, config: PolicyConfig = {}) => {
     return unauthorized('Unauthorized');
   }
 
+  if (ctx?.state) {
+    ctx.state.user = authUser;
+  }
+
   if (authUser.blocked) {
     return unauthorized('Account is blocked');
   }
@@ -170,8 +175,15 @@ export default async (policyContext, config: PolicyConfig = {}) => {
 
   const permissionKeys = await getTenantScopedPermissionKeys(userId, tenantId);
 
-  if (!requiredKeys.some((key) => permissionKeys.has(key))) {
-    return forbidden(`Forbidden: missing required permission in tenant scope (${requiredKeys.join(', ')})`);
+  const hasPermission = config?.requireAll
+    ? requiredKeys.every((key) => permissionKeys.has(key))
+    : requiredKeys.some((key) => permissionKeys.has(key));
+
+  if (!hasPermission) {
+    const message = config?.requireAll
+      ? `Forbidden: missing required permissions in tenant scope (${requiredKeys.join(', ')})`
+      : `Forbidden: missing required permission in tenant scope (${requiredKeys.join(', ')})`;
+    return forbidden(message);
   }
   return true;
 };

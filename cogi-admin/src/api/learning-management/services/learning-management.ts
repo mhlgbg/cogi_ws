@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto';
 import { sanitizeQuickMessageHtml } from '../../quick-message/services/quick-message-html';
 import { extractRelationRef, findEntityByRef, hasOwn, mergeTenantWhere, normalizeSortInput, parseOptionalPositiveInt, resolveCurrentTenantId, toText, whereByParam } from '../../../utils/tenant-scope';
+import { countLearningObjectCurriculumLinks } from './curriculum-mapping';
 
 const LEARNING_OBJECT_UID = 'api::learning-object.learning-object';
 const CONTENT_BLOCK_UID = 'api::content-block.content-block';
@@ -12,14 +14,577 @@ const QUESTION_UID = 'api::question.question';
 const QUESTION_OPTION_UID = 'api::question-option.question-option';
 const QUESTION_STIMULUS_UID = 'api::question-stimulus.question-stimulus';
 const ASSESSMENT_SECTION_UID = 'api::assessment-section.assessment-section';
+const ASSESSMENT_QUESTION_UID = 'api::assessment-question.assessment-question';
+const ASSESSMENT_ANSWER_UID = 'api::assessment-answer.assessment-answer';
+const ASSESSMENT_ANSWER_SCORE_UID = 'api::assessment-answer-score.assessment-answer-score';
 const FILE_ASSET_UID = 'api::file-asset.file-asset';
 const VISUAL_ASSET_UID = 'api::visual-asset.visual-asset';
 const UPLOAD_FILE_UID = 'plugin::upload.file';
 const STIMULUS_CONTENT_TYPES = ['plain_text', 'html'] as const;
 const QUESTION_TEXT_TYPES = ['plain_text', 'html'] as const;
+const BULK_DELETE_ALLOWED_PREFIXES = ['HCTD-TN-Q-'];
+const BULK_DELETE_MAX_MATCHED_QUESTIONS = 500;
+const BULK_DELETE_MAX_BLOCKED_DETAILS = 200;
+const BULK_PREFIX_CLEANUP_MAX_MATCHED_QUESTIONS = 500;
+const ASSESSMENT_VERSION_UID = 'api::assessment-version.assessment-version';
+const ASSESSMENT_ATTEMPT_UID = 'api::assessment-attempt.assessment-attempt';
+const QUICK_CREATE_INIT_TYPES = ['blank', 'text', 'html', 'video', 'question'] as const;
+
+type QuickCreateInitType = (typeof QUICK_CREATE_INIT_TYPES)[number];
 
 type StimulusContentType = (typeof STIMULUS_CONTENT_TYPES)[number];
 type QuestionTextType = (typeof QUESTION_TEXT_TYPES)[number];
+
+function decodeHtmlEntities(value: string): string {
+  return value
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&#x27;/gi, "'")
+    .replace(/&apos;/gi, "'")
+    .replace(/&quot;/gi, '"')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&#(\d+);/g, (_match, code) => String.fromCodePoint(Number(code)))
+    .replace(/&#x([0-9a-f]+);/gi, (_match, code) => String.fromCodePoint(parseInt(code, 16)));
+}
+
+function normalizeComparableText(value: unknown): string {
+  return decodeHtmlEntities(toText(value) || '')
+    .replace(/\u00A0/g, ' ')
+    .replace(/\u200B/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function splitHtmlTextTokens(value: string): Array<{ type: 'tag' | 'text'; raw: string }> {
+  const tokens: Array<{ type: 'tag' | 'text'; raw: string }> = [];
+  if (!value) return tokens;
+
+  const tagPattern = /<!--.*?-->|<\/?[A-Za-z][^>]*>/gs;
+  let lastIndex = 0;
+  for (const match of value.matchAll(tagPattern)) {
+    const matchIndex = match.index ?? 0;
+    if (matchIndex > lastIndex) {
+      const rawText = value.slice(lastIndex, matchIndex);
+      if (rawText) {
+        tokens.push({ type: 'text', raw: rawText });
+      }
+    }
+    tokens.push({ type: 'tag', raw: match[0] });
+    lastIndex = matchIndex + match[0].length;
+  }
+
+  if (lastIndex < value.length) {
+    const rawText = value.slice(lastIndex);
+    if (rawText) {
+      tokens.push({ type: 'text', raw: rawText });
+    }
+  }
+
+  return tokens;
+}
+
+function mapVisibleTextCharacters(value: string): Array<{ char: string; rawStart: number; rawEnd: number }> {
+  const output: Array<{ char: string; rawStart: number; rawEnd: number }> = [];
+  let index = 0;
+  while (index < value.length) {
+    if (value[index] === '&') {
+      const entityMatch = value.slice(index).match(/^&(?:#x?[0-9a-f]+|nbsp|amp|lt|gt|quot|apos);/i);
+      if (entityMatch) {
+        const decoded = decodeHtmlEntities(entityMatch[0]);
+        let entityCursor = 0;
+        while (entityCursor < decoded.length) {
+          const character = decoded[entityCursor];
+          if (/\s/.test(character)) {
+            if (!output.length || output[output.length - 1].char !== ' ') {
+              output.push({ char: ' ', rawStart: index, rawEnd: index + entityMatch[0].length });
+            }
+          } else {
+            output.push({ char: character, rawStart: index, rawEnd: index + entityMatch[0].length });
+          }
+          entityCursor += 1;
+        }
+        index += entityMatch[0].length;
+        continue;
+      }
+    }
+
+    const character = value[index];
+    if (/\s/.test(character)) {
+      if (!output.length || output[output.length - 1].char !== ' ') {
+        output.push({ char: ' ', rawStart: index, rawEnd: index + 1 });
+      }
+    } else {
+      output.push({ char: character, rawStart: index, rawEnd: index + 1 });
+    }
+    index += 1;
+  }
+
+  while (output.length > 0 && output[0].char === ' ') {
+    output.shift();
+  }
+  while (output.length > 0 && output[output.length - 1].char === ' ') {
+    output.pop();
+  }
+
+  return output;
+}
+
+function stripLeadingComparablePrefix(rawText: string, prefixComparable: string, caseSensitive = false): string {
+  const prefixValue = normalizeComparableText(prefixComparable);
+  if (!prefixValue) return rawText;
+
+  const rawChars = mapVisibleTextCharacters(rawText);
+  const prefixChars = mapVisibleTextCharacters(prefixValue);
+  if (!rawChars.length || !prefixChars.length) return rawText;
+
+  const candidateText = rawChars.map((item) => item.char).join('');
+  const candidatePrefix = prefixChars.map((item) => item.char).join('');
+  const matches = caseSensitive
+    ? candidateText.startsWith(candidatePrefix)
+    : candidateText.toLowerCase().startsWith(candidatePrefix.toLowerCase());
+  if (!matches) {
+    return rawText;
+  }
+
+  const endPosition = prefixChars.length > 0 ? rawChars[prefixChars.length - 1]?.rawEnd ?? rawText.length : rawText.length;
+  return rawText.slice(endPosition);
+}
+
+function sharedPrefixLength(left: string, right: string, caseSensitive = false): number {
+  const maxLength = Math.min(left.length, right.length);
+  let length = 0;
+  while (length < maxLength) {
+    const leftChar = left[length];
+    const rightChar = right[length];
+    const same = caseSensitive ? leftChar === rightChar : leftChar.toLowerCase() === rightChar.toLowerCase();
+    if (!same) break;
+    length += 1;
+  }
+  return length;
+}
+
+function stripLeadingPrefixFromHtml(htmlText: string, prefix: string, caseSensitive = false): { changed: boolean; result: string } {
+  const prefixComparable = normalizeComparableText(prefix);
+  if (!prefixComparable) {
+    return { changed: false, result: htmlText };
+  }
+
+  const htmlTokens = splitHtmlTextTokens(htmlText);
+  const nextTokens: string[] = [];
+  let remainingPrefix = prefixComparable;
+
+  for (const token of htmlTokens) {
+    if (token.type !== 'text') {
+      nextTokens.push(token.raw);
+      continue;
+    }
+
+    const tokenComparable = normalizeComparableText(token.raw);
+    if (!tokenComparable) {
+      nextTokens.push(token.raw);
+      continue;
+    }
+
+    if (!remainingPrefix) {
+      nextTokens.push(token.raw);
+      continue;
+    }
+
+    const tokenLower = caseSensitive ? tokenComparable : tokenComparable.toLowerCase();
+    const remainingLower = caseSensitive ? remainingPrefix : remainingPrefix.toLowerCase();
+
+    if (tokenLower.startsWith(remainingLower)) {
+      const stripped = stripLeadingComparablePrefix(token.raw, remainingPrefix, caseSensitive);
+      nextTokens.push(stripped);
+      remainingPrefix = '';
+      continue;
+    }
+
+    if (remainingLower.startsWith(tokenLower)) {
+      remainingPrefix = remainingPrefix.slice(tokenComparable.length);
+      continue;
+    }
+
+    const overlapLength = sharedPrefixLength(tokenLower, remainingLower, caseSensitive);
+    if (overlapLength > 0) {
+      const stripped = stripLeadingComparablePrefix(token.raw, remainingPrefix.slice(0, overlapLength), caseSensitive);
+      nextTokens.push(stripped);
+      remainingPrefix = remainingPrefix.slice(overlapLength);
+      continue;
+    }
+
+    nextTokens.push(token.raw);
+  }
+
+  const result = nextTokens.join('');
+  return {
+    changed: result !== htmlText,
+    result,
+  };
+}
+
+function stripLeadingPrefixFromPlainText(rawText: string, prefix: string, caseSensitive = false): { matched: boolean; result: string } {
+  const prefixComparable = normalizeComparableText(prefix);
+  const candidate = normalizeComparableText(rawText);
+  if (!candidate || (caseSensitive ? !candidate.startsWith(prefixComparable) : !candidate.toLowerCase().startsWith(prefixComparable.toLowerCase()))) {
+    return { matched: false, result: rawText };
+  }
+
+  const stripped = stripLeadingComparablePrefix(rawText, prefixComparable, caseSensitive);
+  return { matched: stripped !== rawText, result: stripped };
+}
+
+function applyBulkFindReplaceToPlainText(rawText: string, findText: string, replaceText: string, options: { matchMode: 'prefix' | 'all'; caseSensitive?: boolean; trimAfterReplace?: boolean } = { matchMode: 'prefix' }) {
+  const caseSensitive = Boolean(options.caseSensitive);
+  const trimAfterReplace = options.trimAfterReplace !== false;
+  const source = toText(rawText ?? '');
+  const needle = toText(findText ?? '');
+  if (!needle) {
+    return { matched: false, result: source };
+  }
+
+  if (options.matchMode === 'prefix') {
+    const trimmedSource = source.replace(/^\s+/, '');
+    const hasMatch = caseSensitive ? trimmedSource.startsWith(needle) : trimmedSource.toLowerCase().startsWith(needle.toLowerCase());
+    if (!hasMatch) {
+      return { matched: false, result: source };
+    }
+
+    const matchLength = needle.length;
+    const remainder = trimmedSource.slice(matchLength);
+    const replaced = replaceText === '' ? remainder.replace(/^[\s\u00A0]+/, '') : `${replaceText}${remainder}`;
+    return { matched: true, result: trimAfterReplace ? replaced.replace(/^[\s\u00A0]+/, '') : replaced };
+  }
+
+  const haystack = caseSensitive ? source : source.toLowerCase();
+  const search = caseSensitive ? needle : needle.toLowerCase();
+  if (!search || !haystack.includes(search)) {
+    return { matched: false, result: source };
+  }
+
+  let nextSource = '';
+  let cursor = 0;
+  while (cursor < source.length) {
+    const index = caseSensitive ? source.indexOf(needle, cursor) : source.toLowerCase().indexOf(search, cursor);
+    if (index < 0) {
+      nextSource += source.slice(cursor);
+      break;
+    }
+
+    nextSource += source.slice(cursor, index);
+    nextSource += replaceText;
+    cursor = index + needle.length;
+  }
+
+  return {
+    matched: nextSource !== source,
+    result: trimAfterReplace ? nextSource.replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '') : nextSource,
+  };
+}
+
+function applyBulkFindReplaceToHtml(htmlText: string, findText: string, replaceText: string, options: { matchMode: 'prefix' | 'all'; caseSensitive?: boolean; trimAfterReplace?: boolean } = { matchMode: 'prefix' }) {
+  const caseSensitive = Boolean(options.caseSensitive);
+  const trimAfterReplace = options.trimAfterReplace !== false;
+  const source = toText(htmlText ?? '');
+  const needle = toText(findText ?? '');
+  if (!needle) {
+    return { matched: false, result: source };
+  }
+
+  if (options.matchMode === 'prefix') {
+    const stripped = stripLeadingPrefixFromHtml(source, needle, caseSensitive);
+    if (!stripped.changed) {
+      return { matched: false, result: source };
+    }
+
+    const suffix = stripped.result;
+    const merged = replaceText === '' ? suffix.replace(/^[\s\u00A0]+/, '') : `${replaceText}${suffix}`;
+    return { matched: true, result: trimAfterReplace ? merged.replace(/^[\s\u00A0]+/, '') : merged };
+  }
+
+  const tokens = splitHtmlTextTokens(source);
+  let changed = false;
+  const nextTokens = tokens.map((token) => {
+    if (token.type !== 'text') return token.raw;
+    const haystack = caseSensitive ? token.raw : token.raw.toLowerCase();
+    const search = caseSensitive ? needle : needle.toLowerCase();
+    if (!search || !haystack.includes(search)) return token.raw;
+
+    changed = true;
+    let cursor = 0;
+    let rebuilt = '';
+    while (cursor < token.raw.length) {
+      const index = caseSensitive ? token.raw.indexOf(needle, cursor) : token.raw.toLowerCase().indexOf(search, cursor);
+      if (index < 0) {
+        rebuilt += token.raw.slice(cursor);
+        break;
+      }
+
+      rebuilt += token.raw.slice(cursor, index);
+      rebuilt += replaceText;
+      cursor = index + needle.length;
+    }
+
+    const normalized = trimAfterReplace ? rebuilt.replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '') : rebuilt;
+    return normalized;
+  });
+
+  return {
+    matched: changed,
+    result: nextTokens.join(''),
+  };
+}
+
+function createBulkPrefixCleanupPreviewToken(tenantId: number | string, scope: { subjectId: number | string; knowledgeNodeId?: number | string | null; prefix: string; replaceText?: string; matchMode?: string; caseSensitive?: boolean; trimAfterReplace?: boolean; matchedCount: number; cleanableCount: number }) {
+  const hashInput = JSON.stringify({
+    tenantId: String(tenantId),
+    subjectId: String(scope.subjectId || ''),
+    knowledgeNodeId: scope.knowledgeNodeId ? String(scope.knowledgeNodeId) : '',
+    prefix: scope.prefix,
+    replaceText: scope.replaceText ?? '',
+    matchMode: scope.matchMode ?? 'prefix',
+    caseSensitive: Boolean(scope.caseSensitive),
+    trimAfterReplace: Boolean(scope.trimAfterReplace),
+    matchedCount: Number(scope.matchedCount || 0),
+    cleanableCount: Number(scope.cleanableCount || 0),
+  });
+
+  return createHash('sha256').update(hashInput).digest('hex');
+}
+
+type QuestionAssessmentReference = {
+  assessmentQuestionId: number;
+  sectionId: number;
+  sectionCode: string;
+  sectionTitle: string;
+  assessmentVersionId: number;
+  assessmentVersionCode: string;
+  assessmentVersionTitle: string;
+  assessmentVersionStatus: string;
+  assessmentCode: string;
+  assessmentName: string;
+};
+
+type QuestionAttemptUsageSummary = {
+  totalAttemptCount: number;
+  startedOrFinishedCount: number;
+  scheduledNotStartedCount: number;
+  startedAttemptStatuses: string[];
+  byAssessmentVersion: Array<{
+    assessmentVersionId: number;
+    assessmentVersionCode: string;
+    assessmentVersionStatus: string;
+    startedOrFinishedCount: number;
+    scheduledNotStartedCount: number;
+  }>;
+};
+
+type QuestionUsageProtectionSummary = {
+  reasons: string[];
+  isBlocked: boolean;
+  blockedCount: number;
+  references: {
+    assessmentQuestions: QuestionAssessmentReference[];
+    attempts: QuestionAttemptUsageSummary;
+  };
+};
+
+function buildAssessmentReferenceLabel(reference: QuestionAssessmentReference) {
+  const assessmentLabel = [reference.assessmentCode, reference.assessmentName].filter(Boolean).join(' · ');
+  const versionLabel = [reference.assessmentVersionCode, reference.assessmentVersionTitle].filter(Boolean).join(' · ');
+  const sectionLabel = [reference.sectionCode, reference.sectionTitle].filter(Boolean).join(' · ');
+  return `${assessmentLabel || `Assessment #${reference.assessmentVersionId}`} | ${versionLabel || `Version #${reference.assessmentVersionId}`} | ${sectionLabel || `Section #${reference.sectionId}`} (${reference.assessmentVersionStatus || 'unknown'})`;
+}
+
+async function listQuestionAssessmentReferences(questionId: number, tenantId: number | string, options: { transacting?: any } = {}): Promise<QuestionAssessmentReference[]> {
+  const rows = await strapi.db.query(ASSESSMENT_QUESTION_UID).findMany({
+    where: mergeTenantWhere({ question: { id: { $eq: questionId } } }, tenantId),
+    select: ['id'],
+    populate: {
+      section: {
+        select: ['id', 'code', 'title'],
+        populate: {
+          assessmentVersion: {
+            select: ['id', 'code', 'title', 'versionStatus'],
+            populate: {
+              assessment: {
+                select: ['id', 'code', 'name'],
+              },
+            },
+          },
+        },
+      },
+    },
+    ...(options.transacting ? { transacting: options.transacting } : {}),
+  } as any);
+
+  return (rows || []).map((row: any) => {
+    const section = row?.section || {};
+    const assessmentVersion = section?.assessmentVersion || {};
+    const assessment = assessmentVersion?.assessment || {};
+
+    return {
+      assessmentQuestionId: Number(row?.id || 0) || 0,
+      sectionId: Number(section?.id || 0) || 0,
+      sectionCode: toText(section?.code),
+      sectionTitle: toText(section?.title),
+      assessmentVersionId: Number(assessmentVersion?.id || 0) || 0,
+      assessmentVersionCode: toText(assessmentVersion?.code),
+      assessmentVersionTitle: toText(assessmentVersion?.title),
+      assessmentVersionStatus: toText(assessmentVersion?.versionStatus) || 'draft',
+      assessmentCode: toText(assessment?.code),
+      assessmentName: toText(assessment?.name),
+    };
+  }).filter((item: QuestionAssessmentReference) => item.assessmentVersionId > 0);
+}
+
+function isAttemptStartedOrFinished(attempt: any) {
+  const status = toText(attempt?.status).toLowerCase();
+  if (['in_progress', 'submitted', 'expired', 'cancelled'].includes(status)) return true;
+  if (attempt?.startedAt || attempt?.submittedAt || attempt?.cancelledAt) return true;
+  return false;
+}
+
+async function summarizeAttemptUsageForAssessmentVersions(
+  assessmentVersionIds: number[],
+  tenantId: number | string,
+  options: { transacting?: any } = {},
+): Promise<QuestionAttemptUsageSummary> {
+  if (!assessmentVersionIds.length) {
+    return {
+      totalAttemptCount: 0,
+      startedOrFinishedCount: 0,
+      scheduledNotStartedCount: 0,
+      startedAttemptStatuses: [],
+      byAssessmentVersion: [],
+    };
+  }
+
+  const attempts = await strapi.db.query(ASSESSMENT_ATTEMPT_UID).findMany({
+    where: mergeTenantWhere({
+      $and: [
+        {
+          assessmentVersion: {
+            id: { $in: assessmentVersionIds },
+          },
+        },
+        {
+          $or: [
+            { sourceType: { $null: true } },
+            { sourceType: { $ne: 'admin_test' } },
+          ],
+        },
+      ],
+    }, tenantId),
+    select: ['id', 'status', 'startedAt', 'submittedAt', 'cancelledAt'],
+    populate: {
+      assessmentVersion: {
+        select: ['id', 'code', 'versionStatus'],
+      },
+    },
+    ...(options.transacting ? { transacting: options.transacting } : {}),
+  });
+
+  let startedOrFinishedCount = 0;
+  let scheduledNotStartedCount = 0;
+  const startedStatusSet = new Set<string>();
+  const byVersion = new Map<number, {
+    assessmentVersionId: number;
+    assessmentVersionCode: string;
+    assessmentVersionStatus: string;
+    startedOrFinishedCount: number;
+    scheduledNotStartedCount: number;
+  }>();
+
+  for (const attempt of attempts || []) {
+    const assessmentVersion = attempt?.assessmentVersion || {};
+    const assessmentVersionId = Number(assessmentVersion?.id || 0) || 0;
+    if (!assessmentVersionId) continue;
+
+    if (!byVersion.has(assessmentVersionId)) {
+      byVersion.set(assessmentVersionId, {
+        assessmentVersionId,
+        assessmentVersionCode: toText(assessmentVersion?.code),
+        assessmentVersionStatus: toText(assessmentVersion?.versionStatus) || 'draft',
+        startedOrFinishedCount: 0,
+        scheduledNotStartedCount: 0,
+      });
+    }
+
+    const item = byVersion.get(assessmentVersionId)!;
+    if (isAttemptStartedOrFinished(attempt)) {
+      startedOrFinishedCount += 1;
+      item.startedOrFinishedCount += 1;
+      const status = toText(attempt?.status).toLowerCase();
+      if (status) startedStatusSet.add(status);
+    } else {
+      scheduledNotStartedCount += 1;
+      item.scheduledNotStartedCount += 1;
+    }
+  }
+
+  return {
+    totalAttemptCount: Array.isArray(attempts) ? attempts.length : 0,
+    startedOrFinishedCount,
+    scheduledNotStartedCount,
+    startedAttemptStatuses: Array.from(startedStatusSet),
+    byAssessmentVersion: Array.from(byVersion.values()).sort((left, right) => left.assessmentVersionCode.localeCompare(right.assessmentVersionCode)),
+  };
+}
+
+async function getQuestionUsageReasonSummary(questionId: number, tenantId: number | string, options: { transacting?: any } = {}): Promise<QuestionUsageProtectionSummary> {
+  const transacting = options.transacting;
+
+  const [assessmentReferences, assessmentAnswerCount, assessmentAnswerScoreCount, contentBlockCount] = await Promise.all([
+    listQuestionAssessmentReferences(questionId, tenantId, { transacting }),
+    countRowsSafe(ASSESSMENT_ANSWER_UID, mergeTenantWhere({ question: { id: { $eq: questionId } } }, tenantId), { transacting }),
+    countRowsSafe(ASSESSMENT_ANSWER_SCORE_UID, mergeTenantWhere({ question: { id: { $eq: questionId } } }, tenantId), { transacting }),
+    countRowsSafe(CONTENT_BLOCK_UID, mergeTenantWhere({ question: { id: { $eq: questionId } } }, tenantId), { transacting }),
+  ]);
+
+  const assessmentVersionIds = Array.from(new Set(
+    assessmentReferences.map((item) => Number(item.assessmentVersionId || 0)).filter((item) => Number.isInteger(item) && item > 0),
+  ));
+  const attemptUsage = await summarizeAttemptUsageForAssessmentVersions(assessmentVersionIds, tenantId, { transacting });
+
+  const hasPublishedOrRetiredReference = assessmentReferences.some((item) => {
+    const status = toText(item.assessmentVersionStatus).toLowerCase();
+    return status === 'published' || status === 'retired';
+  });
+
+  const reasons: string[] = [];
+  if (assessmentReferences.length > 0) {
+    reasons.push(`Đang được tham chiếu bởi ${assessmentReferences.length} Assessment Question`);
+  }
+  if (attemptUsage.startedOrFinishedCount > 0) {
+    const statuses = attemptUsage.startedAttemptStatuses.length > 0 ? ` [${attemptUsage.startedAttemptStatuses.join(', ')}]` : '';
+    reasons.push(`Đã được sử dụng trong ${attemptUsage.startedOrFinishedCount} phiên thi có tiến trình/bài làm${statuses}`);
+  }
+  if (attemptUsage.scheduledNotStartedCount > 0 && hasPublishedOrRetiredReference) {
+    reasons.push(`Có ${attemptUsage.scheduledNotStartedCount} phiên thi đã tạo nhưng chưa bắt đầu cho đề đã phát hành/ngừng sử dụng`);
+  }
+  if (assessmentAnswerCount > 0) reasons.push(`Đang được tham chiếu bởi ${assessmentAnswerCount} Assessment Answer (lịch sử làm bài)`);
+  if (assessmentAnswerScoreCount > 0) reasons.push(`Đang được tham chiếu bởi ${assessmentAnswerScoreCount} Assessment Answer Score (lịch sử chấm điểm)`);
+  if (contentBlockCount > 0) reasons.push(`Đang được tham chiếu bởi ${contentBlockCount} Content Block`);
+
+  const blockingReasons = reasons.filter((reason) =>
+    reason.includes('lịch sử làm bài')
+    || reason.includes('lịch sử chấm điểm')
+    || reason.includes('đã được sử dụng trong')
+    || reason.includes('đã tạo nhưng chưa bắt đầu'),
+  );
+
+  return {
+    reasons,
+    isBlocked: blockingReasons.length > 0,
+    blockedCount: blockingReasons.length,
+    references: {
+      assessmentQuestions: assessmentReferences,
+      attempts: attemptUsage,
+    },
+  };
+}
 
 class LearningManagementError extends Error {
   status: number;
@@ -44,6 +609,18 @@ type RelationOption = {
 function toNullableText(value: unknown): string | null {
   const text = toText(value);
   return text || null;
+}
+
+function slugify(value: unknown): string {
+  return String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 120);
 }
 
 function toPositiveInt(value: unknown, fallback: number | null = null): number | null {
@@ -149,7 +726,14 @@ function extractBody(body: any) {
 }
 
 function normalizeId(row: any) {
-  return row?.documentId || row?.id;
+  return row?.id ?? row?.documentId ?? null;
+}
+
+function normalizeQuickCreateInitType(value: unknown): QuickCreateInitType {
+  const text = toText(value).toLowerCase();
+  if (!text) return 'blank';
+  if (QUICK_CREATE_INIT_TYPES.includes(text as QuickCreateInitType)) return text as QuickCreateInitType;
+  throw new LearningManagementError(400, `initType must be one of: ${QUICK_CREATE_INIT_TYPES.join(', ')}`);
 }
 
 function normalizeOption(row: any): RelationOption {
@@ -340,6 +924,48 @@ async function findQuestionStimulusByCode(code: string, tenantId: number | strin
   });
 }
 
+async function findEntityByCodeInTenant(uid: string, code: unknown, tenantId: number | string, select: string[] = ['id', 'documentId', 'code']) {
+  const normalizedCode = toText(code);
+  if (!normalizedCode) return null;
+  return strapi.db.query(uid).findOne({
+    where: mergeTenantWhere({ code: { $eq: normalizedCode } }, tenantId),
+    select,
+  });
+}
+
+const codeCreateLocks = new Map<string, Promise<void>>();
+
+async function withCodeCreateLock<T>(uid: string, tenantId: number | string, code: string, handler: () => Promise<T>): Promise<T> {
+  const normalizedCode = toText(code);
+  if (!normalizedCode) {
+    return handler();
+  }
+  const key = `${uid}:${tenantId}:${normalizedCode}`;
+  while (codeCreateLocks.has(key)) {
+    await codeCreateLocks.get(key);
+  }
+
+  let releaseLock = () => {};
+  const lockPromise = new Promise<void>((resolve) => {
+    releaseLock = resolve;
+  });
+  codeCreateLocks.set(key, lockPromise);
+
+  try {
+    return await handler();
+  } finally {
+    codeCreateLocks.delete(key);
+    releaseLock();
+  }
+}
+
+async function ensureCodeUniqueForCreate(uid: string, code: unknown, tenantId: number | string, label: string) {
+  const duplicate = await findEntityByCodeInTenant(uid, code, tenantId);
+  if (duplicate?.id) {
+    throw new LearningManagementError(409, `${label} code already exists in this tenant`);
+  }
+}
+
 async function ensureQuestionStimulusCodeUnique(code: string, tenantId: number | string, existingId?: number | null) {
   const duplicate = await findQuestionStimulusByCode(code, tenantId);
   if (duplicate?.id && Number(duplicate.id) !== Number(existingId || 0)) {
@@ -430,11 +1056,14 @@ async function findQuestionStimulusOrThrow(id: unknown, tenantId: number | strin
   return row;
 }
 
-async function countRowsSafe(uid: string, where: any) {
+async function countRowsSafe(uid: string, where: any, options: { transacting?: any } = {}) {
+  const queryOptions = {
+    ...(options.transacting ? { transacting: options.transacting } : {}),
+  };
   try {
-    return await strapi.db.query(uid).count({ where });
+    return await strapi.db.query(uid).count({ where, ...queryOptions });
   } catch {
-    const rows = await strapi.db.query(uid).findMany({ where, select: ['id'] });
+    const rows = await strapi.db.query(uid).findMany({ where, select: ['id'], ...queryOptions });
     return Array.isArray(rows) ? rows.length : 0;
   }
 }
@@ -605,6 +1234,9 @@ function mapLearningObject(row: any) {
     description: row?.description || '',
     version: row?.version || '',
     learningObjectStatus: row?.learningObjectStatus || 'draft',
+    createdAt: row?.createdAt || null,
+    updatedAt: row?.updatedAt || null,
+    publishedAt: row?.publishedAt || null,
     difficulty: row?.difficulty || '',
     estimatedMinutes: Number(row?.estimatedMinutes || 0),
     learningObjectives: row?.learningObjectives ?? null,
@@ -620,6 +1252,65 @@ function mapLearningObject(row: any) {
     questions: Array.isArray(row?.questions) ? row.questions.map(mapQuestion) : [],
     contentBlocks: Array.isArray(row?.contentBlocks) ? row.contentBlocks.map(mapContentBlock) : [],
   };
+}
+
+async function ensureLearningObjectCodeUnique(code: unknown, tenantId: number | string, existingId?: number | null) {
+  const duplicate = await findEntityByCodeInTenant(LEARNING_OBJECT_UID, code, tenantId);
+  if (duplicate?.id && Number(duplicate.id) !== Number(existingId || 0)) {
+    throw new LearningManagementError(409, 'Learning Object code already exists in this tenant');
+  }
+}
+
+async function findLearningObjectBySlug(slug: string) {
+  if (!slug) return null;
+  return strapi.db.query(LEARNING_OBJECT_UID).findOne({
+    where: { slug: { $eq: slug } },
+    select: ['id', 'slug'],
+  });
+}
+
+async function generateUniqueLearningObjectCode(tenantId: number | string): Promise<string> {
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const timestamp = Date.now().toString(36).toUpperCase();
+    const random = Math.random().toString(36).slice(2, 8).toUpperCase();
+    const candidate = `LO-${timestamp}-${random}`;
+    const duplicate = await findEntityByCodeInTenant(LEARNING_OBJECT_UID, candidate, tenantId, ['id']);
+    if (!duplicate?.id) return candidate;
+  }
+  throw new LearningManagementError(500, 'Unable to generate unique learning object code');
+}
+
+async function generateUniqueLearningObjectSlug(baseTitle: string, fallbackCode: string): Promise<string> {
+  const base = slugify(baseTitle) || slugify(fallbackCode) || 'learning-object';
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const candidate = attempt === 0 ? base : `${base}-${attempt + 1}`;
+    const duplicate = await findLearningObjectBySlug(candidate);
+    if (!duplicate?.id) return candidate;
+  }
+  throw new LearningManagementError(500, 'Unable to generate unique learning object slug');
+}
+
+function resolveExpectedUpdatedAt(body: any, headers: any = {}) {
+  const payload = extractBody(body);
+  const expected = payload?.expectedUpdatedAt
+    ?? headers?.['if-unmodified-since']
+    ?? headers?.['x-revision-updated-at'];
+  const text = toText(expected);
+  if (!text) return null;
+  const parsed = Date.parse(text);
+  if (!Number.isFinite(parsed)) {
+    throw new LearningManagementError(400, 'expectedUpdatedAt is invalid');
+  }
+  return new Date(parsed).toISOString();
+}
+
+function assertOptimisticConcurrency(existing: any, expectedUpdatedAt: string | null) {
+  if (!expectedUpdatedAt) return;
+  const current = toText(existing?.updatedAt);
+  if (!current) return;
+  if (new Date(current).toISOString() !== new Date(expectedUpdatedAt).toISOString()) {
+    throw new LearningManagementError(409, 'Learning Object has been modified by another session');
+  }
 }
 
 function getRelationOptionQueryConfig(uid: string) {
@@ -787,6 +1478,10 @@ async function findLearningObjectOrThrow(id: unknown, tenantId: number | string)
 async function listRelationOptions(uid: string, tenantId: number | string, options: any = {}) {
   const whereClauses: any[] = [];
   const search = toText(options?.q);
+  const code = toText(options?.code);
+  if (code) {
+    whereClauses.push({ code: { $eq: code } });
+  }
   if (search) {
     const searchFields = getRelationSearchFields(uid)
     whereClauses.push({
@@ -996,10 +1691,15 @@ async function sanitizeLearningObjectPayload(body: any, tenantId: number | strin
   const visualAssets = await ensureEntityListInTenant(VISUAL_ASSET_UID, toRelationIdList(payload.visualAssets), tenantId, 'visualAsset');
   const questions = await ensureEntityListInTenant(QUESTION_UID, toRelationIdList(payload.questions), tenantId, 'question');
 
+  const code = ensureRequiredText(payload.code ?? existing?.code, 'code');
+  const title = ensureRequiredText(payload.title ?? existing?.title, 'title');
+  const inputSlug = toNullableText(payload.slug ?? existing?.slug);
+  const slug = inputSlug || await generateUniqueLearningObjectSlug(title, code);
+
   return {
-    code: ensureRequiredText(payload.code ?? existing?.code, 'code'),
+    code,
     title: ensureRequiredText(payload.title ?? existing?.title, 'title'),
-    slug: toNullableText(payload.slug ?? existing?.slug),
+    slug,
     description: toNullableText(payload.description ?? existing?.description),
     version: toNullableText(payload.version ?? existing?.version),
     learningObjectStatus: toText(payload.learningObjectStatus ?? existing?.learningObjectStatus) || 'draft',
@@ -1020,15 +1720,107 @@ async function sanitizeLearningObjectPayload(body: any, tenantId: number | strin
   };
 }
 
+async function sanitizeLearningObjectPatchPayload(body: any, tenantId: number | string, existing: any) {
+  const payload = extractBody(body);
+  const data: Record<string, unknown> = {};
+
+  if (hasOwn(payload, 'code')) {
+    data.code = ensureRequiredText(payload.code, 'code');
+  }
+  if (hasOwn(payload, 'title')) {
+    data.title = ensureRequiredText(payload.title, 'title');
+  }
+  if (hasOwn(payload, 'slug')) {
+    const explicitSlug = toNullableText(payload.slug);
+    if (explicitSlug) {
+      data.slug = explicitSlug;
+    } else {
+      const nextTitle = hasOwn(payload, 'title') ? payload.title : existing?.title;
+      const nextCode = hasOwn(payload, 'code') ? payload.code : existing?.code;
+      data.slug = await generateUniqueLearningObjectSlug(ensureRequiredText(nextTitle, 'title'), ensureRequiredText(nextCode, 'code'));
+    }
+  }
+  if (hasOwn(payload, 'description')) {
+    data.description = toNullableText(payload.description);
+  }
+  if (hasOwn(payload, 'version')) {
+    data.version = toNullableText(payload.version);
+  }
+  if (hasOwn(payload, 'learningObjectStatus')) {
+    data.learningObjectStatus = toText(payload.learningObjectStatus) || 'draft';
+  }
+  if (hasOwn(payload, 'difficulty')) {
+    data.difficulty = toNullableText(payload.difficulty);
+  }
+  if (hasOwn(payload, 'estimatedMinutes')) {
+    data.estimatedMinutes = toPositiveInt(payload.estimatedMinutes, null);
+  }
+  if (hasOwn(payload, 'learningObjectives')) {
+    data.learningObjectives = parseJsonField(payload.learningObjectives, 'learningObjectives');
+  }
+  if (hasOwn(payload, 'tags')) {
+    data.tags = parseJsonField(payload.tags, 'tags');
+  }
+  if (hasOwn(payload, 'metadata')) {
+    data.metadata = parseJsonField(payload.metadata, 'metadata');
+  }
+  if (hasOwn(payload, 'subject')) {
+    const subject = await ensureEntityInTenant(SUBJECT_UID, payload.subject, tenantId, 'subject');
+    data.subject = subject ? subject.id : null;
+  }
+  if (hasOwn(payload, 'grade')) {
+    const grade = await ensureEntityInTenant(GRADE_UID, payload.grade, tenantId, 'grade');
+    data.grade = grade ? grade.id : null;
+  }
+  if (hasOwn(payload, 'knowledgeNodes')) {
+    const refs = toRelationIdList(payload.knowledgeNodes);
+    const entities = await ensureEntityListInTenant(KNOWLEDGE_NODE_UID, refs, tenantId, 'knowledgeNode');
+    data.knowledgeNodes = entities.map((item: any) => item.id);
+  }
+  if (hasOwn(payload, 'prerequisites')) {
+    const refs = toRelationIdList(payload.prerequisites);
+    const entities = await ensureEntityListInTenant(LEARNING_OBJECT_UID, refs, tenantId, 'prerequisite');
+    data.prerequisites = entities.map((item: any) => item.id);
+  }
+  if (hasOwn(payload, 'skills')) {
+    const refs = toRelationIdList(payload.skills);
+    const entities = await ensureEntityListInTenant(SKILL_UID, refs, tenantId, 'skill');
+    data.skills = entities.map((item: any) => item.id);
+  }
+  if (hasOwn(payload, 'formulas')) {
+    const refs = toRelationIdList(payload.formulas);
+    const entities = await ensureEntityListInTenant(FORMULA_UID, refs, tenantId, 'formula');
+    data.formulas = entities.map((item: any) => item.id);
+  }
+  if (hasOwn(payload, 'visualAssets')) {
+    const refs = toRelationIdList(payload.visualAssets);
+    const entities = await ensureEntityListInTenant(VISUAL_ASSET_UID, refs, tenantId, 'visualAsset');
+    data.visualAssets = entities.map((item: any) => item.id);
+  }
+  if (hasOwn(payload, 'questions')) {
+    const refs = toRelationIdList(payload.questions);
+    const entities = await ensureEntityListInTenant(QUESTION_UID, refs, tenantId, 'question');
+    data.questions = entities.map((item: any) => item.id);
+  }
+
+  return data;
+}
+
 export async function createLearningObject(body: any, tenantId: number | string) {
   const data = await sanitizeLearningObjectPayload(body, tenantId);
-  const created = await strapi.db.query(LEARNING_OBJECT_UID).create({ data });
+  const created = await withCodeCreateLock(LEARNING_OBJECT_UID, tenantId, data.code, async () => {
+    await ensureLearningObjectCodeUnique(data.code, tenantId);
+    return strapi.db.query(LEARNING_OBJECT_UID).create({ data });
+  });
   return getLearningObjectDetail(created.id, tenantId);
 }
 
 export async function updateLearningObject(id: unknown, body: any, tenantId: number | string) {
   const existing = await findLearningObjectOrThrow(id, tenantId);
+  const expectedUpdatedAt = resolveExpectedUpdatedAt(body);
+  assertOptimisticConcurrency(existing, expectedUpdatedAt);
   const data = await sanitizeLearningObjectPayload(body, tenantId, existing);
+  await ensureLearningObjectCodeUnique(data.code, tenantId, Number(existing.id));
   await strapi.db.query(LEARNING_OBJECT_UID).update({
     where: { id: existing.id },
     data,
@@ -1036,8 +1828,154 @@ export async function updateLearningObject(id: unknown, body: any, tenantId: num
   return getLearningObjectDetail(existing.id, tenantId);
 }
 
+export async function quickCreateLearningObject(body: any, tenantId: number | string) {
+  const payload = extractBody(body);
+  const title = ensureRequiredText(payload.title, 'title');
+  const description = toNullableText(payload.description);
+  const initType = normalizeQuickCreateInitType(payload.initType);
+
+  const code = await generateUniqueLearningObjectCode(tenantId);
+  const slug = await generateUniqueLearningObjectSlug(title, code);
+
+  const data = {
+    code,
+    title,
+    slug,
+    description,
+    version: '1.0',
+    learningObjectStatus: 'draft',
+    tenant: tenantId,
+  } as any;
+
+  const created = await withCodeCreateLock(LEARNING_OBJECT_UID, tenantId, code, async () => {
+    await ensureLearningObjectCodeUnique(code, tenantId);
+    if (typeof strapi.documents === 'function') {
+      return strapi.documents(LEARNING_OBJECT_UID).create({
+        data,
+        status: 'draft',
+      } as any);
+    }
+    return strapi.db.query(LEARNING_OBJECT_UID).create({ data });
+  });
+
+  const learningObject = await findLearningObjectOrThrow(created?.documentId || created?.id, tenantId);
+
+  if (initType !== 'blank') {
+    const initialBlockType = initType === 'question' ? 'question' : initType;
+    await strapi.db.query(CONTENT_BLOCK_UID).create({
+      data: {
+        learningObject: learningObject.id,
+        type: initialBlockType,
+        title: null,
+        order: 0,
+        content: null,
+        htmlContent: null,
+        contentBlockStatus: 'active',
+        tenant: tenantId,
+      },
+    });
+  }
+
+  return getLearningObjectDetail(learningObject.id, tenantId);
+}
+
+export async function patchLearningObject(id: unknown, body: any, tenantId: number | string) {
+  const existing = await findLearningObjectOrThrow(id, tenantId);
+  const expectedUpdatedAt = resolveExpectedUpdatedAt(body);
+  assertOptimisticConcurrency(existing, expectedUpdatedAt);
+
+  const data = await sanitizeLearningObjectPatchPayload(body, tenantId, existing);
+  if (Object.keys(data).length === 0) {
+    return getLearningObjectDetail(existing.id, tenantId);
+  }
+
+  if (Object.prototype.hasOwnProperty.call(data, 'code')) {
+    await withCodeCreateLock(LEARNING_OBJECT_UID, tenantId, String(data.code || ''), async () => {
+      await ensureLearningObjectCodeUnique(data.code, tenantId, Number(existing.id));
+      await strapi.db.query(LEARNING_OBJECT_UID).update({
+        where: { id: existing.id },
+        data,
+      });
+    });
+  } else {
+    await strapi.db.query(LEARNING_OBJECT_UID).update({
+      where: { id: existing.id },
+      data,
+    });
+  }
+
+  return getLearningObjectDetail(existing.id, tenantId);
+}
+
+export async function publishLearningObject(id: unknown, body: any, tenantId: number | string) {
+  const existing = await findLearningObjectOrThrow(id, tenantId);
+  const expectedUpdatedAt = resolveExpectedUpdatedAt(body);
+  assertOptimisticConcurrency(existing, expectedUpdatedAt);
+
+  if (typeof strapi.documents === 'function' && existing?.documentId) {
+    await strapi.documents(LEARNING_OBJECT_UID).update({
+      documentId: existing.documentId,
+      data: { learningObjectStatus: 'active' },
+      status: 'published',
+    } as any);
+  } else {
+    await strapi.db.query(LEARNING_OBJECT_UID).update({
+      where: { id: existing.id },
+      data: { learningObjectStatus: 'active' },
+    });
+  }
+
+  return getLearningObjectDetail(existing.documentId || existing.id, tenantId);
+}
+
+export async function unpublishLearningObject(id: unknown, body: any, tenantId: number | string) {
+  const existing = await findLearningObjectOrThrow(id, tenantId);
+  const expectedUpdatedAt = resolveExpectedUpdatedAt(body);
+  assertOptimisticConcurrency(existing, expectedUpdatedAt);
+
+  if (typeof strapi.documents === 'function' && existing?.documentId) {
+    await strapi.documents(LEARNING_OBJECT_UID).update({
+      documentId: existing.documentId,
+      data: { learningObjectStatus: 'draft' },
+      status: 'draft',
+    } as any);
+  } else {
+    await strapi.db.query(LEARNING_OBJECT_UID).update({
+      where: { id: existing.id },
+      data: { learningObjectStatus: 'draft' },
+    });
+  }
+
+  return getLearningObjectDetail(existing.documentId || existing.id, tenantId);
+}
+
+export async function archiveLearningObject(id: unknown, body: any, tenantId: number | string) {
+  const existing = await findLearningObjectOrThrow(id, tenantId);
+  const expectedUpdatedAt = resolveExpectedUpdatedAt(body);
+  assertOptimisticConcurrency(existing, expectedUpdatedAt);
+
+  if (typeof strapi.documents === 'function' && existing?.documentId) {
+    await strapi.documents(LEARNING_OBJECT_UID).update({
+      documentId: existing.documentId,
+      data: { learningObjectStatus: 'archived' },
+      status: 'draft',
+    } as any);
+  } else {
+    await strapi.db.query(LEARNING_OBJECT_UID).update({
+      where: { id: existing.id },
+      data: { learningObjectStatus: 'archived' },
+    });
+  }
+
+  return getLearningObjectDetail(existing.documentId || existing.id, tenantId);
+}
+
 export async function deleteLearningObject(id: unknown, tenantId: number | string) {
   const existing = await findLearningObjectOrThrow(id, tenantId);
+  const curriculumLinkCount = await countLearningObjectCurriculumLinks(existing.id, tenantId);
+  if (curriculumLinkCount > 0) {
+    throw new LearningManagementError(409, 'Learning Object cannot be deleted while curriculum links exist');
+  }
   await strapi.db.query(LEARNING_OBJECT_UID).delete({ where: { id: existing.id } });
   return { id: existing.id };
 }
@@ -1069,7 +2007,10 @@ export async function getSubjects(query: any, tenantId: number | string) {
 
 export async function createSubject(body: any, tenantId: number | string) {
   const payload = await sanitizeSubjectPayload(body);
-  const created = await strapi.db.query(SUBJECT_UID).create({ data: { ...payload, tenant: tenantId } });
+  const created = await withCodeCreateLock(SUBJECT_UID, tenantId, payload.code, async () => {
+    await ensureCodeUniqueForCreate(SUBJECT_UID, payload.code, tenantId, 'Subject');
+    return strapi.db.query(SUBJECT_UID).create({ data: { ...payload, tenant: tenantId } });
+  });
   const row = await ensureEntityInTenant(SUBJECT_UID, created.id, tenantId, 'subject');
   return normalizeOption(row);
 }
@@ -1106,11 +2047,14 @@ export async function getGrades(query: any, tenantId: number | string) {
 
 export async function createGrade(body: any, tenantId: number | string) {
   const payload = await sanitizeGradePayload(body);
-  const created = await strapi.db.query(GRADE_UID).create({
-    data: {
-      ...payload,
-      tenant: tenantId,
-    },
+  const created = await withCodeCreateLock(GRADE_UID, tenantId, payload.code, async () => {
+    await ensureCodeUniqueForCreate(GRADE_UID, payload.code, tenantId, 'Grade');
+    return strapi.db.query(GRADE_UID).create({
+      data: {
+        ...payload,
+        tenant: tenantId,
+      },
+    });
   });
   const row = await ensureEntityInTenant(GRADE_UID, created.id, tenantId, 'grade');
   return normalizeOption(row);
@@ -1151,19 +2095,23 @@ export async function createKnowledgeNode(body: any, tenantId: number | string) 
   const subject = await ensureEntityInTenant(SUBJECT_UID, payload.subject, tenantId, 'subject');
   const grade = await ensureEntityInTenant(GRADE_UID, payload.grade, tenantId, 'grade');
   const parent = await ensureEntityInTenant(KNOWLEDGE_NODE_UID, payload.parent, tenantId, 'parent');
-  const created = await strapi.db.query(KNOWLEDGE_NODE_UID).create({
-    data: {
-      code: ensureRequiredText(payload.code, 'code'),
-      title: ensureRequiredText(payload.title, 'title'),
-      description: toNullableText(payload.description),
-      subject: subject ? subject.id : null,
-      grade: grade ? grade.id : null,
-      parent: parent ? parent.id : null,
-      order: toNonNegativeInt(payload.order, 0),
-      level: toNonNegativeInt(payload.level, 0),
-      knowledgeNodeStatus: toText(payload.knowledgeNodeStatus) || 'active',
-      tenant: tenantId,
-    },
+  const code = ensureRequiredText(payload.code, 'code');
+  const created = await withCodeCreateLock(KNOWLEDGE_NODE_UID, tenantId, code, async () => {
+    await ensureCodeUniqueForCreate(KNOWLEDGE_NODE_UID, code, tenantId, 'Knowledge Node');
+    return strapi.db.query(KNOWLEDGE_NODE_UID).create({
+      data: {
+        code,
+        title: ensureRequiredText(payload.title, 'title'),
+        description: toNullableText(payload.description),
+        subject: subject ? subject.id : null,
+        grade: grade ? grade.id : null,
+        parent: parent ? parent.id : null,
+        order: toNonNegativeInt(payload.order, 0),
+        level: toNonNegativeInt(payload.level, 0),
+        knowledgeNodeStatus: toText(payload.knowledgeNodeStatus) || 'active',
+        tenant: tenantId,
+      },
+    });
   });
   const row = await ensureEntityInTenant(KNOWLEDGE_NODE_UID, created.id, tenantId, 'knowledgeNode');
   return normalizeOption(row);
@@ -1220,19 +2168,23 @@ export async function createSkill(body: any, tenantId: number | string) {
   const grade = await ensureEntityInTenant(GRADE_UID, payload.grade, tenantId, 'grade');
   const knowledgeNode = await ensureEntityInTenant(KNOWLEDGE_NODE_UID, payload.knowledgeNode, tenantId, 'knowledgeNode');
   const parentSkill = await ensureEntityInTenant(SKILL_UID, payload.parentSkill, tenantId, 'parentSkill');
-  const created = await strapi.db.query(SKILL_UID).create({
-    data: {
-      code: ensureRequiredText(payload.code, 'code'),
-      title: ensureRequiredText(payload.title, 'title'),
-      description: toNullableText(payload.description),
-      subject: subject ? subject.id : null,
-      grade: grade ? grade.id : null,
-      knowledgeNode: knowledgeNode ? knowledgeNode.id : null,
-      parentSkill: parentSkill ? parentSkill.id : null,
-      level: ensureRequiredText(payload.level, 'level'),
-      skillStatus: toText(payload.skillStatus) || 'active',
-      tenant: tenantId,
-    },
+  const code = ensureRequiredText(payload.code, 'code');
+  const created = await withCodeCreateLock(SKILL_UID, tenantId, code, async () => {
+    await ensureCodeUniqueForCreate(SKILL_UID, code, tenantId, 'Skill');
+    return strapi.db.query(SKILL_UID).create({
+      data: {
+        code,
+        title: ensureRequiredText(payload.title, 'title'),
+        description: toNullableText(payload.description),
+        subject: subject ? subject.id : null,
+        grade: grade ? grade.id : null,
+        knowledgeNode: knowledgeNode ? knowledgeNode.id : null,
+        parentSkill: parentSkill ? parentSkill.id : null,
+        level: ensureRequiredText(payload.level, 'level'),
+        skillStatus: toText(payload.skillStatus) || 'active',
+        tenant: tenantId,
+      },
+    });
   });
   const row = await ensureEntityInTenant(SKILL_UID, created.id, tenantId, 'skill');
   return normalizeOption(row);
@@ -1456,6 +2408,37 @@ export async function updateContentBlock(id: unknown, body: any, tenantId: numbe
   return mapContentBlock(row);
 }
 
+export async function reorderContentBlocks(body: any, tenantId: number | string) {
+  const payload = extractBody(body);
+  const learningObject = await findLearningObjectOrThrow(payload.learningObject, tenantId);
+  const orderedBlockRefs = Array.isArray(payload.orderedBlockIds) ? payload.orderedBlockIds : [];
+  if (!orderedBlockRefs.length) {
+    throw new LearningManagementError(400, 'orderedBlockIds is required');
+  }
+
+  const blocks = [];
+  for (const ref of orderedBlockRefs) {
+    const block = await findContentBlockOrThrow(ref, tenantId);
+    if (Number(block.learningObject?.id || 0) !== Number(learningObject.id)) {
+      throw new LearningManagementError(400, 'Content Block does not belong to this Learning Object');
+    }
+    blocks.push(block);
+  }
+
+  await strapi.db.connection.transaction(async (trx: any) => {
+    for (let index = 0; index < blocks.length; index += 1) {
+      const block = blocks[index];
+      await strapi.db.query(CONTENT_BLOCK_UID).update({
+        where: { id: block.id },
+        data: { order: index },
+        transacting: trx,
+      } as any);
+    }
+  });
+
+  return getContentBlocks(learningObject.id, tenantId);
+}
+
 export async function deleteContentBlock(id: unknown, tenantId: number | string) {
   const existing = await findContentBlockOrThrow(id, tenantId);
   await strapi.db.query(CONTENT_BLOCK_UID).delete({ where: { id: existing.id } });
@@ -1464,9 +2447,14 @@ export async function deleteContentBlock(id: unknown, tenantId: number | string)
 
 export async function listQuestionStimuli(query: any, tenantId: number | string) {
   const q = toText(query?.q || query?.keyword);
+  const code = toText(query?.code);
   const type = toText(query?.type);
   const stimulusStatus = toText(query?.stimulusStatus || query?.status);
   const whereClauses: any[] = [];
+
+  if (code) {
+    whereClauses.push({ code: { $eq: code } });
+  }
 
   if (q) {
     whereClauses.push({
@@ -1524,8 +2512,10 @@ export async function getQuestionStimulusDetail(id: unknown, tenantId: number | 
 
 export async function createQuestionStimulus(body: any, tenantId: number | string) {
   const data = await sanitizeQuestionStimulusPayload(body, tenantId);
-  await ensureQuestionStimulusCodeUnique(data.code, tenantId);
-  const created = await strapi.db.query(QUESTION_STIMULUS_UID).create({ data });
+  const created = await withCodeCreateLock(QUESTION_STIMULUS_UID, tenantId, data.code, async () => {
+    await ensureQuestionStimulusCodeUnique(data.code, tenantId);
+    return strapi.db.query(QUESTION_STIMULUS_UID).create({ data });
+  });
   const row = await findQuestionStimulusOrThrow(created.id, tenantId, { includeQuestions: true });
   return mapQuestionStimulus(row, { includeQuestions: true });
 }
@@ -1580,9 +2570,12 @@ export async function deleteQuestionStimulus(id: unknown, tenantId: number | str
 }
 
 export async function getQuestions(query: any, tenantId: number | string) {
+  const id = toText(query?.id);
   const q = toText(query?.q);
+  const code = toText(query?.code);
   const learningObjectId = toText(query?.learningObjectId);
   const subjectId = toText(query?.subjectId);
+  const knowledgeNodeId = toText(query?.knowledgeNodeId || query?.knowledgeNode);
   const gradeId = toText(query?.gradeId);
   const skillId = toText(query?.skillId || query?.skill);
   const stimulusId = toText(query?.stimulusId || query?.stimulus);
@@ -1591,6 +2584,18 @@ export async function getQuestions(query: any, tenantId: number | string) {
   const difficulty = toText(query?.difficulty);
   const questionStatus = toText(query?.questionStatus);
   const whereClauses: any[] = [];
+
+  if (code) {
+    whereClauses.push({ code: { $eq: code } });
+  }
+
+  if (id) {
+    const where = whereByParam(id);
+    if (!where) {
+      throw new LearningManagementError(400, 'question id is invalid');
+    }
+    whereClauses.push(where);
+  }
 
   if (q) {
     whereClauses.push({
@@ -1608,6 +2613,10 @@ export async function getQuestions(query: any, tenantId: number | string) {
 
   if (subjectId) {
     whereClauses.push({ subject: whereByParam(subjectId) });
+  }
+
+  if (knowledgeNodeId) {
+    whereClauses.push({ knowledgeNode: whereByParam(knowledgeNodeId) });
   }
 
   if (gradeId) {
@@ -1742,7 +2751,10 @@ async function findQuestionOrThrow(id: unknown, tenantId: number | string) {
 export async function createQuestion(body: any, tenantId: number | string) {
   const payload = extractBody(body);
   const data = await sanitizeQuestionPayload(payload, tenantId);
-  const created = await strapi.db.query(QUESTION_UID).create({ data });
+  const created = await withCodeCreateLock(QUESTION_UID, tenantId, data.code, async () => {
+    await ensureCodeUniqueForCreate(QUESTION_UID, data.code, tenantId, 'Question');
+    return strapi.db.query(QUESTION_UID).create({ data });
+  });
   const options = Array.isArray(payload.options) ? payload.options : [];
 
   for (const option of options) {
@@ -1758,6 +2770,18 @@ export async function createQuestion(body: any, tenantId: number | string) {
 
 export async function updateQuestion(id: unknown, body: any, tenantId: number | string) {
   const existing = await findQuestionOrThrow(id, tenantId);
+  const protection = await getQuestionUsageReasonSummary(Number(existing.id), tenantId);
+  if (protection.isBlocked) {
+    throw new LearningManagementError(
+      409,
+      'Question is locked for direct edit because it is already used by protected assessment attempts or historical answer data.',
+      {
+        reasons: protection.reasons,
+        relatedReferences: (protection.references?.assessmentQuestions || []).map((entry) => buildAssessmentReferenceLabel(entry)),
+        relatedAttemptSummary: protection.references?.attempts || null,
+      },
+    );
+  }
   const payload = extractBody(body);
   const data = await sanitizeQuestionPayload(payload, tenantId, existing);
 
@@ -1775,6 +2799,28 @@ export async function updateQuestion(id: unknown, body: any, tenantId: number | 
   return mapQuestion(row);
 }
 
+export async function getQuestionUsageProtection(id: unknown, tenantId: number | string) {
+  const existing = await findQuestionOrThrow(id, tenantId);
+  const protection = await getQuestionUsageReasonSummary(Number(existing.id), tenantId);
+  return {
+    question: {
+      id: normalizeId(existing),
+      documentId: existing?.documentId || null,
+      code: existing?.code || '',
+      title: existing?.title || '',
+    },
+    blocked: protection.isBlocked,
+    reasons: protection.reasons,
+    references: {
+      assessmentQuestions: (protection.references?.assessmentQuestions || []).map((entry) => ({
+        ...entry,
+        label: buildAssessmentReferenceLabel(entry),
+      })),
+      attempts: protection.references?.attempts || null,
+    },
+  };
+}
+
 export async function deleteQuestion(id: unknown, tenantId: number | string) {
   const existing = await findQuestionOrThrow(id, tenantId);
   const optionIds = Array.isArray(existing?.options)
@@ -1787,6 +2833,728 @@ export async function deleteQuestion(id: unknown, tenantId: number | string) {
 
   await strapi.db.query(QUESTION_UID).delete({ where: { id: existing.id } });
   return { id: normalizeId(existing) };
+}
+
+type BulkDeleteScope = {
+  subject: any;
+  prefix: string;
+};
+
+type QuestionProtectionResult = {
+  assessmentQuestionCount: number;
+  assessmentAnswerCount: number;
+  assessmentAnswerScoreCount: number;
+  contentBlockCount: number;
+  reasons: string[];
+  isBlocked: boolean;
+};
+
+function normalizeBulkDeletePrefix(value: unknown) {
+  return toText(value);
+}
+
+function assertAllowedBulkDeletePrefix(prefix: string) {
+  if (!prefix) {
+    throw new LearningManagementError(400, 'prefix is required');
+  }
+  if (!BULK_DELETE_ALLOWED_PREFIXES.includes(prefix)) {
+    throw new LearningManagementError(400, `prefix is not allowed. Allowed values: ${BULK_DELETE_ALLOWED_PREFIXES.join(', ')}`);
+  }
+}
+
+async function resolveBulkDeleteScope(body: any, tenantId: number | string): Promise<BulkDeleteScope> {
+  const payload = extractBody(body);
+  const subjectRef = payload.subjectId ?? payload.subject;
+  const subject = await ensureEntityInTenant(SUBJECT_UID, subjectRef, tenantId, 'subject');
+  if (!subject) {
+    throw new LearningManagementError(400, 'subject is required');
+  }
+
+  const prefix = normalizeBulkDeletePrefix(payload.prefix);
+  assertAllowedBulkDeletePrefix(prefix);
+  return { subject, prefix };
+}
+
+async function getQuestionProtectionResult(questionId: number, tenantId: number | string, options: { transacting?: any } = {}): Promise<QuestionProtectionResult> {
+  const transacting = options.transacting;
+  const [assessmentQuestionCount, assessmentAnswerCount, assessmentAnswerScoreCount, contentBlockCount] = await Promise.all([
+    countRowsSafe(ASSESSMENT_QUESTION_UID, mergeTenantWhere({ question: { id: { $eq: questionId } } }, tenantId), { transacting }),
+    countRowsSafe(ASSESSMENT_ANSWER_UID, mergeTenantWhere({ question: { id: { $eq: questionId } } }, tenantId), { transacting }),
+    countRowsSafe(ASSESSMENT_ANSWER_SCORE_UID, mergeTenantWhere({ question: { id: { $eq: questionId } } }, tenantId), { transacting }),
+    countRowsSafe(CONTENT_BLOCK_UID, mergeTenantWhere({ question: { id: { $eq: questionId } } }, tenantId), { transacting }),
+  ]);
+
+  const reasons: string[] = [];
+  if (assessmentQuestionCount > 0) reasons.push(`Đang được tham chiếu bởi ${assessmentQuestionCount} Assessment Question`);
+  if (assessmentAnswerCount > 0) reasons.push(`Đang được tham chiếu bởi ${assessmentAnswerCount} Assessment Answer`);
+  if (assessmentAnswerScoreCount > 0) reasons.push(`Đang được tham chiếu bởi ${assessmentAnswerScoreCount} Assessment Answer Score`);
+  if (contentBlockCount > 0) reasons.push(`Đang được tham chiếu bởi ${contentBlockCount} Content Block`);
+
+  return {
+    assessmentQuestionCount: Number(assessmentQuestionCount || 0),
+    assessmentAnswerCount: Number(assessmentAnswerCount || 0),
+    assessmentAnswerScoreCount: Number(assessmentAnswerScoreCount || 0),
+    contentBlockCount: Number(contentBlockCount || 0),
+    reasons,
+    isBlocked: reasons.length > 0,
+  };
+}
+
+async function collectBulkDeleteImportedQuestions(scope: BulkDeleteScope, tenantId: number | string) {
+  const where = mergeTenantWhere({
+    $and: [
+      { subject: { id: { $eq: Number(scope.subject.id) } } },
+      { code: { $startsWith: scope.prefix } },
+    ],
+  }, tenantId);
+
+  const rows = await strapi.db.query(QUESTION_UID).findMany({
+    where,
+    offset: 0,
+    limit: BULK_DELETE_MAX_MATCHED_QUESTIONS + 1,
+    orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
+    select: ['id', 'documentId', 'code', 'title', 'questionStatus'],
+  });
+
+  if ((rows || []).length > BULK_DELETE_MAX_MATCHED_QUESTIONS) {
+    throw new LearningManagementError(400, `Số lượng câu hỏi khớp vượt giới hạn ${BULK_DELETE_MAX_MATCHED_QUESTIONS}. Vui lòng thu hẹp phạm vi xóa.`);
+  }
+
+  const candidates = Array.isArray(rows) ? rows : [];
+  const resultRows: any[] = [];
+  for (const row of candidates) {
+    const questionId = Number(row?.id || 0);
+    if (!Number.isInteger(questionId) || questionId <= 0) continue;
+
+    const [optionCount, protection] = await Promise.all([
+      countRowsSafe(QUESTION_OPTION_UID, mergeTenantWhere({ question: { id: { $eq: questionId } } }, tenantId)),
+      getQuestionProtectionResult(questionId, tenantId),
+    ]);
+
+    resultRows.push({
+      id: questionId,
+      documentId: row?.documentId || null,
+      code: row?.code || '',
+      title: row?.title || '',
+      questionStatus: row?.questionStatus || 'draft',
+      optionCount: Number(optionCount || 0),
+      blocked: protection.isBlocked,
+      reasons: protection.reasons,
+      protection,
+    });
+  }
+
+  return resultRows;
+}
+
+type BulkPrefixCleanupScope = {
+  subject: any;
+  knowledgeNode: any | null;
+  findText: string;
+  replaceText: string;
+  matchMode: 'prefix' | 'all';
+  caseSensitive: boolean;
+  trimAfterReplace: boolean;
+  prefix: string;
+};
+
+async function resolveBulkPrefixCleanupScope(body: any, tenantId: number | string): Promise<BulkPrefixCleanupScope> {
+  const payload = extractBody(body);
+  const subjectRef = payload.subjectId ?? payload.subject;
+  const subject = await ensureEntityInTenant(SUBJECT_UID, subjectRef, tenantId, 'subject');
+  if (!subject) {
+    throw new LearningManagementError(400, 'subject is required');
+  }
+
+  const knowledgeNodeRef = payload.knowledgeNodeId ?? payload.knowledgeNode ?? null;
+  const knowledgeNode = knowledgeNodeRef ? await ensureEntityInTenant(KNOWLEDGE_NODE_UID, knowledgeNodeRef, tenantId, 'knowledgeNode') : null;
+  if (knowledgeNodeRef && !knowledgeNode) {
+    throw new LearningManagementError(400, 'knowledgeNode is invalid');
+  }
+
+  if (knowledgeNode?.id && subject?.id) {
+    const knowledgeNodeWithSubject = await strapi.db.query(KNOWLEDGE_NODE_UID).findOne({
+      where: { id: Number(knowledgeNode.id) },
+      populate: { subject: { select: ['id', 'documentId', 'code', 'title'] } },
+    });
+    if (!knowledgeNodeWithSubject?.subject || Number(knowledgeNodeWithSubject.subject.id) !== Number(subject.id)) {
+      throw new LearningManagementError(400, 'knowledgeNode must belong to the selected subject');
+    }
+  }
+
+  const findText = toText(payload.findText ?? payload.prefix ?? payload.searchText ?? '').trim();
+  if (!findText) {
+    throw new LearningManagementError(400, 'findText is required');
+  }
+
+  const replaceText = toText(payload.replaceText ?? payload.replace ?? payload.replacement ?? '');
+  const matchMode = (toText(payload.matchMode ?? 'prefix').toLowerCase() === 'all' ? 'all' : 'prefix');
+  const caseSensitive = toBoolean(payload.caseSensitive ?? false);
+  const trimAfterReplace = toBoolean(payload.trimAfterReplace ?? true);
+
+  return {
+    subject,
+    knowledgeNode,
+    findText,
+    replaceText,
+    matchMode,
+    caseSensitive,
+    trimAfterReplace,
+    prefix: findText,
+  };
+}
+
+async function collectBulkPrefixCleanupCandidates(scope: BulkPrefixCleanupScope, tenantId: number | string) {
+  const extraFilters: any[] = [{ subject: { id: { $eq: Number(scope.subject.id) } } }];
+  if (scope.knowledgeNode?.id) {
+    extraFilters.push({ knowledgeNode: { id: { $eq: Number(scope.knowledgeNode.id) } } });
+  }
+
+  const where = mergeTenantWhere({ $and: extraFilters }, tenantId);
+
+  const rows = await strapi.db.query(QUESTION_UID).findMany({
+    where,
+    offset: 0,
+    limit: BULK_PREFIX_CLEANUP_MAX_MATCHED_QUESTIONS + 1,
+    orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
+    select: ['id', 'documentId', 'code', 'title', 'questionText', 'questionTextType', 'questionStatus'],
+    populate: {
+      subject: { select: ['id', 'documentId', 'code', 'title'] },
+      knowledgeNode: { select: ['id', 'documentId', 'code', 'title'] },
+    },
+  });
+
+  if ((rows || []).length > BULK_PREFIX_CLEANUP_MAX_MATCHED_QUESTIONS) {
+    throw new LearningManagementError(400, `Số lượng câu hỏi khớp vượt giới hạn ${BULK_PREFIX_CLEANUP_MAX_MATCHED_QUESTIONS}. Vui lòng thu hẹp phạm vi làm sạch.`);
+  }
+
+  const results: any[] = [];
+  for (const row of rows || []) {
+    const questionId = Number(row?.id || 0);
+    if (!Number.isInteger(questionId) || questionId <= 0) continue;
+
+    const beforeText = toText(row?.questionText || '');
+    const questionTextType = normalizeQuestionTextType(row?.questionTextType ?? 'plain_text', 'plain_text');
+    const searchText = scope.findText;
+    let candidateText = beforeText;
+    let matched = false;
+
+    if (scope.matchMode === 'prefix') {
+      if (questionTextType === 'html') {
+        const change = applyBulkFindReplaceToHtml(beforeText, searchText, scope.replaceText, {
+          matchMode: 'prefix',
+          caseSensitive: scope.caseSensitive,
+          trimAfterReplace: scope.trimAfterReplace,
+        });
+        candidateText = change.result;
+        matched = change.matched;
+      } else {
+        const change = applyBulkFindReplaceToPlainText(beforeText, searchText, scope.replaceText, {
+          matchMode: 'prefix',
+          caseSensitive: scope.caseSensitive,
+          trimAfterReplace: scope.trimAfterReplace,
+        });
+        candidateText = change.result;
+        matched = change.matched;
+      }
+    } else if (questionTextType === 'html') {
+      const change = applyBulkFindReplaceToHtml(beforeText, searchText, scope.replaceText, {
+        matchMode: 'all',
+        caseSensitive: scope.caseSensitive,
+        trimAfterReplace: scope.trimAfterReplace,
+      });
+      candidateText = change.result;
+      matched = change.matched;
+    } else {
+      const change = applyBulkFindReplaceToPlainText(beforeText, searchText, scope.replaceText, {
+        matchMode: 'all',
+        caseSensitive: scope.caseSensitive,
+        trimAfterReplace: scope.trimAfterReplace,
+      });
+      candidateText = change.result;
+      matched = change.matched;
+    }
+
+    if (!matched) {
+      results.push({
+        id: questionId,
+        documentId: row?.documentId || null,
+        code: row?.code || '',
+        title: row?.title || '',
+        questionStatus: row?.questionStatus || 'draft',
+        knowledgeNode: mapSimpleRelation(row?.knowledgeNode),
+        before: beforeText,
+        after: beforeText,
+        status: 'skipped',
+        reason: 'Chuỗi tìm kiếm không xuất hiện trong nội dung câu hỏi',
+        reasons: ['Chuỗi tìm kiếm không xuất hiện trong nội dung câu hỏi'],
+        relatedReferences: [],
+      });
+      continue;
+    }
+
+    if (normalizeComparableText(beforeText) === normalizeComparableText(candidateText)) {
+      results.push({
+        id: questionId,
+        documentId: row?.documentId || null,
+        code: row?.code || '',
+        title: row?.title || '',
+        questionStatus: row?.questionStatus || 'draft',
+        knowledgeNode: mapSimpleRelation(row?.knowledgeNode),
+        before: beforeText,
+        after: candidateText,
+        status: 'unchanged',
+        reason: 'Nội dung sau thay thế không thay đổi',
+        reasons: ['Nội dung sau thay thế không thay đổi'],
+        relatedReferences: [],
+      });
+      continue;
+    }
+
+    const protection = await getQuestionUsageReasonSummary(questionId, tenantId);
+    if (protection.isBlocked) {
+      const relatedAssessmentRefs = (protection.references?.assessmentQuestions || []).map((item) => buildAssessmentReferenceLabel(item));
+      results.push({
+        id: questionId,
+        documentId: row?.documentId || null,
+        code: row?.code || '',
+        title: row?.title || '',
+        questionStatus: row?.questionStatus || 'draft',
+        knowledgeNode: mapSimpleRelation(row?.knowledgeNode),
+        before: beforeText,
+        after: candidateText,
+        status: 'blocked',
+        reason: protection.reasons.join('; '),
+        reasons: protection.reasons,
+        relatedReferences: relatedAssessmentRefs,
+        relatedAttemptSummary: protection.references?.attempts || null,
+      });
+      continue;
+    }
+
+    const relatedAssessmentRefs = (protection.references?.assessmentQuestions || []).map((item) => buildAssessmentReferenceLabel(item));
+    results.push({
+      id: questionId,
+      documentId: row?.documentId || null,
+      code: row?.code || '',
+      title: row?.title || '',
+      questionStatus: row?.questionStatus || 'draft',
+      knowledgeNode: mapSimpleRelation(row?.knowledgeNode),
+      before: beforeText,
+      after: candidateText,
+      status: 'eligible',
+      reason: 'Sẵn sàng cập nhật',
+      reasons: ['Sẵn sàng cập nhật'],
+      relatedReferences: relatedAssessmentRefs,
+      relatedAttemptSummary: protection.references?.attempts || null,
+    });
+  }
+
+  return results;
+}
+
+export async function previewBulkPrefixCleanupQuestions(body: any, tenantId: number | string) {
+  const scope = await resolveBulkPrefixCleanupScope(body, tenantId);
+  const rows = await collectBulkPrefixCleanupCandidates(scope, tenantId);
+  const matchedRows = rows.filter((row) => row.status !== 'skipped');
+  const blockedRows = rows.filter((row) => row.status === 'blocked');
+  const unsafeRows = rows.filter((row) => row.status === 'unsafe');
+  const eligibleRows = rows.filter((row) => row.status === 'eligible');
+  const unchangedRows = rows.filter((row) => row.status === 'unchanged');
+
+  const previewToken = createBulkPrefixCleanupPreviewToken(tenantId, {
+    subjectId: scope.subject?.id || '',
+    knowledgeNodeId: scope.knowledgeNode?.id || null,
+    prefix: scope.findText,
+    replaceText: scope.replaceText,
+    matchMode: scope.matchMode,
+    caseSensitive: scope.caseSensitive,
+    trimAfterReplace: scope.trimAfterReplace,
+    matchedCount: matchedRows.length,
+    cleanableCount: eligibleRows.length,
+  });
+
+  return {
+    tenantId: String(tenantId),
+    scope: {
+      subject: mapSimpleRelation(scope.subject),
+      knowledgeNode: mapSimpleRelation(scope.knowledgeNode),
+      findText: scope.findText,
+      replaceText: scope.replaceText,
+      matchMode: scope.matchMode,
+      caseSensitive: scope.caseSensitive,
+      trimAfterReplace: scope.trimAfterReplace,
+      prefix: scope.findText,
+    },
+    previewToken,
+    matchedCount: matchedRows.length,
+    cleanableCount: eligibleRows.length,
+    blockedCount: blockedRows.length,
+    unsafeCount: unsafeRows.length,
+    skippedCount: rows.filter((row) => row.status === 'skipped').length,
+    unchangedCount: unchangedRows.length,
+    totalCount: rows.length,
+    results: rows.map((row) => ({
+      id: row.id,
+      documentId: row.documentId,
+      code: row.code,
+      title: row.title,
+      questionStatus: row.questionStatus,
+      knowledgeNode: row.knowledgeNode,
+      before: row.before,
+      after: row.after,
+      status: row.status,
+      reason: row.reason,
+      reasons: Array.isArray(row.reasons) ? row.reasons : [row.reason].filter(Boolean),
+      relatedReferences: Array.isArray(row.relatedReferences) ? row.relatedReferences : [],
+      relatedAttemptSummary: row.relatedAttemptSummary || null,
+    })),
+  };
+}
+
+export async function executeBulkPrefixCleanupQuestions(body: any, tenantId: number | string, options: { performedBy?: number | null } = {}) {
+  const scope = await resolveBulkPrefixCleanupScope(body, tenantId);
+  const preview = await previewBulkPrefixCleanupQuestions(body, tenantId);
+
+  if (body?.previewToken && body.previewToken !== preview.previewToken) {
+    throw new LearningManagementError(400, 'previewToken is invalid or stale. Please preview again before executing.');
+  }
+
+  const eligibleRows = Array.isArray(preview.results) ? preview.results.filter((row) => row.status === 'eligible') : [];
+  const updatedQuestions: any[] = [];
+  const blockedQuestions: any[] = [];
+  const failedQuestions: any[] = [];
+  let updatedCount = 0;
+
+  for (const item of eligibleRows) {
+    const questionId = Number(item?.id || 0);
+    if (!Number.isInteger(questionId) || questionId <= 0) {
+      failedQuestions.push({ id: item?.id || null, code: item?.code || '', reason: 'Question id không hợp lệ tại thời điểm cập nhật' });
+      continue;
+    }
+
+    try {
+      const currentQuestion = await strapi.db.query(QUESTION_UID).findOne({
+        where: mergeTenantWhere({
+          $and: [
+            { id: { $eq: questionId } },
+            { subject: { id: { $eq: Number(scope.subject.id) } } },
+            ...(scope.knowledgeNode ? [{ knowledgeNode: { id: { $eq: Number(scope.knowledgeNode.id) } } }] : []),
+          ],
+        }, tenantId),
+        select: ['id', 'documentId', 'code', 'title', 'questionText', 'questionTextType', 'questionStatus'],
+      });
+
+      if (!currentQuestion?.id) {
+        blockedQuestions.push({ id: questionId, code: item?.code || '', reason: 'Không còn thuộc phạm vi thanh toán tại thời điểm thực thi' });
+        continue;
+      }
+
+      const protection = await getQuestionUsageReasonSummary(questionId, tenantId);
+      if (protection.isBlocked) {
+        blockedQuestions.push({
+          id: questionId,
+          documentId: currentQuestion?.documentId || item?.documentId || null,
+          code: currentQuestion?.code || item?.code || '',
+          title: currentQuestion?.title || item?.title || '',
+          reasons: protection.reasons,
+          relatedReferences: (protection.references?.assessmentQuestions || []).map((entry) => buildAssessmentReferenceLabel(entry)),
+          relatedAttemptSummary: protection.references?.attempts || null,
+        });
+        continue;
+      }
+
+      const rawText = toText(currentQuestion?.questionText || '');
+      const questionTextType = normalizeQuestionTextType(currentQuestion?.questionTextType ?? 'plain_text', 'plain_text');
+      const replacement = questionTextType === 'html'
+        ? applyBulkFindReplaceToHtml(rawText, scope.findText, scope.replaceText, {
+            matchMode: scope.matchMode,
+            caseSensitive: scope.caseSensitive,
+            trimAfterReplace: scope.trimAfterReplace,
+          })
+        : applyBulkFindReplaceToPlainText(rawText, scope.findText, scope.replaceText, {
+            matchMode: scope.matchMode,
+            caseSensitive: scope.caseSensitive,
+            trimAfterReplace: scope.trimAfterReplace,
+          });
+      const nextText = replacement.result;
+
+      if (!replacement.matched || normalizeComparableText(rawText) === normalizeComparableText(nextText)) {
+        blockedQuestions.push({
+          id: questionId,
+          documentId: currentQuestion?.documentId || item?.documentId || null,
+          code: currentQuestion?.code || item?.code || '',
+          title: currentQuestion?.title || item?.title || '',
+          reasons: ['Không có thay đổi nào cần cập nhật'],
+        });
+        continue;
+      }
+
+      if (!replacement.matched) {
+        blockedQuestions.push({
+          id: questionId,
+          documentId: currentQuestion?.documentId || item?.documentId || null,
+          code: currentQuestion?.code || item?.code || '',
+          title: currentQuestion?.title || item?.title || '',
+          reasons: ['Chuỗi tìm kiếm không còn xuất hiện ở thời điểm thực thi'],
+        });
+        continue;
+      }
+
+      await strapi.db.query(QUESTION_UID).update({
+        where: { id: questionId },
+        data: {
+          questionText: nextText,
+          questionTextType: questionTextType,
+        },
+      });
+
+      updatedQuestions.push({
+        id: questionId,
+        documentId: currentQuestion?.documentId || item?.documentId || null,
+        code: currentQuestion?.code || item?.code || '',
+        title: currentQuestion?.title || item?.title || '',
+        before: rawText,
+        after: nextText,
+      });
+      updatedCount += 1;
+    } catch (error: any) {
+      failedQuestions.push({
+        id: item?.id || null,
+        documentId: item?.documentId || null,
+        code: item?.code || '',
+        title: item?.title || '',
+        reason: toText(error?.message) || 'Lỗi không xác định',
+      });
+    }
+  }
+
+  strapi.log.info('[learning-management] bulk prefix cleanup questions', {
+    tenantId: String(tenantId),
+    subjectId: String(scope.subject?.id || ''),
+    knowledgeNodeId: scope.knowledgeNode ? String(scope.knowledgeNode.id) : null,
+    prefix: scope.prefix,
+    matchedCount: Number(preview.matchedCount || 0),
+    cleanableCount: Number(preview.cleanableCount || 0),
+    updatedCount,
+    blockedCount: blockedQuestions.length,
+    failedCount: failedQuestions.length,
+    performedBy: Number(options.performedBy || 0) || null,
+    performedAt: new Date().toISOString(),
+  });
+
+  return {
+    tenantId: String(tenantId),
+    scope: preview.scope,
+    previewToken: preview.previewToken,
+    requested: {
+      matchedCount: Number(preview.matchedCount || 0),
+      cleanableCount: Number(preview.cleanableCount || 0),
+      blockedCount: Number(preview.blockedCount || 0),
+      unsafeCount: Number(preview.unsafeCount || 0),
+    },
+    result: {
+      updatedCount,
+      blockedCount: blockedQuestions.length,
+      failedCount: failedQuestions.length,
+    },
+    updatedQuestions,
+    blockedQuestions,
+    failedQuestions,
+  };
+}
+
+export async function previewBulkDeleteImportedQuestions(body: any, tenantId: number | string) {
+  const scope = await resolveBulkDeleteScope(body, tenantId);
+  const rows = await collectBulkDeleteImportedQuestions(scope, tenantId);
+  const blockedRows = rows.filter((row) => row.blocked);
+  const deletableRows = rows.filter((row) => !row.blocked);
+  const estimatedOptionDeleteCount = deletableRows.reduce((total, row) => total + Number(row.optionCount || 0), 0);
+
+  return {
+    tenantId: String(tenantId),
+    allowedPrefixes: BULK_DELETE_ALLOWED_PREFIXES,
+    scope: {
+      subject: mapSimpleRelation(scope.subject),
+      prefix: scope.prefix,
+    },
+    limits: {
+      maxMatchedQuestions: BULK_DELETE_MAX_MATCHED_QUESTIONS,
+      blockedDetailsLimit: BULK_DELETE_MAX_BLOCKED_DETAILS,
+    },
+    matchedCount: rows.length,
+    deletableCount: deletableRows.length,
+    blockedCount: blockedRows.length,
+    estimatedOptionDeleteCount,
+    deletableQuestions: deletableRows.map((row) => ({
+      id: row.id,
+      documentId: row.documentId,
+      code: row.code,
+      title: row.title,
+      questionStatus: row.questionStatus,
+      optionCount: row.optionCount,
+    })),
+    blockedQuestions: blockedRows.slice(0, BULK_DELETE_MAX_BLOCKED_DETAILS).map((row) => ({
+      id: row.id,
+      documentId: row.documentId,
+      code: row.code,
+      title: row.title,
+      questionStatus: row.questionStatus,
+      reasons: row.reasons,
+    })),
+  };
+}
+
+export async function executeBulkDeleteImportedQuestions(body: any, tenantId: number | string, options: { performedBy?: number | null } = {}) {
+  const scope = await resolveBulkDeleteScope(body, tenantId);
+  const preview = await previewBulkDeleteImportedQuestions(body, tenantId);
+  const deletableQuestions = Array.isArray(preview.deletableQuestions) ? preview.deletableQuestions : [];
+
+  const blocked: Array<Record<string, unknown>> = [];
+  const failed: Array<Record<string, unknown>> = [];
+  const deleted: Array<Record<string, unknown>> = [];
+  let deletedOptionCount = 0;
+
+  for (const item of deletableQuestions) {
+    const questionId = Number(item?.id || 0);
+    if (!Number.isInteger(questionId) || questionId <= 0) {
+      failed.push({ id: item?.id || null, code: item?.code || '', reason: 'Question id không hợp lệ tại thời điểm xóa' });
+      continue;
+    }
+
+    try {
+      const deleteResult = await strapi.db.connection.transaction(async (trx: any) => {
+        const scopedQuestion = await strapi.db.query(QUESTION_UID).findOne({
+          where: mergeTenantWhere({
+            $and: [
+              { id: { $eq: questionId } },
+              { subject: { id: { $eq: Number(scope.subject.id) } } },
+              { code: { $startsWith: scope.prefix } },
+            ],
+          }, tenantId),
+          select: ['id', 'documentId', 'code', 'title', 'questionStatus'],
+          ...(trx ? { transacting: trx } : {}),
+        });
+
+        if (!scopedQuestion?.id) {
+          return {
+            type: 'blocked',
+            question: item,
+            reason: 'Không còn thuộc phạm vi xóa tại thời điểm thực thi',
+          };
+        }
+
+        const protection = await getQuestionProtectionResult(Number(scopedQuestion.id), tenantId, { transacting: trx });
+        if (protection.isBlocked) {
+          return {
+            type: 'blocked',
+            question: scopedQuestion,
+            reasons: protection.reasons,
+          };
+        }
+
+        const optionRows = await strapi.db.query(QUESTION_OPTION_UID).findMany({
+          where: mergeTenantWhere({ question: { id: { $eq: Number(scopedQuestion.id) } } }, tenantId),
+          select: ['id'],
+          ...(trx ? { transacting: trx } : {}),
+        });
+
+        for (const option of optionRows || []) {
+          await strapi.db.query(QUESTION_OPTION_UID).delete({
+            where: { id: Number(option.id) },
+            ...(trx ? { transacting: trx } : {}),
+          });
+        }
+
+        await strapi.db.query(QUESTION_UID).delete({
+          where: { id: Number(scopedQuestion.id) },
+          ...(trx ? { transacting: trx } : {}),
+        });
+
+        return {
+          type: 'deleted',
+          question: scopedQuestion,
+          deletedOptions: Array.isArray(optionRows) ? optionRows.length : 0,
+        };
+      });
+
+      if (deleteResult?.type === 'blocked') {
+        const blockedResult: any = deleteResult;
+        blocked.push({
+          id: blockedResult?.question?.id || item?.id || null,
+          documentId: blockedResult?.question?.documentId || item?.documentId || null,
+          code: blockedResult?.question?.code || item?.code || '',
+          title: blockedResult?.question?.title || item?.title || '',
+          reasons: Array.isArray(blockedResult?.reasons) ? blockedResult.reasons : [blockedResult?.reason || 'Question bị chặn bởi ràng buộc dữ liệu'],
+        });
+        continue;
+      }
+
+      if (deleteResult?.type === 'deleted') {
+        deleted.push({
+          id: deleteResult?.question?.id || item?.id || null,
+          documentId: deleteResult?.question?.documentId || item?.documentId || null,
+          code: deleteResult?.question?.code || item?.code || '',
+          title: deleteResult?.question?.title || item?.title || '',
+          deletedOptions: Number(deleteResult?.deletedOptions || 0),
+        });
+        deletedOptionCount += Number(deleteResult?.deletedOptions || 0);
+        continue;
+      }
+
+      failed.push({
+        id: item?.id || null,
+        documentId: item?.documentId || null,
+        code: item?.code || '',
+        title: item?.title || '',
+        reason: 'Kết quả xóa không xác định',
+      });
+    } catch (error: any) {
+      failed.push({
+        id: item?.id || null,
+        documentId: item?.documentId || null,
+        code: item?.code || '',
+        title: item?.title || '',
+        reason: toText(error?.message) || 'Lỗi không xác định',
+      });
+    }
+  }
+
+  strapi.log.info('[learning-management] bulk delete imported questions', {
+    tenantId: String(tenantId),
+    subjectId: String(scope.subject?.id || ''),
+    subjectCode: scope.subject?.code || '',
+    prefix: scope.prefix,
+    requestedMatchedCount: Number(preview.matchedCount || 0),
+    requestedDeletableCount: Number(preview.deletableCount || 0),
+    deletedCount: deleted.length,
+    blockedCount: blocked.length,
+    failedCount: failed.length,
+    deletedOptionCount,
+    performedBy: Number(options.performedBy || 0) || null,
+    performedAt: new Date().toISOString(),
+  });
+
+  return {
+    tenantId: String(tenantId),
+    allowedPrefixes: BULK_DELETE_ALLOWED_PREFIXES,
+    scope: preview.scope,
+    requested: {
+      matchedCount: Number(preview.matchedCount || 0),
+      deletableCount: Number(preview.deletableCount || 0),
+      blockedCount: Number(preview.blockedCount || 0),
+      estimatedOptionDeleteCount: Number(preview.estimatedOptionDeleteCount || 0),
+    },
+    result: {
+      deletedCount: deleted.length,
+      blockedCount: blocked.length,
+      failedCount: failed.length,
+      deletedOptionCount,
+    },
+    deletedQuestions: deleted,
+    blockedQuestions: blocked,
+    failedQuestions: failed,
+  };
 }
 
 export async function createQuestionOption(body: any, tenantId: number | string) {

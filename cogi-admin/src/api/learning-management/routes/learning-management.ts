@@ -51,9 +51,54 @@ export default {
       },
     },
     {
+      method: 'POST',
+      path: '/learning-management/learning-objects/quick-create',
+      handler: 'learning-management.quickCreateLearningObject',
+      config: {
+        auth: false,
+        policies: [{ name: 'global::has-tenant-permission', config: { key: 'learning.learning-object.manage' } }],
+      },
+    },
+    {
       method: 'PUT',
       path: '/learning-management/learning-objects/:id',
       handler: 'learning-management.updateLearningObject',
+      config: {
+        auth: false,
+        policies: [{ name: 'global::has-tenant-permission', config: { key: 'learning.learning-object.manage' } }],
+      },
+    },
+    {
+      method: 'PATCH',
+      path: '/learning-management/learning-objects/:id',
+      handler: 'learning-management.patchLearningObject',
+      config: {
+        auth: false,
+        policies: [{ name: 'global::has-tenant-permission', config: { key: 'learning.learning-object.manage' } }],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/learning-management/learning-objects/:id/publish',
+      handler: 'learning-management.publishLearningObject',
+      config: {
+        auth: false,
+        policies: [{ name: 'global::has-tenant-permission', config: { key: 'learning.learning-object.manage' } }],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/learning-management/learning-objects/:id/unpublish',
+      handler: 'learning-management.unpublishLearningObject',
+      config: {
+        auth: false,
+        policies: [{ name: 'global::has-tenant-permission', config: { key: 'learning.learning-object.manage' } }],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/learning-management/learning-objects/:id/archive',
+      handler: 'learning-management.archiveLearningObject',
       config: {
         auth: false,
         policies: [{ name: 'global::has-tenant-permission', config: { key: 'learning.learning-object.manage' } }],
@@ -70,11 +115,74 @@ export default {
     },
     {
       method: 'GET',
+      path: '/learning-management/curriculum-trees',
+      handler: 'learning-management.listCurriculumTrees',
+      config: {
+        auth: false,
+        policies: [{ name: 'global::has-tenant-permission', config: { key: 'learning.learning-object.manage' } }],
+      },
+    },
+    {
+      method: 'GET',
+      path: '/learning-management/curriculum-trees/:treeRef/nodes',
+      handler: 'learning-management.listCurriculumNodes',
+      config: {
+        auth: false,
+        policies: [{ name: 'global::has-tenant-permission', config: { key: 'learning.learning-object.manage' } }],
+      },
+    },
+    {
+      method: 'GET',
+      path: '/learning-management/curriculum-trees/:treeRef/hierarchy',
+      handler: 'learning-management.getCurriculumHierarchy',
+      config: {
+        auth: false,
+        policies: [{ name: 'global::has-tenant-permission', config: { key: 'learning.learning-object.manage' } }],
+      },
+    },
+    {
+      method: 'GET',
+      path: '/learning-management/learning-objects/:ref/curriculum-links',
+      handler: 'learning-management.listLearningObjectCurriculumLinks',
+      config: {
+        auth: false,
+        policies: [{ name: 'global::has-tenant-permission', config: { key: 'learning.learning-object.manage' } }],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/learning-management/learning-objects/:ref/curriculum-links',
+      handler: 'learning-management.attachLearningObjectCurriculumLinks',
+      config: {
+        auth: false,
+        policies: [{ name: 'global::has-tenant-permission', config: { key: 'learning.learning-object.manage' } }],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/learning-management/curriculum-links/:ref/archive',
+      handler: 'learning-management.archiveLearningObjectCurriculumLink',
+      config: {
+        auth: false,
+        policies: [{ name: 'global::has-tenant-permission', config: { key: 'learning.learning-object.manage' } }],
+      },
+    },
+    {
+      method: 'GET',
+      path: '/learning-management/curriculum-nodes/:nodeRef/learning-objects',
+      handler: 'learning-management.listLearningObjectsForCurriculumNode',
+      config: {
+        auth: false,
+        policies: [{ name: 'global::has-tenant-permission', config: { key: 'learning.learning-object.manage' } }],
+      },
+    },
+    {
+      method: 'GET',
       path: '/learning-management/subjects',
       handler: 'learning-management.listSubjects',
       config: {
         auth: false,
-        policies: [{ name: 'global::has-tenant-permission', config: { keys: ['learning.subject.manage', 'learning.question.manage', 'learning.question-stimulus.manage', 'learning.learning-object.manage'] } }],
+        policies: [{ name: 'global::has-tenant-permission', config: { keys: ['exam-campaign.manage', 'learning.subject.manage', 'learning.question.manage', 'learning.question-stimulus.manage', 'learning.learning-object.manage'] } }],
       },
     },
     {
@@ -294,6 +402,15 @@ export default {
       },
     },
     {
+      method: 'POST',
+      path: '/learning-management/content-blocks/reorder',
+      handler: 'learning-management.reorderContentBlocks',
+      config: {
+        auth: false,
+        policies: [{ name: 'global::has-tenant-permission', config: { key: 'learning.learning-object.manage' } }],
+      },
+    },
+    {
       method: 'DELETE',
       path: '/learning-management/content-blocks/:id',
       handler: 'learning-management.deleteContentBlock',
@@ -369,6 +486,51 @@ export default {
       method: 'POST',
       path: '/learning-management/questions',
       handler: 'learning-management.createQuestion',
+      config: {
+        auth: false,
+        policies: [{ name: 'global::has-tenant-permission', config: { keys: ['learning.question.manage', 'learning.learning-object.manage'] } }],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/learning-management/questions/bulk-delete-imported/preview',
+      handler: 'learning-management.previewBulkDeleteImportedQuestions',
+      config: {
+        auth: false,
+        policies: [{ name: 'global::has-tenant-permission', config: { keys: ['learning.question.manage', 'learning.learning-object.manage'] } }],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/learning-management/questions/bulk-delete-imported/execute',
+      handler: 'learning-management.executeBulkDeleteImportedQuestions',
+      config: {
+        auth: false,
+        policies: [{ name: 'global::has-tenant-permission', config: { keys: ['learning.question.manage', 'learning.learning-object.manage'] } }],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/learning-management/questions/bulk-prefix-cleanup/preview',
+      handler: 'learning-management.previewBulkPrefixCleanupQuestions',
+      config: {
+        auth: false,
+        policies: [{ name: 'global::has-tenant-permission', config: { keys: ['learning.question.manage', 'learning.learning-object.manage'] } }],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/learning-management/questions/bulk-prefix-cleanup/execute',
+      handler: 'learning-management.executeBulkPrefixCleanupQuestions',
+      config: {
+        auth: false,
+        policies: [{ name: 'global::has-tenant-permission', config: { keys: ['learning.question.manage', 'learning.learning-object.manage'] } }],
+      },
+    },
+    {
+      method: 'GET',
+      path: '/learning-management/questions/:id/usage-protection',
+      handler: 'learning-management.getQuestionUsageProtection',
       config: {
         auth: false,
         policies: [{ name: 'global::has-tenant-permission', config: { keys: ['learning.question.manage', 'learning.learning-object.manage'] } }],

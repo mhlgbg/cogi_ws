@@ -1,0 +1,92 @@
+{
+  "kind": "collectionType",
+  "collectionName": "learning_object_structured_node_links",
+  "info": {
+    "singularName": "learning-object-structured-node-link",
+    "pluralName": "learning-object-structured-node-links",
+    "displayName": "Learning Object Structured Node Link",
+    "description": "Tenant-owned mapping between a reusable Learning Object and a shared Structured Node."
+  },
+  "options": {
+    "draftAndPublish": false
+  },
+  "pluginOptions": {},
+  "attributes": {
+    "tenantId": {
+      "type": "integer",
+      "required": false,
+      "private": true
+    },
+    "learningObjectId": {
+      "type": "integer",
+      "required": false,
+      "private": true
+    },
+    "structuredNodeId": {
+      "type": "integer",
+      "required": false,
+      "private": true
+    },
+    "tenant": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::tenant.tenant",
+      "required": true
+    },
+    "learningObject": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::learning-object.learning-object",
+      "required": true
+    },
+    "structuredNode": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::structured-node.structured-node",
+      "required": true
+    },
+    "purpose": {
+      "type": "enumeration",
+      "enum": [
+        "learn",
+        "practice",
+        "assess"
+      ],
+      "required": true
+    },
+    "status": {
+      "type": "enumeration",
+      "enum": [
+        "active",
+        "archived"
+      ],
+      "default": "active",
+      "required": true
+    },
+    "metadata": {
+      "type": "json"
+    },
+    "audit": {
+      "type": "json"
+    },
+    "activatedAt": {
+      "type": "datetime"
+    },
+    "archivedAt": {
+      "type": "datetime"
+    },
+    "reactivatedAt": {
+      "type": "datetime"
+    },
+    "createdBy": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "plugin::users-permissions.user"
+    },
+    "updatedBy": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "plugin::users-permissions.user"
+    }
+  }
+}

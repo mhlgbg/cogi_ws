@@ -1,0 +1,163 @@
+-- Survey Assignment dedupe audit queries (read-only)
+-- PostgreSQL, Strapi v5, multitenant
+-- Requires extension pgcrypto for mismatch/hash checks:
+--   CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+WITH assignment_identity AS (
+  SELECT
+    sa.id,
+    sa.dedupe_key,
+    COALESCE(sa.is_deleted, false) AS is_deleted,
+    tl.tenant_count,
+    tl.tenant_id,
+    cl.campaign_count,
+    cl.campaign_id,
+    rl.respondent_count,
+    rl.respondent_id,
+    UPPER(BTRIM(COALESCE(to_jsonb(sa)->>'context_type', to_jsonb(sa)->>'contextType', ''))) AS context_type_norm,
+    UPPER(BTRIM(COALESCE(to_jsonb(sa)->>'course_id', to_jsonb(sa)->>'courseId', ''))) AS course_id_norm,
+    UPPER(BTRIM(COALESCE(to_jsonb(sa)->>'class_section_id', to_jsonb(sa)->>'classSectionId', ''))) AS class_section_id_norm,
+    UPPER(BTRIM(COALESCE(to_jsonb(sa)->>'lecturer_id', to_jsonb(sa)->>'lecturerId', ''))) AS lecturer_id_norm
+  FROM survey_assignments sa
+  LEFT JOIN LATERAL (
+    SELECT COUNT(*)::int AS tenant_count, MIN(tenant_id)::text AS tenant_id
+    FROM survey_assignments_tenant_lnk
+    WHERE survey_assignment_id = sa.id
+  ) tl ON true
+  LEFT JOIN LATERAL (
+    SELECT COUNT(*)::int AS campaign_count, MIN(survey_campaign_id)::text AS campaign_id
+    FROM survey_assignments_survey_campaign_lnk
+    WHERE survey_assignment_id = sa.id
+  ) cl ON true
+  LEFT JOIN LATERAL (
+    SELECT COUNT(*)::int AS respondent_count, MIN(user_id)::text AS respondent_id
+    FROM survey_assignments_respondent_lnk
+    WHERE survey_assignment_id = sa.id
+  ) rl ON true
+),
+assignment_with_expected AS (
+  SELECT
+    ai.*,
+    encode(
+      digest(
+        to_json(ARRAY[
+          COALESCE(ai.tenant_id, ''),
+          COALESCE(ai.campaign_id, ''),
+          COALESCE(ai.respondent_id, ''),
+          COALESCE(ai.context_type_norm, ''),
+          COALESCE(ai.course_id_norm, ''),
+          COALESCE(ai.class_section_id_norm, ''),
+          COALESCE(ai.lecturer_id_norm, '')
+        ])::text,
+        'sha256'
+      ),
+      'hex'
+    ) AS expected_dedupe_key
+  FROM assignment_identity ai
+)
+
+-- 1) Active assignments thiếu dedupe_key
+SELECT COUNT(*) AS active_missing_dedupe_key
+FROM assignment_with_expected
+WHERE is_deleted IS DISTINCT FROM true
+  AND dedupe_key IS NULL;
+
+-- 2) Active assignments có dedupe_key rỗng
+SELECT COUNT(*) AS active_empty_dedupe_key
+FROM assignment_with_expected
+WHERE is_deleted IS DISTINCT FROM true
+  AND dedupe_key IS NOT NULL
+  AND BTRIM(dedupe_key) = '';
+
+-- 3) Active assignments dedupe_key không khớp business identity
+SELECT
+  id,
+  dedupe_key,
+  expected_dedupe_key,
+  tenant_id,
+  campaign_id,
+  respondent_id,
+  context_type_norm,
+  course_id_norm,
+  class_section_id_norm,
+  lecturer_id_norm
+FROM assignment_with_expected
+WHERE is_deleted IS DISTINCT FROM true
+  AND tenant_count = 1
+  AND campaign_count = 1
+  AND respondent_count = 1
+  AND dedupe_key IS NOT NULL
+  AND BTRIM(dedupe_key) <> ''
+  AND dedupe_key <> expected_dedupe_key
+ORDER BY id
+LIMIT 500;
+
+-- 4) Nhiều active assignments cùng dedupe_key
+SELECT
+  dedupe_key,
+  COUNT(*) AS active_count,
+  ARRAY_AGG(id ORDER BY id) AS assignment_ids
+FROM assignment_with_expected
+WHERE is_deleted IS DISTINCT FROM true
+  AND dedupe_key IS NOT NULL
+  AND BTRIM(dedupe_key) <> ''
+GROUP BY dedupe_key
+HAVING COUNT(*) > 1
+ORDER BY active_count DESC, dedupe_key
+LIMIT 500;
+
+-- 5) Assignments thiếu hoặc có nhiều tenant/campaign/respondent links
+SELECT
+  id,
+  tenant_count,
+  campaign_count,
+  respondent_count,
+  tenant_id,
+  campaign_id,
+  respondent_id
+FROM assignment_with_expected
+WHERE tenant_count <> 1
+   OR campaign_count <> 1
+   OR respondent_count <> 1
+ORDER BY id
+LIMIT 1000;
+
+-- 6) Thống kê theo tenant/campaign
+SELECT
+  tenant_id,
+  campaign_id,
+  COUNT(*) FILTER (WHERE is_deleted IS DISTINCT FROM true) AS active_total,
+  COUNT(*) FILTER (WHERE is_deleted IS DISTINCT FROM true AND (dedupe_key IS NULL OR BTRIM(dedupe_key) = '')) AS active_missing_or_empty_dedupe_key,
+  COUNT(*) FILTER (
+    WHERE is_deleted IS DISTINCT FROM true
+      AND tenant_count = 1
+      AND campaign_count = 1
+      AND respondent_count = 1
+      AND dedupe_key IS NOT NULL
+      AND BTRIM(dedupe_key) <> ''
+      AND dedupe_key <> expected_dedupe_key
+  ) AS active_mismatched_dedupe_key,
+  COUNT(*) FILTER (WHERE tenant_count <> 1 OR campaign_count <> 1 OR respondent_count <> 1) AS broken_links
+FROM assignment_with_expected
+GROUP BY tenant_id, campaign_id
+ORDER BY tenant_id NULLS LAST, campaign_id NULLS LAST;
+
+-- 7) Assignment đã xóa mềm nhưng vẫn còn Response/Answer
+SELECT
+  sa.id AS assignment_id,
+  COUNT(DISTINCT sr.id) AS response_count,
+  COUNT(DISTINCT ans.id) AS answer_count
+FROM survey_assignments sa
+LEFT JOIN survey_responses_survey_assignment_lnk rsa
+  ON rsa.survey_assignment_id = sa.id
+LEFT JOIN survey_responses sr
+  ON sr.id = rsa.survey_response_id
+LEFT JOIN survey_answers_survey_response_lnk asr
+  ON asr.survey_response_id = sr.id
+LEFT JOIN survey_answers ans
+  ON ans.id = asr.survey_answer_id
+WHERE COALESCE(sa.is_deleted, false) = true
+GROUP BY sa.id
+HAVING COUNT(DISTINCT sr.id) > 0 OR COUNT(DISTINCT ans.id) > 0
+ORDER BY response_count DESC, answer_count DESC, assignment_id
+LIMIT 1000;

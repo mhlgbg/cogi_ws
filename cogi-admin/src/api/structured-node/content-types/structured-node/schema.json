@@ -51,6 +51,15 @@
     "body": {
       "type": "richtext"
     },
+    "bodyFormat": {
+      "type": "enumeration",
+      "enum": [
+        "text",
+        "html"
+      ],
+      "default": "text",
+      "required": true
+    },
     "requirement": {
       "type": "json"
     },

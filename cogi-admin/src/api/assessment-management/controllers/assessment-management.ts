@@ -10,12 +10,14 @@ import {
   deleteAssessmentSpeakingCriterion,
   deleteAssessmentSection,
   deleteAssessmentVersion,
+  executeRandomQuestionsInSection,
   getAssessmentDetail,
   getAssessmentVersionDetail,
   getTenantIdFromContext,
   listAssessments,
   listAssessmentSpeakingCriteria,
   listAssessmentVersions,
+  previewRandomQuestionsInSection,
   publishAssessmentVersion,
   removeAssessmentQuestion,
   reorderAssessmentQuestions,
@@ -203,6 +205,14 @@ export default {
 
   async reorderAssessmentSections(ctx: any) {
     return runHandler(ctx, () => reorderAssessmentSections(ctx.params?.versionId, ctx.request?.body || {}, getTenantIdFromContext(ctx)));
+  },
+
+  async previewRandomQuestionsInSection(ctx: any) {
+    return runHandler(ctx, () => previewRandomQuestionsInSection(ctx.params?.sectionId, ctx.request?.body || {}, getTenantIdFromContext(ctx)));
+  },
+
+  async executeRandomQuestionsInSection(ctx: any) {
+    return runHandler(ctx, () => executeRandomQuestionsInSection(ctx.params?.sectionId, ctx.request?.body || {}, getTenantIdFromContext(ctx)));
   },
 
   async addAssessmentQuestion(ctx: any) {

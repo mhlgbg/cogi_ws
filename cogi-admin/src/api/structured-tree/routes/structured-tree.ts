@@ -20,6 +20,15 @@ export default {
     },
     {
       method: 'GET',
+      path: '/platform/structured-tree/:id/export',
+      handler: 'structured-tree.export',
+      config: {
+        auth: false,
+        middlewares: ['global::is-platform-admin'],
+      },
+    },
+    {
+      method: 'GET',
       path: '/platform/structured-tree/:id',
       handler: 'structured-tree.findOne',
       config: {

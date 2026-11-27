@@ -1,0 +1,18 @@
+{
+  "name": "legacy-mssql-export",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Công cụ xuất ngân hàng câu hỏi MSSQL sang COGI JSON V1",
+  "main": "export-questions.js",
+  "scripts": {
+    "list": "node export-questions.js --list",
+    "export:subject": "node export-questions.js --subject TH",
+    "export:sample": "node export-questions.js --subject TH --limit 20",
+    "check:connection": "node export-questions.js --check-connection"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "minimist": "^1.2.8",
+    "mssql": "^11.0.1"
+  }
+}

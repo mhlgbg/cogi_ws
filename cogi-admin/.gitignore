@@ -122,6 +122,11 @@ coverage
 ############################
 
 .env
+scripts/legacy-mssql-export/.env
+scripts/legacy-mssql-export/output/*.json
+scripts/legacy-mssql-export/output/*.csv
+scripts/legacy-mssql-export/output/**/*.json
+scripts/legacy-mssql-export/output/**/*.csv
 license.txt
 exports
 .strapi

@@ -14,6 +14,7 @@ import {
   getTenantEnabledRoles,
   listTenantUsers,
   updateTenantUserRoles,
+  updateTenantUserStatus,
   updateTenantUserPassword,
 } from '../services/manage-tenant-users';
 import {
@@ -524,6 +525,37 @@ export default {
     } catch (error) {
       console.error('[updateTenantUserPassword] Unexpected error:', error);
       return ctx.internalServerError('Failed to update user password');
+    }
+  },
+
+  async updateTenantUserStatus(ctx) {
+    try {
+      const tenantId = ctx.state?.tenantId ?? ctx.state?.tenant?.id;
+      if (!tenantId) {
+        return ctx.badRequest('Tenant context is required');
+      }
+
+      const userTenantId = Number(ctx.params?.userTenantId);
+      if (!Number.isInteger(userTenantId) || userTenantId <= 0) {
+        return ctx.badRequest('Invalid userTenantId');
+      }
+
+      const status = typeof ctx.request?.body?.status === 'string'
+        ? ctx.request.body.status
+        : '';
+
+      const result = await updateTenantUserStatus({ tenantId, userTenantId, status });
+      if (!result.ok) {
+        return ctx.badRequest(result.error || 'Failed to update member status');
+      }
+
+      ctx.body = {
+        ok: true,
+        message: 'Member status updated successfully',
+      };
+    } catch (error) {
+      console.error('[updateTenantUserStatus] Unexpected error:', error);
+      return ctx.internalServerError('Failed to update member status');
     }
   },
 

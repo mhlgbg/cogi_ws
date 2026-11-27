@@ -1,6 +1,9 @@
 const USER_TENANT_UID = 'api::user-tenant.user-tenant';
 const USER_TENANT_ROLE_UID = 'api::user-tenant-role.user-tenant-role';
 const TENANT_ROLE_UID = 'api::tenant-role.tenant-role';
+const USER_TENANT_MUTABLE_STATUSES = ['active', 'inactive'] as const;
+
+type MutableUserTenantStatus = typeof USER_TENANT_MUTABLE_STATUSES[number];
 
 function toPositiveInt(value: unknown, fallback = 0): number {
   const parsed = Number(value);
@@ -382,6 +385,73 @@ export async function updateTenantUserPassword(options: {
   const usersPermissionsUserService = strapi.plugin('users-permissions').service('user');
   await usersPermissionsUserService.edit(userId, {
     password,
+  });
+
+  return { ok: true };
+}
+
+export async function updateTenantUserStatus(options: {
+  tenantId: number;
+  userTenantId: number;
+  status: string;
+}) {
+  const tenantId = toPositiveInt(options.tenantId);
+  const userTenantId = toPositiveInt(options.userTenantId);
+  const status = String(options.status || '').trim().toLowerCase() as MutableUserTenantStatus;
+
+  if (!tenantId || !userTenantId) {
+    return { ok: false, error: 'Invalid tenant or userTenant id' };
+  }
+
+  if (!USER_TENANT_MUTABLE_STATUSES.includes(status)) {
+    return { ok: false, error: 'status must be one of: active, inactive' };
+  }
+
+  const membership = await strapi.db.query(USER_TENANT_UID).findOne({
+    where: {
+      id: userTenantId,
+      tenant: tenantId,
+    },
+    select: ['id', 'userTenantStatus', 'joinedAt', 'leftAt'],
+  });
+
+  if (!membership?.id) {
+    return { ok: false, error: 'User tenant not found in current tenant' };
+  }
+
+  const currentStatus = String(membership.userTenantStatus || '').toLowerCase();
+
+  if (currentStatus === 'pending' && status !== 'active') {
+    return { ok: false, error: 'Pending membership can only be changed to active' };
+  }
+
+  if (currentStatus === 'suspended' && status !== 'active') {
+    return { ok: false, error: 'Suspended membership can only be changed to active' };
+  }
+
+  if (currentStatus === status) {
+    return { ok: true };
+  }
+
+  const now = new Date();
+  const data: Record<string, unknown> = {
+    userTenantStatus: status,
+  };
+
+  if (status === 'active') {
+    data.leftAt = null;
+    if (!membership.joinedAt) {
+      data.joinedAt = now;
+    }
+  }
+
+  if (status === 'inactive') {
+    data.leftAt = now;
+  }
+
+  await strapi.db.query(USER_TENANT_UID).update({
+    where: { id: membership.id },
+    data,
   });
 
   return { ok: true };

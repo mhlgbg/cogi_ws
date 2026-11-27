@@ -2,6 +2,14 @@ import fs from 'node:fs/promises';
 import XLSX from 'xlsx';
 import { findEntityByRef, mergeTenantWhere, resolveCurrentTenantId, toText } from '../../../utils/tenant-scope';
 import { buildActiveSoftDeleteWhere, buildRestoreData, buildSoftDeleteData, mergeTenantSoftDeleteWhere } from '../../../utils/soft-delete';
+import {
+  buildSurveyAssignmentDedupeKey,
+  buildSurveyAssignmentBusinessIdentity,
+  buildSurveyAssignmentIdentityWhere,
+  isSurveyAssignmentDedupeUniqueViolation,
+  normalizeSurveyAssignmentContextType,
+  toSurveyAssignmentBusinessKey,
+} from '../../survey-assignment/services/assignment-identity';
 
 const SURVEY_CAMPAIGN_UID = 'api::survey-campaign.survey-campaign';
 const SURVEY_ASSIGNMENT_UID = 'api::survey-assignment.survey-assignment';
@@ -492,9 +500,9 @@ export async function importSurveyAssignments(options: {
   const tenantId = options.tenantId;
   const userId = Number(options.userId);
   const campaign = await findCampaignOrThrow(options.campaignId, tenantId);
-  const contextType = toTrimmedString(options.contextType).toUpperCase();
+  const contextType = normalizeSurveyAssignmentContextType(options.contextType);
 
-  if (contextType !== 'COURSE_LECTURER' && contextType !== 'GRADUATION_EXIT') {
+  if (!contextType) {
     throw new SurveyCampaignError(400, 'contextType is invalid');
   }
 
@@ -517,6 +525,7 @@ export async function importSurveyAssignments(options: {
 
   const skippedRows: Array<Record<string, unknown>> = [];
   const errorRows: Array<Record<string, unknown>> = [];
+  const fileDedupKeys = new Set<string>();
   let created = 0;
 
   for (let index = 0; index < rows.length; index += 1) {
@@ -543,31 +552,32 @@ export async function importSurveyAssignments(options: {
         continue;
       }
 
-      const duplicateWhere: Record<string, unknown> = {
-        tenant: {
-          id: {
-            $eq: tenantId,
-          },
-        },
-        survey_campaign: {
-          id: {
-            $eq: campaign.id,
-          },
-        },
-        respondent: {
-          id: {
-            $eq: respondent.id,
-          },
-        },
-      };
+      const identity = buildSurveyAssignmentBusinessIdentity({
+        tenantId,
+        campaignId: Number(campaign.id),
+        respondentId: Number(respondent.id),
+        contextType,
+        courseId: row.courseId,
+        classSectionId: row.classSectionId,
+        lecturerId: row.lecturerId,
+      });
 
-      if (contextType === 'COURSE_LECTURER') {
-        duplicateWhere.classSectionId = row.classSectionId;
-        duplicateWhere.lecturerId = row.lecturerId;
+      const dedupKey = toSurveyAssignmentBusinessKey(identity);
+      if (fileDedupKeys.has(dedupKey)) {
+        skippedRows.push({
+          rowNumber,
+          studentCode: row.studentCode,
+          courseId: identity.courseId,
+          lecturerId: identity.lecturerId,
+          classSectionId: identity.classSectionId,
+          message: 'Duplicate row in import file',
+        });
+        continue;
       }
+      fileDedupKeys.add(dedupKey);
 
       const existing = await strapi.db.query(SURVEY_ASSIGNMENT_UID).findOne({
-        where: duplicateWhere,
+        where: buildSurveyAssignmentIdentityWhere(identity, { activeOnly: true }),
         select: ['id'],
       });
 
@@ -575,27 +585,43 @@ export async function importSurveyAssignments(options: {
         skippedRows.push({
           rowNumber,
           studentCode: row.studentCode,
-          courseId: row.courseId,
-          lecturerId: row.lecturerId,
-          classSectionId: row.classSectionId,
+          courseId: identity.courseId,
+          lecturerId: identity.lecturerId,
+          classSectionId: identity.classSectionId,
           message: 'Assignment already exists',
         });
         continue;
       }
 
-      await strapi.db.query(SURVEY_ASSIGNMENT_UID).create({
-        data: {
-          respondent: respondent.id,
-          survey_campaign: campaign.id,
-          contextType,
-          courseId: row.courseId,
-          courseName: row.courseName,
-          classSectionId: row.classSectionId,
-          lecturerId: row.lecturerId,
-          lecturerName: row.lecturerName,
-          tenant: tenantId,
-        },
-      });
+      try {
+        await strapi.db.query(SURVEY_ASSIGNMENT_UID).create({
+          data: {
+            respondent: respondent.id,
+            survey_campaign: campaign.id,
+            contextType,
+            courseId: identity.courseId,
+            courseName: row.courseName,
+            classSectionId: identity.classSectionId,
+            lecturerId: identity.lecturerId,
+            lecturerName: row.lecturerName,
+            dedupeKey: buildSurveyAssignmentDedupeKey(identity),
+            tenant: tenantId,
+          },
+        });
+      } catch (error: any) {
+        if (isSurveyAssignmentDedupeUniqueViolation(error)) {
+          skippedRows.push({
+            rowNumber,
+            studentCode: row.studentCode,
+            courseId: identity.courseId,
+            lecturerId: identity.lecturerId,
+            classSectionId: identity.classSectionId,
+            message: 'Assignment already exists',
+          });
+          continue;
+        }
+        throw error;
+      }
 
       created += 1;
     } catch (error: any) {

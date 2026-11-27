@@ -1,4 +1,5 @@
 const TREE_UID = 'api::structured-tree.structured-tree'
+const { exportStructuredTree } = require('../services/structured-tree-export')
 
 export default {
   async create(ctx) {
@@ -73,6 +74,24 @@ export default {
 
       ctx.body = tree
     } catch (error) {
+      ctx.internalServerError(error.message)
+    }
+  },
+
+  async export(ctx) {
+    const { id } = ctx.params
+
+    try {
+      const result = await exportStructuredTree(strapi, id)
+      if (!result) {
+        return ctx.notFound('Tree not found')
+      }
+
+      ctx.set('Content-Type', result.contentType)
+      ctx.set('Content-Disposition', `attachment; filename="${result.fileName}"`)
+      ctx.body = result.body
+    } catch (error: any) {
+      strapi.log?.error?.('[structured-tree-export]', error)
       ctx.internalServerError(error.message)
     }
   },

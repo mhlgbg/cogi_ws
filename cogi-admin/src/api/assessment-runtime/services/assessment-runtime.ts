@@ -547,7 +547,7 @@ function buildScoringQuestionSnapshot(item: any) {
   };
 }
 
-function buildAttemptSnapshots(versionDetail: any) {
+export function buildAttemptSnapshots(versionDetail: any) {
   const sections = sortByOrder(Array.isArray(versionDetail?.sections) ? versionDetail.sections : []).map((section: any) => {
     const assessmentQuestions = sortByOrder(Array.isArray(section?.assessmentQuestions) ? section.assessmentQuestions : []);
     return {
@@ -1748,6 +1748,9 @@ export async function updateAssessmentProgress(attemptId: unknown, body: any, te
 export async function submitAssessmentAttempt(attemptId: unknown, tenantId: number | string, context: RuntimeContext = {}) {
   let attempt = await markAttemptExpiredIfNeeded(await findAttemptOrThrow(attemptId, tenantId, { includeAnswers: true }), tenantId);
   await ensureAttemptAccess(attempt, context);
+  if (toText(attempt?.sourceType) === 'exam') {
+    throw new AssessmentRuntimeError(409, 'MVP hiện chưa hỗ trợ nộp bài và chấm điểm');
+  }
   const status = toText(attempt?.status);
   if (status === 'submitted') {
     await ensureAttemptScored(attempt.id, tenantId)

@@ -89,6 +89,20 @@
     "sourceRef": {
       "type": "string"
     },
+    "examMode": {
+      "type": "enumeration",
+      "enum": ["practice", "official"]
+    },
+    "examAttemptSequence": {
+      "type": "integer",
+      "default": 1,
+      "min": 1
+    },
+    "retryGrant": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::exam-retry-grant.exam-retry-grant"
+    },
     "definitionSnapshot": {
       "type": "json"
     },

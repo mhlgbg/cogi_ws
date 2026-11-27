@@ -53,6 +53,12 @@
       "target": "api::survey-assignment.survey-assignment",
       "mappedBy": "survey_campaign"
     },
+    "surveyCampaignUserAssignments": {
+      "type": "relation",
+      "relation": "oneToMany",
+      "target": "api::survey-campaign-user-assignment.survey-campaign-user-assignment",
+      "mappedBy": "campaign"
+    },
     "tenant": {
       "type": "relation",
       "relation": "manyToOne",

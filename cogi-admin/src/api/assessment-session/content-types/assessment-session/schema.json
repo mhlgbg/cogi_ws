@@ -1,0 +1,117 @@
+{
+  "kind": "collectionType",
+  "collectionName": "assessment_sessions",
+  "info": {
+    "singularName": "assessment-session",
+    "pluralName": "assessment-sessions",
+    "displayName": "Assessment Session",
+    "description": "Operational exam session linking a subject, assessment and version to a campaign slot."
+  },
+  "options": {
+    "draftAndPublish": false
+  },
+  "pluginOptions": {},
+  "attributes": {
+    "tenant": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::tenant.tenant",
+      "required": true
+    },
+    "campaign": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::exam-campaign.exam-campaign",
+      "inversedBy": "sessions",
+      "required": true
+    },
+    "slot": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::exam-slot.exam-slot",
+      "inversedBy": "sessions",
+      "required": true
+    },
+    "code": {
+      "type": "string",
+      "required": true,
+      "maxLength": 100,
+      "index": true
+    },
+    "name": {
+      "type": "string",
+      "required": true,
+      "maxLength": 200
+    },
+    "subject": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::subject.subject",
+      "required": true
+    },
+    "assessment": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::assessment.assessment"
+    },
+    "assessmentVersion": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::assessment-version.assessment-version"
+    },
+    "durationMinutes": {
+      "type": "integer",
+      "required": true,
+      "min": 1
+    },
+    "startAt": {
+      "type": "datetime"
+    },
+    "endAt": {
+      "type": "datetime"
+    },
+    "status": {
+      "type": "enumeration",
+      "enum": ["draft", "ready"],
+      "required": true,
+      "default": "draft"
+    },
+    "instructions": {
+      "type": "richtext"
+    },
+    "examLocation": {
+      "type": "string",
+      "maxLength": 200
+    },
+    "roomCode": {
+      "type": "string",
+      "maxLength": 100
+    },
+    "roomName": {
+      "type": "string",
+      "maxLength": 200
+    },
+    "roomCapacity": {
+      "type": "integer",
+      "min": 1
+    },
+    "settings": {
+      "type": "json"
+    },
+    "snapshot": {
+      "type": "json"
+    },
+    "snapshotCompletedAt": {
+      "type": "datetime"
+    },
+    "snapshotLockedBy": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "plugin::users-permissions.user"
+    },
+    "lockedForExecution": {
+      "type": "boolean",
+      "default": false
+    }
+  }
+}
