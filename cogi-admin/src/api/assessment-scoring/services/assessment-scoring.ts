@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { extractRelationRef, findEntityByRef, mergeTenantWhere, normalizeSortInput, resolveCurrentTenantId, toText, whereByParam } from '../../../utils/tenant-scope';
 
 const ASSESSMENT_ATTEMPT_UID = 'api::assessment-attempt.assessment-attempt';
@@ -17,6 +18,7 @@ const USER_UID = 'plugin::users-permissions.user';
 const LEARNER_UID = 'api::learner.learner';
 const LEAD_UID = 'api::lead.lead';
 const TENANT_UID = 'api::tenant.tenant';
+const SESSION_EXAM_ASSIGNMENT_UID = 'api::session-exam-assignment.session-exam-assignment';
 
 const AUTO_SCORABLE_TYPES = new Set(['single_choice', 'multiple_choice', 'true_false']);
 const PENDING_MANUAL_TYPES = new Set(['essay', 'short_answer', 'fill_blank', 'ordering', 'matching']);
@@ -49,6 +51,53 @@ function normalizeId(row: any) {
 
 function normalizeDbId(row: any) {
   return row?.id || null;
+}
+
+function collectRefKeys(...values: unknown[]) {
+  return [...new Set(values.map((item) => String(item ?? '').trim()).filter(Boolean))];
+}
+
+function getAssessmentQuestionRefKeysFromSnapshotQuestion(question: any) {
+  return collectRefKeys(
+    question?.assessmentQuestionId,
+    question?.assessmentQuestionDocumentId,
+    question?.id,
+    question?.documentId,
+  );
+}
+
+function getAssessmentQuestionRefKeysFromAnswer(answer: any) {
+  return collectRefKeys(
+    answer?.assessmentQuestion?.id,
+    answer?.assessmentQuestion?.documentId,
+    answer?.assessmentQuestionId,
+    answer?.assessmentQuestionDocumentId,
+    answer?.questionSnapshot?.assessmentQuestionId,
+    answer?.questionSnapshot?.assessmentQuestionDocumentId,
+  );
+}
+
+function getAssessmentQuestionRefKeysFromScore(score: any) {
+  return collectRefKeys(
+    score?.assessmentQuestion?.id,
+    score?.assessmentQuestion?.documentId,
+    score?.assessmentQuestionId,
+    score?.assessmentQuestionDocumentId,
+    score?.answer?.assessmentQuestion?.id,
+    score?.answer?.assessmentQuestion?.documentId,
+    score?.answer?.questionSnapshot?.assessmentQuestionId,
+    score?.answer?.questionSnapshot?.assessmentQuestionDocumentId,
+  );
+}
+
+function buildAnswerByAssessmentQuestionMap(answers: any[]) {
+  const answerMap = new Map<string, any>();
+  for (const answer of Array.isArray(answers) ? answers : []) {
+    for (const key of getAssessmentQuestionRefKeysFromAnswer(answer)) {
+      answerMap.set(key, answer);
+    }
+  }
+  return answerMap;
 }
 
 function toNullableText(value: unknown): string | null {
@@ -88,6 +137,14 @@ function buildPagination(query: any) {
   const pageSize = Math.max(1, Math.min(100, Number(query?.pageSize || 10) || 10));
   const start = (page - 1) * pageSize;
   return { page, pageSize, start };
+}
+
+function canonicalJson(value: any): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
 }
 
 function parseDateBoundary(value: unknown, fieldName: string, boundary: 'start' | 'end') {
@@ -675,9 +732,94 @@ function getScoringQuestions(scoringSnapshot: any) {
         sectionOrder: Number(section?.order || 0),
       });
     }
+    }
+    return sortByOrder(rows);
   }
-  return sortByOrder(rows);
-}
+
+  function parseExamAttemptSourceRef(sourceRef: unknown) {
+    const text = toText(sourceRef);
+    const match = /^exam-session:(\d+):(\d+):candidate:(\d+)(?::attempt:[^:]+:.+)?$/i.exec(text);
+    if (!match) return null;
+    return {
+      tenantId: Number(match[1]),
+      sessionId: Number(match[2]),
+      candidateId: Number(match[3]),
+    };
+  }
+
+  function buildScoringSnapshotFromSessionForm(formSnapshot: any) {
+    const source = formSnapshot && typeof formSnapshot === 'object' ? formSnapshot : null;
+    if (!source) return null;
+    return {
+      snapshotVersion: 1,
+      assessment: source.assessment ? {
+        id: source.assessment.id ?? source.assessment.documentId ?? null,
+        documentId: source.assessment.documentId ?? null,
+        code: source.assessment.code || '',
+      } : null,
+      version: source.version || source.assessmentVersion ? {
+        id: source.version?.id ?? source.version?.documentId ?? source.assessmentVersion?.id ?? source.assessmentVersion?.documentId ?? null,
+        documentId: source.version?.documentId ?? source.assessmentVersion?.documentId ?? null,
+        code: source.version?.code || source.assessmentVersion?.code || '',
+        requiresSpeaking: source.version?.requiresSpeaking === true,
+        requiresTeacherConfirmation: source.version?.requiresTeacherConfirmation === true,
+      } : null,
+      sections: (Array.isArray(source.sections) ? source.sections : []).map((section: any) => ({
+        id: section?.id ?? section?.documentId ?? null,
+        documentId: section?.documentId ?? null,
+        code: section?.code || '',
+        title: section?.title || '',
+        order: Number(section?.order || 0),
+        questions: (Array.isArray(section?.questions) ? section.questions : []).map((item: any) => ({
+          assessmentQuestionId: item?.assessmentQuestionId || item?.id || item?.documentId || null,
+          assessmentQuestionDocumentId: item?.assessmentQuestionDocumentId || item?.documentId || null,
+          questionId: item?.question?.id || item?.question?.documentId || null,
+          questionDocumentId: item?.question?.documentId || null,
+          questionCode: item?.question?.code || '',
+          questionType: item?.question?.type || '',
+          order: Number(item?.order || 0),
+          points: Number(item?.points || 0),
+          correctAnswer: item?.question?.correctAnswer ?? null,
+          rubric: item?.question?.rubric ?? null,
+          explanation: item?.question?.explanation || '',
+          options: (Array.isArray(item?.question?.options) ? item.question.options : []).map((option: any) => ({
+            id: option?.id ?? option?.documentId ?? null,
+            documentId: option?.documentId ?? null,
+            label: option?.label || '',
+            value: option?.value || '',
+            isCorrect: option?.isCorrect === true,
+            order: Number(option?.order || 0),
+          })),
+        })),
+      })),
+    };
+  }
+
+  async function resolveFallbackScoringSnapshotForExamAttempt(attempt: any, tenantId: number | string) {
+    if (toText(attempt?.sourceType) !== 'exam') return null;
+    const parsed = parseExamAttemptSourceRef(attempt?.sourceRef);
+    if (!parsed?.sessionId || !parsed?.candidateId || Number(parsed?.tenantId) !== Number(tenantId)) return null;
+    const assignment = await strapi.db.query(SESSION_EXAM_ASSIGNMENT_UID).findOne({
+      where: mergeTenantWhere({
+        assessmentSession: { id: { $eq: parsed.sessionId } },
+        sessionCandidate: { id: { $eq: parsed.candidateId } },
+        assignmentStatus: { $eq: 'confirmed' },
+      }, tenantId),
+      populate: ['sessionExamForm'],
+    });
+    const form = assignment?.sessionExamForm;
+    if (!form?.id) return null;
+    if (toText(form?.status) !== 'locked') return null;
+    if (!form?.snapshot || !form?.snapshotHash) return null;
+    const actualHash = createHash('sha256').update(canonicalJson(form.snapshot)).digest('hex');
+    if (actualHash !== String(form.snapshotHash)) return null;
+    const snapshot = buildScoringSnapshotFromSessionForm(form.snapshot);
+    const sectionCount = Array.isArray(snapshot?.sections) ? snapshot.sections.length : 0;
+    const questionCount = (snapshot?.sections || []).reduce((sum: number, section: any) =>
+      sum + (Array.isArray(section?.questions) ? section.questions.length : 0), 0);
+    if (!sectionCount || !questionCount) return null;
+    return snapshot;
+  }
 
 function findAnswerForSnapshot(answerMap: Map<string, any>, snapshotQuestion: any) {
   return answerMap.get(String(snapshotQuestion?.assessmentQuestionId || '')) || null;
@@ -694,13 +836,41 @@ function buildAutoScoringDetail(snapshotQuestion: any, answer: any, detail: any 
   };
 }
 
+function buildOptionIdentityRows(options: any[]) {
+  return (Array.isArray(options) ? options : [])
+    .map((option: any) => {
+      const refs = collectRefKeys(option?.id, option?.documentId);
+      if (!refs.length) return null;
+      return {
+        canonical: refs[0],
+        refs: new Set<string>(refs),
+        isCorrect: option?.isCorrect === true,
+      };
+    })
+    .filter(Boolean) as Array<{ canonical: string; refs: Set<string>; isCorrect: boolean }>;
+}
+
+function normalizeSelectedOptionSet(selected: Set<string>, optionRows: Array<{ canonical: string; refs: Set<string> }>) {
+  const normalized = new Set<string>();
+  let invalidSelection = false;
+  for (const value of selected) {
+    const matched = optionRows.find((row) => row.refs.has(value));
+    if (!matched) {
+      invalidSelection = true;
+      continue;
+    }
+    normalized.add(matched.canonical);
+  }
+  return { normalized, invalidSelection };
+}
+
 function scoreObjectiveAnswer(snapshotQuestion: any, answer: any) {
   const type = toText(snapshotQuestion?.questionType);
   const maxPoints = Number(snapshotQuestion?.points || 0);
   const selected = toSelectionSet(answer?.answerData?.selectedOptionIds);
-  const optionRefs: Set<string> = new Set<string>((Array.isArray(snapshotQuestion?.options) ? snapshotQuestion.options : []).flatMap((option: any) => [String(option?.id || ''), String(option?.documentId || '')].filter(Boolean) as string[]));
-  const correct: Set<string> = new Set<string>((Array.isArray(snapshotQuestion?.options) ? snapshotQuestion.options : []).filter((option: any) => option?.isCorrect === true).flatMap((option: any) => [String(option?.id || ''), String(option?.documentId || '')].filter(Boolean) as string[]));
-  const invalidSelection = [...selected].some((item) => !optionRefs.has(item));
+  const optionRows = buildOptionIdentityRows(snapshotQuestion?.options);
+  const correct = new Set<string>(optionRows.filter((row) => row.isCorrect).map((row) => row.canonical));
+  const { normalized: normalizedSelected, invalidSelection } = normalizeSelectedOptionSet(selected, optionRows);
   if (invalidSelection) {
     return {
       status: 'invalid',
@@ -712,7 +882,7 @@ function scoreObjectiveAnswer(snapshotQuestion: any, answer: any) {
       scoringDetail: buildAutoScoringDetail(snapshotQuestion, answer, { reason: 'selected option does not belong to question' }),
     };
   }
-  const isCorrect = sameSelection(selected, correct);
+  const isCorrect = sameSelection(normalizedSelected, correct);
   return {
     status: 'auto_scored',
     awardedPoints: isCorrect ? maxPoints : 0,
@@ -808,12 +978,14 @@ function calculateSectionScores(snapshotQuestions: any[], answerScores: any[]) {
 function buildStoredScoreRows(snapshotQuestions: any[], answerScores: any[]) {
   const scoreByAssessmentQuestion = new Map<string, any>();
   for (const row of Array.isArray(answerScores) ? answerScores : []) {
-    const key = String(normalizeId(row?.assessmentQuestion) || row?.assessmentQuestionId || '');
-    if (key) scoreByAssessmentQuestion.set(key, row);
+    for (const key of getAssessmentQuestionRefKeysFromScore(row)) {
+      scoreByAssessmentQuestion.set(key, row);
+    }
   }
   return snapshotQuestions.map((snapshotQuestion) => {
-    const key = String(snapshotQuestion?.assessmentQuestionId || '');
-    const persisted = scoreByAssessmentQuestion.get(key) || null;
+    const persisted = getAssessmentQuestionRefKeysFromSnapshotQuestion(snapshotQuestion)
+      .map((key) => scoreByAssessmentQuestion.get(key))
+      .find(Boolean) || null;
     const fallback = scoreSnapshotQuestion(snapshotQuestion, null);
     return {
       assessmentQuestionId: snapshotQuestion?.assessmentQuestionId || null,
@@ -836,6 +1008,82 @@ function buildStoredScoreRows(snapshotQuestions: any[], answerScores: any[]) {
       scoredBy: persisted?.scoredBy || null,
     };
   });
+}
+
+function areScoresEquivalent(left: any, right: any) {
+  const leftDetail = left?.scoringDetail ?? null;
+  const rightDetail = right?.scoringDetail ?? null;
+  return (
+    toText(left?.status) === toText(right?.status)
+    && Number(left?.maxPoints ?? 0) === Number(right?.maxPoints ?? 0)
+    && Number(left?.awardedPoints ?? 0) === Number(right?.awardedPoints ?? 0)
+    && (left?.isCorrect ?? null) === (right?.isCorrect ?? null)
+    && toText(left?.scoringMethod) === toText(right?.scoringMethod)
+    && canonicalJson(leftDetail) === canonicalJson(rightDetail)
+  );
+}
+
+async function findCurrentResultByAttemptOrNull(attemptId: unknown, tenantId: number | string, options: { detail?: boolean } = {}) {
+  const row = await strapi.db.query(ASSESSMENT_RESULT_UID).findOne({
+    where: mergeTenantWhere({ attempt: whereByParam(attemptId), isCurrent: true }, tenantId),
+    populate: options.detail ? await buildResultDetailPopulate() : await buildResultPopulate(),
+    orderBy: [{ scoredAt: 'desc' }, { id: 'desc' }],
+  });
+  return row || null;
+}
+
+async function buildAttemptScoreComputation(attempt: any, tenantId: number | string) {
+  let scoringSnapshot = attempt?.scoringSnapshot;
+  if (!scoringSnapshot || typeof scoringSnapshot !== 'object') {
+    scoringSnapshot = await resolveFallbackScoringSnapshotForExamAttempt(attempt, tenantId);
+  }
+  if (!scoringSnapshot || typeof scoringSnapshot !== 'object') {
+    throw new AssessmentScoringError(400, 'Assessment Attempt is missing scoringSnapshot');
+  }
+  const snapshotQuestions = getScoringQuestions(scoringSnapshot);
+  const answers = Array.isArray(attempt?.answers) ? attempt.answers.map(mapAnswer) : [];
+  const answerMap = buildAnswerByAssessmentQuestionMap(answers);
+  const scoreRows = snapshotQuestions.map((snapshotQuestion) => {
+    const answer = getAssessmentQuestionRefKeysFromSnapshotQuestion(snapshotQuestion)
+      .map((key) => answerMap.get(key))
+      .find(Boolean) || null;
+    const score = scoreSnapshotQuestion(snapshotQuestion, answer);
+    return {
+      assessmentQuestionId: snapshotQuestion?.assessmentQuestionId || null,
+      assessmentQuestionDocumentId: snapshotQuestion?.assessmentQuestionDocumentId || null,
+      questionId: snapshotQuestion?.questionId || null,
+      questionDocumentId: snapshotQuestion?.questionDocumentId || null,
+      questionCode: snapshotQuestion?.questionCode || '',
+      questionType: snapshotQuestion?.questionType || '',
+      sectionCode: snapshotQuestion?.sectionCode || '',
+      sectionTitle: snapshotQuestion?.sectionTitle || '',
+      ...score,
+    };
+  });
+  const summary = calculateResultSummary(scoreRows);
+  const sectionScores = calculateSectionScores(snapshotQuestions, scoreRows);
+  const placementRules = await listPlacementRulesForVersion(attempt?.assessmentVersion?.id || attempt?.assessmentVersion?.documentId, tenantId);
+  const placement = applyPlacementRules(placementRules, {
+    ceilingLevel: attempt?.assessmentVersion?.ceilingLevel || scoringSnapshot?.version?.ceilingLevel || null,
+  }, summary);
+  const resultStatus = buildResultStatus(summary, placement);
+  const requiresSpeaking = resolveRequiresSpeaking(attempt, scoringSnapshot);
+  const requiresTeacherConfirmation = resolveRequiresTeacherConfirmation(attempt, scoringSnapshot);
+  const resultSnapshot = buildResultSnapshot(attempt, scoreRows, summary, sectionScores, placement, placementRules);
+  return {
+    scoringSnapshot,
+    snapshotQuestions,
+    answers,
+    scoreRows,
+    summary,
+    sectionScores,
+    placement,
+    placementRules,
+    resultStatus,
+    requiresSpeaking,
+    requiresTeacherConfirmation,
+    resultSnapshot,
+  };
 }
 
 function extractAnswerText(answerData: any) {
@@ -866,15 +1114,31 @@ function buildAnswerReviewItems(resultRow: any) {
       sectionOrder: Number(section?.order || 0),
     }));
   });
-  const scoringQuestionMap = new Map(snapshotQuestions.map((item) => [String(item?.assessmentQuestionId || ''), item]));
-  const answerMap = new Map<string, any>((Array.isArray(resultRow?.attempt?.answers) ? resultRow.attempt.answers : []).map((answer: any) => [String(normalizeId(answer?.assessmentQuestion) || answer?.questionSnapshot?.assessmentQuestionId || ''), answer]));
-  const scoreMap = new Map<string, any>((Array.isArray(resultRow?.answerScores) ? resultRow.answerScores : []).map((score: any) => [String(normalizeId(score?.assessmentQuestion) || ''), score]));
+  const scoringQuestionMap = new Map<string, any>();
+  for (const item of snapshotQuestions) {
+    for (const key of getAssessmentQuestionRefKeysFromSnapshotQuestion(item)) {
+      scoringQuestionMap.set(key, item);
+    }
+  }
+  const answerMap = new Map<string, any>();
+  for (const answer of Array.isArray(resultRow?.attempt?.answers) ? resultRow.attempt.answers : []) {
+    for (const key of getAssessmentQuestionRefKeysFromAnswer(answer)) {
+      answerMap.set(key, answer);
+    }
+  }
+  const scoreMap = new Map<string, any>();
+  for (const score of Array.isArray(resultRow?.answerScores) ? resultRow.answerScores : []) {
+    for (const key of getAssessmentQuestionRefKeysFromScore(score)) {
+      scoreMap.set(key, score);
+    }
+  }
 
   return orderedDefinitionQuestions.map((question) => {
-    const key = String(question?.assessmentQuestionId || '');
-    const answer = answerMap.get(key) || null;
-    const score = scoreMap.get(key) || null;
-    const scoringQuestion = scoringQuestionMap.get(key) || null;
+    const identityKeys = getAssessmentQuestionRefKeysFromSnapshotQuestion(question);
+    const key = String(question?.assessmentQuestionId || identityKeys[0] || '');
+    const answer = identityKeys.map((identity) => answerMap.get(identity)).find(Boolean) || null;
+    const score = identityKeys.map((identity) => scoreMap.get(identity)).find(Boolean) || null;
+    const scoringQuestion = identityKeys.map((identity) => scoringQuestionMap.get(identity)).find(Boolean) || null;
     const answerText = extractAnswerText(answer?.answerData);
     const correctOptionIds = Array.isArray(scoringQuestion?.options)
       ? scoringQuestion.options.filter((option: any) => option?.isCorrect === true).map((option: any) => normalizeId(option)).filter(Boolean)
@@ -1394,6 +1658,34 @@ function buildResultStatus(summary: any, placement: any) {
   if (Number(summary.pendingManualCount || 0) > 0) return 'partially_scored';
   if (placement?.provisionalLevel) return 'provisional';
   return 'partially_scored';
+}
+
+function resolveRequiresSpeaking(attempt: any, scoringSnapshot: any) {
+  if (toText(attempt?.sourceType) === 'exam') {
+    if (typeof scoringSnapshot?.version?.requiresSpeaking === 'boolean') return scoringSnapshot.version.requiresSpeaking === true;
+    return false;
+  }
+  return attempt?.assessmentVersion?.requiresSpeaking !== false;
+}
+
+function resolveRequiresTeacherConfirmation(attempt: any, scoringSnapshot: any) {
+  if (toText(attempt?.sourceType) === 'exam') {
+    if (typeof scoringSnapshot?.version?.requiresTeacherConfirmation === 'boolean') return scoringSnapshot.version.requiresTeacherConfirmation === true;
+    return false;
+  }
+  return attempt?.assessmentVersion?.requiresTeacherConfirmation !== false;
+}
+
+async function withAttemptScoringLock<T>(attemptDbId: number, run: () => Promise<T>) {
+  const client = String((strapi as any)?.db?.connection?.client?.config?.client || '').toLowerCase();
+  if (!client.includes('pg')) return run();
+  const namespace = 730118;
+  await (strapi as any).db.connection.raw('SELECT pg_advisory_lock(?, ?)', [Number(attemptDbId), namespace]);
+  try {
+    return await run();
+  } finally {
+    await (strapi as any).db.connection.raw('SELECT pg_advisory_unlock(?, ?)', [Number(attemptDbId), namespace]);
+  }
 }
 
 function buildResultSnapshot(attempt: any, answerScores: any[], summary: any, sectionScores: any[], placement: any, rules: any[]) {
@@ -1957,132 +2249,181 @@ export async function scoreAssessmentAttempt(attemptId: unknown, tenantId: numbe
   const attempt = await findAttemptForScoringOrThrow(attemptId, tenantId);
   const status = toText(attempt?.status);
   if (status !== 'submitted') throw new AssessmentScoringError(409, 'Only submitted assessment attempts can be scored');
+  const attemptDbId = Number(attempt.id);
+  return withAttemptScoringLock(attemptDbId, async () => {
+    const forceRescore = options.forceRescore === true;
+    const scoringVersion = Number(options.scoringVersion || 1) || 1;
+    const currentResult = await strapi.db.query(ASSESSMENT_RESULT_UID).findOne({
+      where: mergeTenantWhere({ attempt: { id: { $eq: attemptDbId } }, isCurrent: true }, tenantId),
+      populate: await buildResultPopulate(),
+      orderBy: [{ scoredAt: 'desc' }, { id: 'desc' }],
+    });
+    if (currentResult && !forceRescore && Number(currentResult?.scoringVersion || 1) === scoringVersion) {
+      return mapResult(currentResult);
+    }
 
-  const forceRescore = options.forceRescore === true;
-  const scoringVersion = Number(options.scoringVersion || 1) || 1;
-  const currentResult = await strapi.db.query(ASSESSMENT_RESULT_UID).findOne({
-    where: mergeTenantWhere({ attempt: { id: { $eq: Number(attempt.id) } }, isCurrent: true }, tenantId),
-    populate: await buildResultPopulate(),
-    orderBy: [{ scoredAt: 'desc' }, { id: 'desc' }],
-  });
-  if (currentResult && !forceRescore && Number(currentResult?.scoringVersion || 1) === scoringVersion) {
-    return mapResult(currentResult);
-  }
+    if (forceRescore && currentResult?.id) {
+      await markExistingResultsSuperseded(attemptDbId, tenantId);
+    }
 
-  if (forceRescore && currentResult?.id) {
-    await markExistingResultsSuperseded(Number(attempt.id), tenantId);
-  }
-
-  const scoringSnapshot = attempt?.scoringSnapshot;
-  if (!scoringSnapshot || typeof scoringSnapshot !== 'object') {
-    throw new AssessmentScoringError(400, 'Assessment Attempt is missing scoringSnapshot');
-  }
-  const snapshotQuestions = getScoringQuestions(scoringSnapshot);
-  const answers = Array.isArray(attempt?.answers) ? attempt.answers.map(mapAnswer) : [];
-  const answerMap = new Map<string, any>(answers.map((answer) => [String(answer?.assessmentQuestion?.id || answer?.assessmentQuestion?.documentId || answer?.assessmentQuestion?.code || answer?.assessmentQuestionId || ''), answer]));
-
-  const sectionByAssessmentQuestion = new Map(snapshotQuestions.map((item) => [String(item?.assessmentQuestionId || ''), item]));
-  const scoreRows = snapshotQuestions.map((snapshotQuestion) => {
-    const answer = answerMap.get(String(snapshotQuestion?.assessmentQuestionId || '')) || null;
-    const score = scoreSnapshotQuestion(snapshotQuestion, answer);
-    return {
-      assessmentQuestionId: snapshotQuestion?.assessmentQuestionId || null,
-      assessmentQuestionDocumentId: snapshotQuestion?.assessmentQuestionDocumentId || null,
-      questionId: snapshotQuestion?.questionId || null,
-      questionDocumentId: snapshotQuestion?.questionDocumentId || null,
-      questionCode: snapshotQuestion?.questionCode || '',
-      questionType: snapshotQuestion?.questionType || '',
-      sectionCode: snapshotQuestion?.sectionCode || '',
-      sectionTitle: snapshotQuestion?.sectionTitle || '',
-      ...score,
-    };
-  });
-
-  const summary = calculateResultSummary(scoreRows);
-  const sectionScores = calculateSectionScores(snapshotQuestions, scoreRows);
-  const placementRules = await listPlacementRulesForVersion(attempt?.assessmentVersion?.id || attempt?.assessmentVersion?.documentId, tenantId);
-  const placement = applyPlacementRules(placementRules, {
-    ceilingLevel: attempt?.assessmentVersion?.ceilingLevel || scoringSnapshot?.version?.ceilingLevel || null,
-  }, summary);
-  const resultStatus = buildResultStatus(summary, placement);
-
-  if (!forceRescore && currentResult?.id) {
-    return mapResult(currentResult);
-  }
-  if (currentResult?.id) {
-    await markExistingResultsSuperseded(Number(attempt.id), tenantId);
-  }
-
-  const code = await generateResultCode(tenantId);
-  const resultSnapshot = buildResultSnapshot(attempt, scoreRows, summary, sectionScores, placement, placementRules);
-  const createdResult = await strapi.db.query(ASSESSMENT_RESULT_UID).create({
-    data: {
-      code,
-      attempt: Number(attempt.id),
-      assessment: Number(normalizeDbId(attempt?.assessment)),
-      assessmentVersion: Number(normalizeDbId(attempt?.assessmentVersion)),
-      status: resultStatus,
-      resultMode: scoringSnapshot?.version?.resultMode || 'provisional',
-      scoringVersion,
-      scoringStartedAt: attempt?.submittedAt || new Date().toISOString(),
-      scoredAt: new Date().toISOString(),
-      rawScore: summary.rawScore,
-      maxScore: summary.maxScore,
-      percentage: summary.percentage,
-      objectiveScore: summary.objectiveScore,
-      objectiveMaxScore: summary.objectiveMaxScore,
-      manualScore: summary.manualScore,
-      manualMaxScore: summary.manualMaxScore,
-      pendingManualCount: summary.pendingManualCount,
-      pendingManualMaxScore: summary.pendingManualMaxScore,
-      configuredTotalMaxScore: summary.configuredTotalMaxScore,
+    const computed = await buildAttemptScoreComputation(attempt, tenantId);
+    const {
+      scoringSnapshot,
+      answers,
+      scoreRows,
+      summary,
       sectionScores,
-      scoreSummary: summary,
-      provisionalLevel: placement.provisionalLevel,
-      placementBandCode: placement.placementBandCode,
-      placementLabel: placement.placementLabel,
-      placementNotes: placement.placementNotes,
-      speakingReviewStatus: attempt?.assessmentVersion?.requiresSpeaking === false ? null : 'pending',
-      speakingSuggestedLevel: null,
-      speakingReviewedAt: null,
-      confirmationStatus: attempt?.assessmentVersion?.requiresTeacherConfirmation === false ? null : 'draft',
-      confirmedLevel: null,
-      confirmedBandCode: null,
-      confirmedLabel: null,
-      confirmedAt: null,
+      placement,
+      resultStatus,
+      requiresSpeaking,
+      requiresTeacherConfirmation,
       resultSnapshot,
-      isCurrent: true,
-      tenant: tenantId,
-    },
-  });
+    } = computed;
 
-  for (const row of scoreRows) {
-    const answer = answers.find((item) => String(item?.assessmentQuestion?.id || item?.assessmentQuestion?.documentId || '') === String(row.assessmentQuestionId || row.assessmentQuestionDocumentId || '')) || null;
-    await strapi.db.query(ASSESSMENT_ANSWER_SCORE_UID).create({
+    if (!forceRescore && currentResult?.id) {
+      return mapResult(currentResult);
+    }
+    if (currentResult?.id) {
+      await markExistingResultsSuperseded(attemptDbId, tenantId);
+    }
+
+    const code = await generateResultCode(tenantId);
+    const createdResult = await strapi.db.query(ASSESSMENT_RESULT_UID).create({
       data: {
-        result: Number(createdResult.id),
-        attempt: Number(attempt.id),
-        answer: answer?.dbId ? Number(answer.dbId) : null,
-        assessmentQuestion: await ensureEntityInTenant(ASSESSMENT_QUESTION_UID, row.assessmentQuestionId || row.assessmentQuestionDocumentId, tenantId, 'assessmentQuestion').then((item) => Number(item.id)),
-        question: await ensureEntityInTenant(QUESTION_UID, row.questionId || row.questionDocumentId, tenantId, 'question').then((item) => Number(item.id)),
-        status: row.status,
-        awardedPoints: row.awardedPoints,
-        maxPoints: row.maxPoints,
-        isCorrect: row.isCorrect,
-        scoringMethod: row.scoringMethod,
-        scoringDetail: row.scoringDetail,
-        manualScoreRequired: row.manualScoreRequired,
+        code,
+        attempt: attemptDbId,
+        assessment: Number(normalizeDbId(attempt?.assessment)),
+        assessmentVersion: Number(normalizeDbId(attempt?.assessmentVersion)),
+        status: resultStatus,
+        resultMode: scoringSnapshot?.version?.resultMode || 'provisional',
+        scoringVersion,
+        scoringStartedAt: attempt?.submittedAt || new Date().toISOString(),
+        scoredAt: new Date().toISOString(),
+        rawScore: summary.rawScore,
+        maxScore: summary.maxScore,
+        percentage: summary.percentage,
+        objectiveScore: summary.objectiveScore,
+        objectiveMaxScore: summary.objectiveMaxScore,
+        manualScore: summary.manualScore,
+        manualMaxScore: summary.manualMaxScore,
+        pendingManualCount: summary.pendingManualCount,
+        pendingManualMaxScore: summary.pendingManualMaxScore,
+        configuredTotalMaxScore: summary.configuredTotalMaxScore,
+        sectionScores,
+        scoreSummary: summary,
+        provisionalLevel: placement.provisionalLevel,
+        placementBandCode: placement.placementBandCode,
+        placementLabel: placement.placementLabel,
+        placementNotes: placement.placementNotes,
+        speakingReviewStatus: requiresSpeaking ? 'pending' : null,
+        speakingSuggestedLevel: null,
+        speakingReviewedAt: null,
+        confirmationStatus: requiresTeacherConfirmation ? 'draft' : null,
+        confirmedLevel: null,
+        confirmedBandCode: null,
+        confirmedLabel: null,
+        confirmedAt: null,
+        resultSnapshot,
+        isCurrent: true,
         tenant: tenantId,
       },
     });
-  }
 
-  const result = await findResultByAttemptOrThrow(attemptId, tenantId);
-  return mapResult(result);
+    const answerMap = buildAnswerByAssessmentQuestionMap(answers);
+    for (const row of scoreRows) {
+      const answer = getAssessmentQuestionRefKeysFromSnapshotQuestion(row)
+        .map((key) => answerMap.get(key))
+        .find(Boolean) || null;
+      await strapi.db.query(ASSESSMENT_ANSWER_SCORE_UID).create({
+        data: {
+          result: Number(createdResult.id),
+          attempt: attemptDbId,
+          answer: answer?.dbId ? Number(answer.dbId) : null,
+          assessmentQuestion: await ensureEntityInTenant(ASSESSMENT_QUESTION_UID, row.assessmentQuestionId || row.assessmentQuestionDocumentId, tenantId, 'assessmentQuestion').then((item) => Number(item.id)),
+          question: await ensureEntityInTenant(QUESTION_UID, row.questionId || row.questionDocumentId, tenantId, 'question').then((item) => Number(item.id)),
+          status: row.status,
+          awardedPoints: row.awardedPoints,
+          maxPoints: row.maxPoints,
+          isCorrect: row.isCorrect,
+          scoringMethod: row.scoringMethod,
+          scoringDetail: row.scoringDetail,
+          manualScoreRequired: row.manualScoreRequired,
+          tenant: tenantId,
+        },
+      });
+    }
+
+    const result = await findResultByAttemptOrThrow(attemptId, tenantId);
+    return mapResult(result);
+  });
 }
 
 export async function rescoreAssessmentAttempt(attemptId: unknown, tenantId: number | string, options: { scoringVersion?: number } = {}) {
   return scoreAssessmentAttempt(attemptId, tenantId, { ...options, forceRescore: true });
+}
+
+export async function previewAssessmentAttemptRescore(attemptId: unknown, tenantId: number | string) {
+  const attempt = await findAttemptForScoringOrThrow(attemptId, tenantId);
+  const status = toText(attempt?.status);
+  if (status !== 'submitted') throw new AssessmentScoringError(409, 'Only submitted assessment attempts can be previewed');
+  const currentResult = await findCurrentResultByAttemptOrNull(attemptId, tenantId, { detail: true });
+  const computed = await buildAttemptScoreComputation(attempt, tenantId);
+  const existingRows = currentResult?.id ? buildStoredScoreRows(computed.snapshotQuestions, currentResult?.answerScores || []) : [];
+  const existingByAssessmentQuestion = new Map<string, any>();
+  for (const row of existingRows) {
+    for (const key of getAssessmentQuestionRefKeysFromSnapshotQuestion(row)) {
+      existingByAssessmentQuestion.set(key, row);
+    }
+  }
+  let changedQuestionCount = 0;
+  for (const row of computed.scoreRows) {
+    const existing = getAssessmentQuestionRefKeysFromSnapshotQuestion(row)
+      .map((key) => existingByAssessmentQuestion.get(key))
+      .find(Boolean) || null;
+    if (!existing || !areScoresEquivalent(row, existing)) changedQuestionCount += 1;
+  }
+  const currentSummary = currentResult?.scoreSummary || null;
+  const currentRawScore = currentSummary?.rawScore ?? currentResult?.rawScore ?? null;
+  const currentMaxScore = currentSummary?.maxScore ?? currentResult?.maxScore ?? null;
+  const currentPendingManualCount = Number((currentSummary?.pendingManualCount ?? currentResult?.pendingManualCount ?? 0));
+  const hasManualScored = Array.isArray(currentResult?.answerScores)
+    && currentResult.answerScores.some((item: any) => toText(item?.status) === 'manual_scored' || toText(item?.scoringMethod) === 'manual');
+  return {
+    attempt: {
+      id: normalizeDbId(attempt),
+      documentId: attempt?.documentId || null,
+      status: attempt?.status || null,
+    },
+    currentResult: currentResult ? {
+      id: normalizeDbId(currentResult),
+      documentId: currentResult?.documentId || null,
+      status: currentResult?.status || null,
+      scoredAt: currentResult?.scoredAt || null,
+      scoringVersion: Number(currentResult?.scoringVersion || 1),
+      rawScore: currentRawScore,
+      maxScore: currentMaxScore,
+      pendingManualCount: currentPendingManualCount,
+      confirmationStatus: currentResult?.confirmationStatus || null,
+    } : null,
+    previewResult: {
+      status: computed.resultStatus,
+      rawScore: computed.summary.rawScore,
+      maxScore: computed.summary.maxScore,
+      pendingManualCount: computed.summary.pendingManualCount,
+    },
+    scoreDelta: {
+      rawScoreDelta: (computed.summary.rawScore ?? 0) - (Number(currentRawScore ?? 0)),
+      maxScoreDelta: (computed.summary.maxScore ?? 0) - (Number(currentMaxScore ?? 0)),
+      changedQuestionCount,
+    },
+    guard: {
+      hasCurrentResult: Boolean(currentResult?.id),
+      hasDifference: changedQuestionCount > 0 || Number((computed.summary.rawScore ?? 0) - Number(currentRawScore ?? 0)) !== 0,
+      hasManualScored,
+      hasPendingManual: currentPendingManualCount > 0 || Number(computed.summary.pendingManualCount || 0) > 0,
+      confirmationLocked: toText(currentResult?.confirmationStatus) === 'confirmed' || Boolean(currentResult?.confirmedAt),
+    },
+  };
 }
 
 export async function recalculateAssessmentResult(resultId: unknown, tenantId: number | string) {
@@ -2110,5 +2451,6 @@ export default {
   scoreAssessmentAttempt,
   setManualAnswerScore,
   rescoreAssessmentAttempt,
+  previewAssessmentAttemptRescore,
   recalculateAssessmentResult,
 };

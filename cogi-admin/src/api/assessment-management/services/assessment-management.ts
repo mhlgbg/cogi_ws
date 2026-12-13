@@ -267,6 +267,7 @@ function mapAssessmentSection(row: any) {
     questionDisplayMode: normalizeQuestionDisplayMode(row?.questionDisplayMode),
     questionLayoutContent: row?.questionLayoutContent || '',
     questionLayoutContentType: normalizeQuestionLayoutContentType(row?.questionLayoutContentType),
+    shuffleQuestions: row?.shuffleQuestions === true,
     audioPlayLimit: row?.audioPlayLimit ?? null,
     order: Number(row?.order || 0),
     skill: mapSimpleRelation(row?.skill),
@@ -752,6 +753,9 @@ async function sanitizeAssessmentSectionPayload(body: any, tenantId: number | st
     questionDisplayMode,
     questionLayoutContent: toNullableText(payload.questionLayoutContent ?? existing?.questionLayoutContent),
     questionLayoutContentType: normalizeQuestionLayoutContentType(payload.questionLayoutContentType ?? existing?.questionLayoutContentType),
+    shuffleQuestions: hasOwnField(payload, 'shuffleQuestions')
+      ? parseBoolean(payload.shuffleQuestions, false)
+      : (existing?.shuffleQuestions === true),
     audioPlayLimit,
     order: parseRequiredInteger(payload.order ?? existing?.order ?? 0, 'order'),
     skill: skill ? skill.id : null,
@@ -1164,6 +1168,7 @@ export async function cloneAssessmentVersion(id: unknown, body: any, tenantId: n
           questionDisplayMode: normalizeQuestionDisplayMode(section.questionDisplayMode),
           questionLayoutContent: section.questionLayoutContent || null,
           questionLayoutContentType: normalizeQuestionLayoutContentType(section.questionLayoutContentType),
+          shuffleQuestions: section.shuffleQuestions === true,
           audioPlayLimit: section.audioPlayLimit ?? null,
           order: section.order,
           skill: extractRelationRef(section.skill) || section.skill?.id || null,

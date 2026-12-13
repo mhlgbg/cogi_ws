@@ -6,6 +6,10 @@ function normalizeSelectedIds(value) {
   return Array.isArray(value?.selectedOptionIds) ? value.selectedOptionIds.map((item) => String(item || '')) : []
 }
 
+function getOptionRef(option, fallback = '') {
+  return String(option?.id || option?.documentId || option?.value || option?.label || fallback || '').trim()
+}
+
 function shouldRenderSharedChoiceSelect(item, question) {
   if (String(question?.type || '').trim() !== 'single_choice') return false
   const renderMode = String(item?.config?.renderMode || '').trim()
@@ -44,8 +48,9 @@ export default function QuestionRenderer({ item, value, disabled, onChange }) {
           >
             <option value=''>Chọn đáp án</option>
             {options.map((option) => {
-              const optionId = option?.id || option?.documentId
-              return <option key={optionId || option?.label} value={optionId || ''}>{option?.label || option?.value || '-'}</option>
+              const optionIndex = question.options.indexOf(option)
+              const optionId = getOptionRef(option, `option-${optionIndex + 1}`)
+              return <option key={optionId} value={optionId}>{option?.label || option?.value || '-'}</option>
             })}
           </CFormSelect>
         </div>
@@ -54,9 +59,10 @@ export default function QuestionRenderer({ item, value, disabled, onChange }) {
     return (
       <div className='assessment-runner-option-list'>
         {options.map((option) => {
-          const optionId = option?.id || option?.documentId
+          const optionIndex = options.indexOf(option)
+          const optionId = getOptionRef(option, `option-${optionIndex + 1}`)
           const selected = selectedIds.includes(String(optionId || ''))
-          return <AnswerOptionRenderer key={optionId || option?.label} option={option} selected={selected} onSelect={() => onChange({ selectedOptionIds: [optionId] })} disabled={disabled} />
+          return <AnswerOptionRenderer key={optionId} option={option} selected={selected} onSelect={() => onChange({ selectedOptionIds: [optionId] })} disabled={disabled} />
         })}
       </div>
     )
@@ -67,9 +73,10 @@ export default function QuestionRenderer({ item, value, disabled, onChange }) {
     return (
       <div className='assessment-runner-option-list'>
         {options.map((option) => {
-          const optionId = option?.id || option?.documentId
+          const optionIndex = options.indexOf(option)
+          const optionId = getOptionRef(option, `option-${optionIndex + 1}`)
           const selected = selectedIds.includes(String(optionId || ''))
-          return <AnswerOptionRenderer key={optionId || option?.label} option={option} selected={selected} onSelect={() => onChange({ selectedOptionIds: selected ? selectedIds.filter((item) => item !== String(optionId || '')) : [...selectedIds, optionId] })} disabled={disabled} multiSelect />
+          return <AnswerOptionRenderer key={optionId} option={option} selected={selected} onSelect={() => onChange({ selectedOptionIds: selected ? selectedIds.filter((item) => item !== String(optionId || '')) : [...selectedIds, optionId] })} disabled={disabled} multiSelect />
         })}
       </div>
     )

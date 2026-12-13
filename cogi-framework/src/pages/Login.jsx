@@ -5,6 +5,7 @@ import api from '../api/axios'
 import { useAuth } from '../contexts/AuthContext'
 import { useTenant } from '../contexts/TenantContext'
 import { applyTenantBranding, fetchTenantBranding } from '../utils/tenantBranding'
+import { normalizeInternalRedirect } from '../utils/internalRedirect'
 
 function normalizePath(path) {
   const rawPath = String(path || '').trim()
@@ -66,8 +67,13 @@ export default function Login() {
   const [loading, setLoading] = useState(false)
   const redirectPath = useMemo(() => {
     const rawRedirect = String(searchParams.get('redirect') || '').trim()
-    return rawRedirect.startsWith('/') ? rawRedirect : ''
+    return normalizeInternalRedirect(rawRedirect)
   }, [searchParams])
+  useEffect(() => {
+    if (auth?.sessionExpired || searchParams.get('sessionExpired') === '1') {
+      setError('Phiên đăng nhập của bạn đã hết hạn hoặc không còn hợp lệ. Vui lòng đăng nhập lại để tiếp tục sử dụng hệ thống.')
+    }
+  }, [auth?.sessionExpired, searchParams])
   const resolvedTenantCode = String(
     tenantCode || tenant?.resolvedTenant?.tenantCode || tenant?.currentTenant?.tenantCode || '',
   ).trim()

@@ -4,7 +4,6 @@ export default function AnswerOptionRenderer({ option, selected, onSelect, disab
   const imageUrl = getFileAssetUrl(option?.imageAsset)
 
   function handleSelect(event) {
-    event.preventDefault()
     event.stopPropagation()
     if (disabled) return
     onSelect?.()

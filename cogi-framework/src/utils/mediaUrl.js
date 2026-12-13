@@ -1,29 +1,17 @@
 import api from '../api/axios'
+import { resolveBackendOrigin } from './apiBaseUrl'
 
 function getWindowOrigin() {
-  if (typeof window === 'undefined') {
-    return 'http://localhost'
-  }
-
-  return String(window.location.origin || 'http://localhost')
+  if (typeof window === 'undefined') return ''
+  return String(window.location.origin || '').trim()
 }
 
 export function getApiOrigin() {
-  try {
-    let apiBase = String(api.defaults.baseURL || '').trim()
-    // If apiBase is empty or a relative path (starts with '/'), prefer explicit env var
-    if (!apiBase || apiBase.startsWith('/')) {
-      const envCandidate = String(import.meta.env.VITE_API_BASE_URL || import.meta.env.VITE_BACKEND_URL || '').trim()
-      if (envCandidate && /^https?:\/\//i.test(envCandidate)) {
-        apiBase = envCandidate
-      } else {
-        apiBase = getWindowOrigin()
-      }
-    }
-    return new URL(apiBase, getWindowOrigin()).origin
-  } catch {
-    return getWindowOrigin()
-  }
+  const resolvedOrigin = resolveBackendOrigin({
+    apiBaseUrl: api.defaults.baseURL,
+    windowOrigin: getWindowOrigin(),
+  })
+  return resolvedOrigin || getWindowOrigin() || 'http://localhost'
 }
 
 export function toAbsoluteUrl(url) {

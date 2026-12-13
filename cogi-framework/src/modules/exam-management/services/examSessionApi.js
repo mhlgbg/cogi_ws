@@ -225,6 +225,41 @@ export async function grantAssessmentSessionRetry(sessionId, payload) {
   return unwrap(response.data)
 }
 
+export async function getAssessmentSessionResults(sessionId) {
+  const response = await api.get(`/assessment-sessions/${sessionId}/results`)
+  return unwrap(response.data)
+}
+
+export async function publishAssessmentSessionResults(sessionId) {
+  const response = await api.post(`/assessment-sessions/${sessionId}/results/publish`)
+  return unwrap(response.data)
+}
+
+export async function checkAssessmentSessionResultProcessing(sessionId) {
+  const response = await api.get(`/assessment-sessions/${sessionId}/results/processing-check`)
+  return unwrap(response.data)
+}
+
+export async function regradeAssessmentSessionPendingResults(sessionId, payload) {
+  const response = await api.post(`/assessment-sessions/${sessionId}/results/regrade-pending`, { data: payload })
+  return unwrap(response.data)
+}
+
+export async function getAssessmentSessionAttemptReview(sessionId, attemptId) {
+  const response = await api.get(`/assessment-sessions/${sessionId}/results/attempts/${attemptId}/review`)
+  return unwrap(response.data)
+}
+
+export async function previewAssessmentSessionResultRescore(sessionId, payload = {}) {
+  const response = await api.post(`/assessment-sessions/${sessionId}/results/rescore-preview`, { data: payload })
+  return unwrap(response.data)
+}
+
+export async function executeAssessmentSessionResultRescore(sessionId, payload = {}) {
+  const response = await api.post(`/assessment-sessions/${sessionId}/results/rescore`, { data: payload })
+  return unwrap(response.data)
+}
+
 export async function closeAssessmentSessionExam(sessionId) {
   const response = await api.post(`/assessment-sessions/${sessionId}/close-exam`)
   return unwrap(response.data)

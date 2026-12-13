@@ -10,6 +10,18 @@ export default function RunnerQuestion({ audioPlayerRef, attemptId, item, sectio
   const question = item.question || {}
   const questionImageUrl = getFileAssetUrl(question?.questionImageAsset)
   const resolvedStimulus = stimulus || question?.stimulus || null
+  const hasExistingAnswer = (
+    (Array.isArray(value?.selectedOptionIds) && value.selectedOptionIds.length > 0)
+    || String(value?.text || '').trim().length > 0
+  )
+  const saveStatus = saveState?.status || (hasExistingAnswer ? 'saved' : 'idle')
+  const saveLabel = saveStatus === 'saving'
+    ? 'Đang lưu...'
+    : saveStatus === 'error'
+      ? 'Lỗi lưu'
+      : saveStatus === 'saved'
+        ? 'Đã lưu'
+        : 'Chưa lưu'
   return (
     <div className='assessment-runner-question-stack'>
       {resolvedStimulus ? (
@@ -33,8 +45,8 @@ export default function RunnerQuestion({ audioPlayerRef, attemptId, item, sectio
           </div>
           <div className='d-flex gap-2 flex-wrap align-items-center'>
             {item?.required ? <CBadge color='danger'>Bắt buộc</CBadge> : <CBadge color='secondary'>Tùy chọn</CBadge>}
-            <CBadge color={saveState?.status === 'saving' ? 'info' : saveState?.status === 'error' ? 'danger' : 'success'}>
-              {saveState?.status === 'saving' ? 'Đang lưu...' : saveState?.status === 'error' ? 'Lỗi lưu' : 'Đã lưu'}
+            <CBadge className='assessment-runner-save-badge' color={saveStatus === 'saving' ? 'info' : saveStatus === 'error' ? 'danger' : saveStatus === 'saved' ? 'success' : 'secondary'}>
+              {saveLabel}
             </CBadge>
           </div>
         </div>

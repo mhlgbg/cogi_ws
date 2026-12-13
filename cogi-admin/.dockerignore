@@ -1,0 +1,48 @@
+# VCS
+.git
+.gitignore
+
+# Local runtime and dependencies
+/node_modules
+/dist
+/build
+/.tmp
+/.strapi
+
+# Secrets and environment
+/deploy/backend.env
+/.env
+/.env.*
+!/.env.example
+*.pem
+*.key
+*.crt
+
+# Logs and debug outputs
+*.log
+/logs
+tmp-*.log
+tmp-*.txt
+test-output.txt
+strapi.log
+
+# Large data, backups, and generated artifacts
+/storage
+/public/uploads
+/exports
+/data
+*.sqlite
+*.sqlite3
+*.zip
+*.tar
+*.gz
+
+# Editor/system noise
+.vscode
+.idea
+.DS_Store
+Thumbs.db
+
+# Keep deployment files
+!docker/
+!deploy/

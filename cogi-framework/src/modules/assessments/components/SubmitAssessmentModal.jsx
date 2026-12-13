@@ -14,7 +14,7 @@ export default function SubmitAssessmentModal({ visible, mode = 'confirm', answe
           {missingRequired.length > 0 ? (
             <div className='d-grid gap-2'>
               {missingRequired.map((item) => (
-                <button key={`${item.assessmentQuestionId}-${item.questionCode}`} type='button' className='assessment-runner-option-card' onClick={() => onJumpToMissing?.(item)}>
+                <button key={String(item.assessmentQuestionId || item.assessmentQuestionDocumentId || item.questionCode || `${item.sectionCode}-${item.order}`)} type='button' className='assessment-runner-option-card' onClick={() => onJumpToMissing?.(item)}>
                   <span className='assessment-runner-option-marker'>{item.questionNumber || item.order}</span>
                   <span>{item.sectionTitle ? `${item.sectionTitle}: Câu ${item.questionNumber || item.order}` : `Câu ${item.questionNumber || item.order}`}</span>
                 </button>

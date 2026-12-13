@@ -11,7 +11,7 @@ import {
 } from '../services/session-candidate-management';
 import { distributeExams, inspectExamDistribution, verifyExamDistribution } from '../services/exam-distribution';
 import { finalizePreparedSession, inspectSessionFinalization } from '../services/exam-distribution';
-import { closeExam as closeExamSession, grantExamRetry, inspectOpenExam, inspectSessionMonitoring, openExam as openExamSession } from '../services/exam-distribution';
+import { closeExam as closeExamSession, executeSessionResultRescore, grantExamRetry, inspectOpenExam, inspectSessionAttemptReview, inspectSessionMonitoring, inspectSessionResultProcessing, inspectSessionResults, openExam as openExamSession, previewSessionResultRescore, publishSessionResults, regradeSessionPendingResults } from '../services/exam-distribution';
 import { enterLearnerExamSession, getLearnerExamSession, listLearnerExamSessions } from '../services/learner-exam-session';
 
 const ASSESSMENT_SESSION_UID = 'api::assessment-session.assessment-session';
@@ -285,6 +285,62 @@ export default factories.createCoreController(ASSESSMENT_SESSION_UID as any, () 
       return { data: await closeExamSession(ctx) };
     } catch (error: any) {
       return respondServiceError(ctx, error, 'Cannot close exam');
+    }
+  },
+
+  async results(ctx) {
+    try {
+      return { data: await inspectSessionResults(ctx) };
+    } catch (error: any) {
+      return respondServiceError(ctx, error, 'Cannot inspect session results');
+    }
+  },
+
+  async publishResults(ctx) {
+    try {
+      return { data: await publishSessionResults(ctx) };
+    } catch (error: any) {
+      return respondServiceError(ctx, error, 'Cannot publish session results');
+    }
+  },
+
+  async checkResultProcessing(ctx) {
+    try {
+      return { data: await inspectSessionResultProcessing(ctx) };
+    } catch (error: any) {
+      return respondServiceError(ctx, error, 'Cannot inspect result processing');
+    }
+  },
+
+  async regradePendingResults(ctx) {
+    try {
+      return { data: await regradeSessionPendingResults(ctx) };
+    } catch (error: any) {
+      return respondServiceError(ctx, error, 'Cannot regrade pending results');
+    }
+  },
+
+  async attemptReview(ctx) {
+    try {
+      return { data: await inspectSessionAttemptReview(ctx) };
+    } catch (error: any) {
+      return respondServiceError(ctx, error, 'Cannot inspect attempt review');
+    }
+  },
+
+  async previewResultRescore(ctx) {
+    try {
+      return { data: await previewSessionResultRescore(ctx) };
+    } catch (error: any) {
+      return respondServiceError(ctx, error, 'Cannot preview result rescore');
+    }
+  },
+
+  async executeResultRescore(ctx) {
+    try {
+      return { data: await executeSessionResultRescore(ctx) };
+    } catch (error: any) {
+      return respondServiceError(ctx, error, 'Cannot execute result rescore');
     }
   },
 }));

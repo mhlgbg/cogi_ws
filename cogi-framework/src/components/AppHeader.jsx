@@ -3,23 +3,25 @@ import { useAuth } from '../contexts/AuthContext'
 import { useFeature } from '../contexts/FeatureContext'
 import { useTenant } from '../contexts/TenantContext'
 
-function toInitials(input) {
-  const text = String(input || '').trim()
-  if (!text) return 'T'
-  const parts = text.split(/\s+/).slice(0, 2)
-  return parts.map((part) => part.charAt(0).toUpperCase()).join('') || 'T'
-}
-
 export default function AppHeader({ onToggleSidebar }) {
   const navigate = useNavigate()
   const auth = useAuth()
   const tenant = useTenant()
   const feature = useFeature()
 
-  const roleText = (feature?.roles || [])
-    .map((role) => role?.label || role?.name || role?.code)
-    .filter(Boolean)
-    .join(', ')
+  const roleText = feature?.status === 'loaded'
+    ? (feature?.roles || [])
+      .map((role) => role?.label || role?.name || role?.code)
+      .filter(Boolean)
+      .join(', ')
+    : ''
+  const roleStatusText = feature?.status === 'loading' || feature?.status === 'idle'
+    ? 'Đang tải vai trò...'
+    : feature?.status === 'error'
+      ? 'Không thể tải vai trò'
+      : feature?.status === 'unauthorized'
+        ? 'Đang xác minh phiên...'
+        : ''
 
   const tenantName = tenant?.currentTenant?.tenantShortName
     || tenant?.currentTenant?.tenantName
@@ -30,7 +32,6 @@ export default function AppHeader({ onToggleSidebar }) {
     ? `(${tenant.currentTenant.tenantCode})`
     : ''
 
-  const tenantLogoUrl = tenant?.currentTenant?.tenantLogoUrl || ''
   const userDisplayName = auth?.user?.fullName
     ? `${auth.user.fullName} (${auth?.user?.username || auth?.user?.email || 'Unknown user'})`
     : auth?.user?.username || auth?.user?.email || 'Unknown user'
@@ -65,7 +66,9 @@ export default function AppHeader({ onToggleSidebar }) {
           <div className="tenant-header-tenant">
             Đang ở không gian số của: {tenantName} {tenantCode}
           </div>
-          <div className="tenant-header-roles">(Các) Vai trò: {roleText || '-'}</div>
+          <div className="tenant-header-roles">
+            (Các) Vai trò: {roleStatusText || roleText || '-'}
+          </div>
         </div>
       </div>
 

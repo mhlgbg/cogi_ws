@@ -350,6 +350,90 @@ export default {
     },
     {
       method: 'GET',
+      path: '/assessment-sessions/:id/results',
+      handler: 'assessment-session.results',
+      config: {
+        auth: false,
+        policies: [{
+          name: 'global::has-tenant-permission',
+          config: { key: 'exam-campaign.manage' },
+        }],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/assessment-sessions/:id/results/publish',
+      handler: 'assessment-session.publishResults',
+      config: {
+        auth: false,
+        policies: [{
+          name: 'global::has-tenant-permission',
+          config: { key: 'exam-campaign.manage' },
+        }],
+      },
+    },
+    {
+      method: 'GET',
+      path: '/assessment-sessions/:id/results/processing-check',
+      handler: 'assessment-session.checkResultProcessing',
+      config: {
+        auth: false,
+        policies: [{
+          name: 'global::has-tenant-permission',
+          config: { key: 'exam-campaign.manage' },
+        }],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/assessment-sessions/:id/results/regrade-pending',
+      handler: 'assessment-session.regradePendingResults',
+      config: {
+        auth: false,
+        policies: [{
+          name: 'global::has-tenant-permission',
+          config: { key: 'exam-campaign.manage' },
+        }],
+      },
+    },
+    {
+      method: 'GET',
+      path: '/assessment-sessions/:id/results/attempts/:attemptId/review',
+      handler: 'assessment-session.attemptReview',
+      config: {
+        auth: false,
+        policies: [{
+          name: 'global::has-tenant-permission',
+          config: { key: 'exam-campaign.manage' },
+        }],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/assessment-sessions/:id/results/rescore-preview',
+      handler: 'assessment-session.previewResultRescore',
+      config: {
+        auth: false,
+        policies: [{
+          name: 'global::has-tenant-permission',
+          config: { key: 'exam-campaign.manage' },
+        }],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/assessment-sessions/:id/results/rescore',
+      handler: 'assessment-session.executeResultRescore',
+      config: {
+        auth: false,
+        policies: [{
+          name: 'global::has-tenant-permission',
+          config: { key: 'exam-campaign.manage' },
+        }],
+      },
+    },
+    {
+      method: 'GET',
       path: '/learner/exam-sessions',
       handler: 'assessment-session.listLearnerSessions',
       config: {

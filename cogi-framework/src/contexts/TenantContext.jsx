@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useState } from 'react'
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import api from '../api/axios'
 import { useAuth } from './AuthContext'
 import { resolveMediaUrl } from '../utils/mediaUrl'
@@ -38,16 +38,6 @@ function isPublicOrAuthPath(path) {
   }
 
   return normalizedPath === '/dang-ky-tuyen-sinh' || normalizedPath.startsWith('/dang-ky-tuyen-sinh/')
-}
-
-function resolveApiOrigin() {
-  const explicitBase = String(import.meta.env.VITE_API_BASE_URL || '').trim()
-  if (explicitBase) {
-    const normalized = explicitBase.replace(/\/+$/, '')
-    return normalized.endsWith('/api') ? normalized.slice(0, -4) : normalized
-  }
-
-  return 'http://localhost:1339'
 }
 
 function isLocalhostBrowser() {
@@ -253,9 +243,13 @@ export default function TenantContextProvider({ children }) {
   const [currentTenant, setCurrentTenant] = useState(() => readTenantFromStorage())
   const [resolvedTenant, setResolvedTenant] = useState(() => readTenantFromStorage())
   const [isResolvingTenant, setIsResolvingTenant] = useState(false)
+  const [tenantAccessError, setTenantAccessError] = useState('')
   const [isMainDomain, setIsMainDomain] = useState(() => readTenantFromStorage()?.isMainDomain ?? isBrowserOnMainDomain())
+  const tenantGeneration = useRef(0)
+  const tenantRequestRef = useRef({ key: '', generation: -1, promise: null })
 
   const selectTenant = (tenantContextItem) => {
+    tenantGeneration.current += 1
     const tenantHomeLinkSource = tenantContextItem?.tenantHomeLink || tenantContextItem?.settings?.tenantHomeLink || tenantContextItem?.homeLink || {}
     const tenantHomeLink = resolveTenantHomeLink({
       tenantHomeLink: tenantHomeLinkSource,
@@ -318,13 +312,15 @@ export default function TenantContextProvider({ children }) {
     localStorage.setItem('defaultProtectedRoute', nextTenant.defaultProtectedRoute)
     localStorage.setItem('isMainDomain', String(nextTenant.isMainDomain))
     localStorage.setItem('tenantRoles', JSON.stringify(nextTenant.roles))
+    localStorage.removeItem('featureContext')
 
     setCurrentTenant(nextTenant)
-    setResolvedTenant((previous) => mergeTenantState(nextTenant, previous))
+    setResolvedTenant(nextTenant)
     setIsMainDomain(nextTenant.isMainDomain)
   }
 
   const clearTenant = () => {
+    tenantGeneration.current += 1
     localStorage.removeItem('tenantCode')
     localStorage.removeItem('tenantName')
     localStorage.removeItem('tenantShortName')
@@ -347,14 +343,28 @@ export default function TenantContextProvider({ children }) {
     setIsMainDomain(isBrowserOnMainDomain())
   }
 
-  async function resolveTenantAccess(options = {}) {
-    setIsResolvingTenant(true)
+  function resolveTenantAccess(options = {}) {
+    const generation = tenantGeneration.current
+    const requestedTenantCode = String(options?.tenantCode || '').trim()
+    const knownTenantCode = String(requestedTenantCode || currentTenant?.tenantCode || resolvedTenant?.tenantCode || '').trim()
+    const requestKey = knownTenantCode.toLowerCase()
 
-    try {
-      const requestedTenantCode = String(options?.tenantCode || '').trim()
-      const knownTenantCode = String(requestedTenantCode || currentTenant?.tenantCode || resolvedTenant?.tenantCode || '').trim()
+    if (
+      tenantRequestRef.current.promise
+      && tenantRequestRef.current.generation === generation
+      && tenantRequestRef.current.key === requestKey
+    ) {
+      return tenantRequestRef.current.promise
+    }
+
+    setIsResolvingTenant(true)
+    setTenantAccessError('')
+
+    const requestPromise = (async () => {
+      try {
 
       if (!knownTenantCode && isLocalhostBrowser()) {
+        if (generation !== tenantGeneration.current) return null
         setResolvedTenant((previous) => previous || currentTenant || null)
         setIsMainDomain(isBrowserOnMainDomain())
         return null
@@ -369,6 +379,7 @@ export default function TenantContextProvider({ children }) {
         : undefined
 
       const response = await api.get('/tenant-context', requestConfig)
+      if (generation !== tenantGeneration.current) return null
       const resolved = normalizeTenantContextPayload(response?.data)
       if (!resolved.tenantCode) {
         setResolvedTenant((previous) => previous || null)
@@ -402,12 +413,36 @@ export default function TenantContextProvider({ children }) {
       })
 
       return resolved
-    } catch {
-      setResolvedTenant((previous) => previous || currentTenant || null)
-      return null
-    } finally {
-      setIsResolvingTenant(false)
-    }
+      } catch (error) {
+        if (generation !== tenantGeneration.current) return null
+        const statusCode = error?.response?.status
+        if (statusCode === 404) {
+          setTenantAccessError('tenant_not_found')
+          clearTenant()
+        } else if (statusCode === 403) {
+          setTenantAccessError('tenant_access_denied')
+        } else if (!error?.response) {
+          setTenantAccessError('network')
+        } else if (statusCode >= 500) {
+          setTenantAccessError('system')
+        }
+        setResolvedTenant((previous) => previous || currentTenant || null)
+        return null
+      } finally {
+        if (generation === tenantGeneration.current) {
+          setIsResolvingTenant(false)
+        }
+      }
+    })()
+
+    tenantRequestRef.current = { key: requestKey, generation, promise: requestPromise }
+    requestPromise.finally(() => {
+      if (tenantRequestRef.current.promise === requestPromise) {
+        tenantRequestRef.current = { key: '', generation: -1, promise: null }
+      }
+    })
+
+    return requestPromise
   }
 
   function resolvePublicRoutePath(options = {}) {
@@ -465,68 +500,27 @@ export default function TenantContextProvider({ children }) {
       if (!currentTenant?.tenantCode) {
         return
       }
+      if (auth?.status !== 'authenticated') {
+        return
+      }
+      const generation = tenantGeneration.current
 
       try {
-        setIsResolvingTenant(true)
-        const response = await api.get('/tenant-context', {
-          headers: currentTenant?.tenantCode
-            ? {
-              'x-tenant-code': currentTenant.tenantCode,
-            }
-            : undefined,
-        })
+        await resolveTenantAccess({ tenantCode: currentTenant.tenantCode })
         if (cancelled) return
-
-        const resolved = normalizeTenantContextPayload(response?.data)
-        if (!resolved.tenantCode) {
-          return
+        if (generation !== tenantGeneration.current) return
+      } catch (error) {
+        if (error?.response?.status === 404) {
+          setTenantAccessError('tenant_not_found')
+          clearTenant()
+        } else if (error?.response?.status === 403) {
+          setTenantAccessError('tenant_access_denied')
+        } else if (!error?.response) {
+          setTenantAccessError('network')
+        } else if (error?.response?.status >= 500) {
+          setTenantAccessError('system')
         }
-
-        setIsMainDomain(isBrowserOnMainDomain())
-
-        const nextResolvedTenant = mergeTenantState(currentTenant || resolvedTenant, resolved)
-        persistTenantTitleSettings(nextResolvedTenant)
-        setResolvedTenant(nextResolvedTenant)
-
-        setCurrentTenant((previous) => {
-          if (!previous) return previous
-          if (String(previous.tenantCode || '').trim().toLowerCase() !== resolved.tenantCode.toLowerCase()) {
-            return previous
-          }
-
-          const nextTenant = {
-            ...previous,
-            tenantName: resolved.tenantName || previous.tenantName,
-            tenantLogoUrl: resolved.tenantLogoUrl || previous.tenantLogoUrl,
-            tenantFaviconUrl: resolved.tenantFaviconUrl || previous.tenantFaviconUrl || '',
-            tenantChatAvatarUrl: resolved.tenantChatAvatarUrl || previous.tenantChatAvatarUrl,
-            tenantHomeLink: resolved.tenantHomeLink || previous.tenantHomeLink || null,
-            siteTitle: resolved.siteTitle || previous.siteTitle || '',
-            titleSuffix: resolved.titleSuffix || previous.titleSuffix || '',
-            settings: {
-              siteTitle: resolved.siteTitle || previous.siteTitle || '',
-              titleSuffix: resolved.titleSuffix || previous.titleSuffix || '',
-              tenantHomeLink: resolved.tenantHomeLink || previous.tenantHomeLink || null,
-            },
-            defaultPublicRoute: resolved.defaultPublicRoute || previous.defaultPublicRoute,
-            defaultProtectedRoute: resolved.defaultProtectedRoute || previous.defaultProtectedRoute,
-          }
-
-          localStorage.setItem('tenantName', nextTenant.tenantName)
-          localStorage.setItem('tenantLogoUrl', nextTenant.tenantLogoUrl)
-          localStorage.setItem('tenantFaviconUrl', nextTenant.tenantFaviconUrl)
-          localStorage.setItem('tenantChatAvatarUrl', nextTenant.tenantChatAvatarUrl)
-          localStorage.setItem('tenantHomeLink', JSON.stringify(nextTenant.tenantHomeLink || null))
-          localStorage.setItem('tenantSiteTitle', nextTenant.siteTitle)
-          localStorage.setItem('tenantTitleSuffix', nextTenant.titleSuffix)
-          localStorage.setItem('defaultPublicRoute', nextTenant.defaultPublicRoute)
-          localStorage.setItem('defaultProtectedRoute', nextTenant.defaultProtectedRoute)
-          localStorage.setItem('isMainDomain', String(nextTenant.isMainDomain))
-
-          return nextTenant
-        })
-      } catch {
-        // Keep existing selected tenant state if tenant-context hydration fails.
+        // Keep existing selected tenant state for network and system failures.
       } finally {
         if (!cancelled) {
           setIsResolvingTenant(false)
@@ -539,7 +533,7 @@ export default function TenantContextProvider({ children }) {
     return () => {
       cancelled = true
     }
-  }, [currentTenant?.tenantCode])
+  }, [auth?.status, currentTenant?.tenantCode])
 
   const value = useMemo(
     () => ({
@@ -548,6 +542,7 @@ export default function TenantContextProvider({ children }) {
       hasTenant: Boolean(currentTenant?.tenantCode),
       hasResolvedTenant: Boolean(resolvedTenant?.tenantCode || currentTenant?.tenantCode),
       isResolvingTenant,
+      tenantAccessError,
       isMainDomain,
       resolveTenantAccess,
       resolvePublicRoutePath,
@@ -555,7 +550,7 @@ export default function TenantContextProvider({ children }) {
       selectTenant,
       clearTenant,
     }),
-    [currentTenant, resolvedTenant, isResolvingTenant, isMainDomain],
+    [currentTenant, resolvedTenant, isResolvingTenant, isMainDomain, tenantAccessError],
   )
 
   return <TenantContext.Provider value={value}>{children}</TenantContext.Provider>

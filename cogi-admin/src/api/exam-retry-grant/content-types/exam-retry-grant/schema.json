@@ -46,6 +46,15 @@
       "required": true,
       "minLength": 3
     },
+    "reasonCode": {
+      "type": "enumeration",
+      "enum": ["technical_issue", "makeup", "improvement", "admin_decision", "other"],
+      "required": true,
+      "default": "other"
+    },
+    "note": {
+      "type": "text"
+    },
     "status": {
       "type": "enumeration",
       "enum": ["pending", "used", "revoked", "expired"],
@@ -68,6 +77,19 @@
     },
     "usedAt": {
       "type": "datetime"
+    },
+    "previousAttemptStatus": {
+      "type": "string"
+    },
+    "previousScore": {
+      "type": "decimal"
+    },
+    "previousMaxScore": {
+      "type": "decimal"
+    },
+    "previousPublishedResultVisible": {
+      "type": "boolean",
+      "default": false
     },
     "usedAttempt": {
       "type": "relation",

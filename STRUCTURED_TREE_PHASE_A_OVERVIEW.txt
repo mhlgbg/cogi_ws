@@ -1,0 +1,373 @@
+﻿╔══════════════════════════════════════════════════════════════════════════════╗
+║                   STRUCTURED TREE MANAGER – PHASE A COMPLETE                ║
+║                    Technical Design & Analysis Report                       ║
+╚══════════════════════════════════════════════════════════════════════════════╝
+
+PROJECT OVERVIEW
+────────────────────────────────────────────────────────────────────────────────
+Product:     COGI Platform – Structured Tree Manager
+Purpose:     Generic hierarchical content management system
+Target Use:  Curriculum structures, course outlines, assessment frameworks
+Status:      ✓ PHASE A COMPLETE – Ready for Phase B approval
+
+DELIVERABLES (5 COMPREHENSIVE DOCUMENTS)
+────────────────────────────────────────────────────────────────────────────────
+
+1. 📋 STRUCTURED_TREE_DESIGN_PHASE_A.md
+   └─ Main technical specification
+   └─ Content: Architecture, 5 content-types, API endpoints, safeguards
+   └─ Size: 7.7 KB | Status: ✓ Complete
+
+2. 📊 STRUCTURED_TREE_DATA_MODEL.md  
+   └─ Database design with ERD
+   └─ Content: Entity relationships, constraints, indexes, multi-tenancy
+   └─ Size: 8.6 KB | Status: ✓ Complete
+
+3. 📝 STRUCTURED_TREE_JSON_IMPORT_SPEC.md
+   └─ Import contract specification
+   └─ Content: Schema v1.0, operations, validation, error handling
+   └─ Size: 10.5 KB | Status: ✓ Complete
+
+4. 🧪 STRUCTURED_TREE_TESTING_STRATEGY.md
+   └─ Quality assurance & risk management
+   └─ Content: Risk matrix, test scenarios, security, benchmarks
+   └─ Size: 15.8 KB | Status: ✓ Complete
+
+5. 📌 STRUCTURED_TREE_PHASE_A_SUMMARY.md
+   └─ Executive summary & next steps
+   └─ Content: Key decisions, timeline, success criteria, approvals
+   └─ Size: 9.2 KB | Status: ✓ Complete
+
+TOTAL DOCUMENTATION: 51.8 KB of technical specification
+
+KEY DESIGN DECISIONS
+────────────────────────────────────────────────────────────────────────────────
+
+Database Schema (New Content-Types)
+├─ structured-tree           (collection-type)
+│  ├─ treeCode (string, unique, immutable)
+│  ├─ name, description, status
+│  └─ Optional read-only reference to curriculum-source-document
+│
+├─ structured-node-type      (collection-type)
+│  ├─ typeCode (unique) – e.g., section, domain, requirement, criterion
+│  ├─ allowsChildren, allowedChildTypes (JSON array)
+│  ├─ requiresBody, isAssessable
+│  └─ sortOrder, status
+│
+├─ structured-node           (collection-type)
+│  ├─ tree (FK), keyCode (immutable)
+│  ├─ nodeType (FK), parent (self-relation, optional)
+│  ├─ title, body (richtext), sortOrder
+│  ├─ sourcePageStart/End, sourceExcerpt
+│  ├─ metadata (json, optional)
+│  └─ **UNIQUE**: Composite (tree.id, keyCode)
+│
+├─ structured-import-batch  (collection-type)
+│  ├─ batchCode (unique), tree (FK)
+│  ├─ fileName, schemaVersion
+│  ├─ status (preview|confirmed|completed|failed)
+│  ├─ statsNew, statsUpdate, statsUnchanged, statsConflict
+│  ├─ executedBy (user FK), startedAt, completedAt
+│  └─ fileHash (for idempotency)
+│
+└─ structured-import-item-log (optional, Phase 2)
+   ├─ batch (FK), node (FK)
+   ├─ operation (create|update|unchanged)
+   ├─ newValues (json), errorMessage
+   └─ Detailed per-node audit trail
+
+Import Workflow (Proven Pattern from Curriculum)
+├─ Preview Phase
+│  ├─ JSON schema validation
+│  ├─ Parent resolution & cycle detection
+│  ├─ Type compatibility checks
+│  ├─ Conflict identification
+│  ├─ Store in global cache
+│  └─ Return summary + conflicts
+│
+└─ Confirm Phase
+   ├─ Revalidate all data
+   ├─ Detect changes since preview
+   ├─ Execute in single database transaction
+   ├─ Order nodes by dependency
+   ├─ Atomic commit or rollback
+   └─ Record results in import-batch
+
+Unique Key Strategy
+├─ Composite unique constraint: (structured_trees.id, keyCode)
+├─ Idempotency via SHA256 hash of node JSON
+├─ Three outcomes on upsert: new | update | unchanged
+├─ No cross-tree node creation
+└─ Prevents duplicates even with concurrent imports
+
+JSON Schema Version 1.0
+├─ schemaVersion: "1.0" (required)
+├─ treeCode: Target tree identifier
+├─ nodes: Array with create|upsert|patch operations
+│
+├─ Per-node fields:
+│  ├─ keyCode (required, immutable)
+│  ├─ parentKeyCode (optional, resolved from DB or file)
+│  ├─ nodeType (required, validated)
+│  ├─ operation (required, mode of insertion)
+│  ├─ title, body, sortOrder, sourcePageStart/End, sourceExcerpt
+│  └─ metadata (optional)
+│
+└─ Update rules:
+   ├─ Only specified fields are updated
+   ├─ Unspecified fields preserved (no null overwrites)
+   ├─ keyCode, tree, nodeType immutable (no changes)
+   ├─ Parent link not auto-changed
+   └─ Unchanged fields → action = unchanged
+
+Authorization & Security
+├─ All endpoints: auth: false, middlewares: ['global::is-platform-admin']
+├─ Feature keys: structured-tree.manage, structured-node-type.manage, etc.
+├─ Input validation: 10 MB file limit, 50K nodes max
+├─ Transaction isolation: READ_COMMITTED or SERIALIZABLE
+├─ SQL injection protection: Parameterized queries
+├─ Audit trail: executedBy tracks who performed import
+└─ No cross-tree data access
+
+CURRICULUM V1 PROTECTION
+────────────────────────────────────────────────────────────────────────────────
+
+Safeguards
+├─ ✓ Zero code changes to curriculum-* content-types
+├─ ✓ No modifications to curriculum schema or API
+├─ ✓ Separate migrations (never reuse curriculum migrations)
+├─ ✓ Completely independent import service
+├─ ✓ No shared database tables or foreign keys
+├─ ✓ No cascading effects on curriculum data
+└─ ✓ Rollback plan if issues discovered
+
+Regression Testing
+├─ Source Document management (CRUD, queries)
+├─ Section hierarchy (parent/child relations)
+├─ Import batch workflow (preview→confirmed)
+├─ Import mapping idempotency
+├─ Import service integration
+└─ Data integrity (no orphaned records)
+
+Validation Checklist (Pre-Deployment)
+├─ Curriculum tables unchanged
+├─ Import service still functional
+├─ No migration conflicts
+├─ Schema constraints verified
+├─ Backups created
+└─ Rollback procedure tested
+
+REUSABLE COMPONENTS FROM CURRICULUM
+────────────────────────────────────────────────────────────────────────────────
+
+Backend Patterns
+├─ Import service pattern (preview/confirm separation)
+├─ Global in-memory preview cache (globalThis)
+├─ Cycle detection algorithm
+├─ Parent resolution with dependency ordering
+├─ Batch audit trail pattern
+├─ Transaction management in confirm phase
+└─ Input normalization utilities (textValue, normalizeKey, etc.)
+
+Frontend Components
+├─ Two-phase import UI (file upload → preview → confirm → results)
+├─ Summary cards showing stats
+├─ Table display with action badges
+├─ Tree navigation with expand/collapse
+├─ Tab-based organization
+└─ Error display and conflict handling
+
+Utilities to Extract
+├─ textValue(input): Trim and normalize strings
+├─ normalizeKey(value): Collapse whitespace, normalize
+├─ parsePositiveInt(value): Safe integer parsing
+├─ computeHash(value): SHA256 for idempotency
+└─ is-platform-admin middleware: Authorization
+
+API ENDPOINTS (PROPOSED)
+────────────────────────────────────────────────────────────────────────────────
+
+Tree Management
+  POST   /api/platform/structured-trees               Create tree
+  GET    /api/platform/structured-trees               List trees (paginated)
+  GET    /api/platform/structured-trees/:id           Get tree detail
+  PUT    /api/platform/structured-trees/:id           Update tree
+  DELETE /api/platform/structured-trees/:id           Archive tree (soft delete)
+
+Node Type Management
+  GET    /api/platform/structured-node-types          List all types
+  POST   /api/platform/structured-node-types          Create type
+  PUT    /api/platform/structured-node-types/:id      Update type
+
+Node Operations
+  GET    /api/platform/structured-trees/:treeId/nodes                  List nodes
+  POST   /api/platform/structured-trees/:treeId/nodes                  Create node
+  GET    /api/platform/structured-trees/:treeId/nodes/assessable       Query assessable types
+  PUT    /api/platform/structured-trees/:treeId/nodes/:nodeId          Update node
+  GET    /api/platform/structured-trees/:treeId/nodes/:nodeId/children Get children
+
+Import Workflow
+  POST   /api/platform/structured-import/preview      Preview import
+  POST   /api/platform/structured-import/confirm      Confirm import
+  GET    /api/platform/structured-import/batches      List batch history
+  GET    /api/platform/structured-import/batches/:id  Batch detail
+
+All endpoints require is-platform-admin middleware.
+
+RISK ASSESSMENT
+────────────────────────────────────────────────────────────────────────────────
+
+Critical Risks (Mitigated)
+├─ R1: Breaking Curriculum V1
+│  └─ Mitigation: Zero code changes, separate migrations, regression tests
+│
+├─ R2: Import race condition duplicates
+│  └─ Mitigation: Unique constraint + transaction + idempotency
+│
+├─ R3: Cycle detection failure
+│  └─ Mitigation: Proven algorithm, unit tests, depth limit
+│
+└─ R4: Data inconsistency (preview vs confirm)
+   └─ Mitigation: Revalidation + change detection in confirm
+
+High Risks (Mitigated)
+├─ R5: Permission bypass
+│  └─ Mitigation: is-platform-admin middleware on all endpoints
+│
+└─ R6: Large file processing hangs
+   └─ Mitigation: 10 MB limit, 50K nodes max, 5/10 min timeouts
+
+Medium Risks (Addressed)
+├─ R7: Memory leak in preview cache
+│  └─ Mitigation: Cache cleanup after confirm or 24h TTL
+│
+├─ R8: Slow tree query (large trees)
+│  └─ Mitigation: Pagination, lazy-load, indexes
+│
+└─ R9: Invalid node type configuration
+   └─ Mitigation: Validation UI, type check, admin review
+
+Low Risks (Monitored)
+├─ R10: Unexpected field updates
+│  └─ Mitigation: Clear rules, field-level testing
+│
+└─ R11: Schema evolution breaking imports
+   └─ Mitigation: Schema versioning, multi-version support
+
+IMPLEMENTATION TIMELINE (PHASE B)
+────────────────────────────────────────────────────────────────────────────────
+
+Step 1: Backend Schema & Services (2-3 days)
+  ├─ Create 4 content-types with Strapi schema
+  ├─ Add composite unique indexes
+  ├─ Implement structured-import service
+  │  ├─ Preview: validation + cycle detection
+  │  └─ Confirm: transaction + dependency resolution
+  ├─ Parent resolution algorithm
+  ├─ Transaction handling
+  └─ Unit tests (>80% coverage)
+
+Step 2: API Routes & Controllers (1-2 days)
+  ├─ CRUD routes: tree, node-type, node
+  ├─ Import routes: preview, confirm, batches
+  ├─ Authorization middleware check
+  ├─ Error handling & validation
+  └─ Request/response schemas
+
+Step 3: Frontend Pages & Components (2-3 days)
+  ├─ Tree list page (with create, search, filter)
+  ├─ Tree detail page (view structure, export)
+  ├─ Node type management page
+  ├─ Node tree view (hierarchy with expand/collapse)
+  ├─ Import wizard (4-step: select file, preview, confirm, results)
+  └─ Component reuse from learning module
+
+Step 4: Integration & Testing (1-2 days)
+  ├─ End-to-end tests (Math Grade 6 sample data)
+  ├─ Curriculum V1 regression tests
+  ├─ Security tests (auth, input validation, SQL injection)
+  ├─ Performance tests (query times, import times)
+  └─ Load testing (concurrent imports, large trees)
+
+Step 5: Documentation & Deployment (1 day)
+  ├─ API documentation (OpenAPI/Swagger)
+  ├─ Sample JSON import files
+  ├─ User guide (features, limitations)
+  ├─ Deployment runbook
+  ├─ Rollback procedure
+  └─ Post-deployment checklist
+
+**Total Timeline**: 7-10 days estimate
+
+SUCCESS CRITERIA FOR PHASE A ✓
+────────────────────────────────────────────────────────────────────────────────
+
+✓ Comprehensive technical specification complete
+✓ Data model designed with ERD and relationships
+✓ JSON import schema v1.0 defined with examples
+✓ API endpoints specified with auth/validation
+✓ Curriculum V1 safeguards thoroughly documented
+✓ Reusable components and utilities identified
+✓ Complete risk assessment with mitigation strategies
+✓ Testing strategy with specific test scenarios
+✓ Implementation roadmap with realistic timeline
+✓ Frontend architecture sketched
+✓ Authorization pattern aligned with platform
+
+APPROVAL CHECKLIST (NEXT STEPS)
+────────────────────────────────────────────────────────────────────────────────
+
+Before proceeding to Phase B, obtain approvals on:
+
+1. ☐ Technical Architecture
+   └─ Review content-type schema, relationships, constraints
+   └─ Approve naming conventions and patterns
+   └─ Confirm reuse of curriculum patterns is acceptable
+
+2. ☐ API Design
+   └─ Verify endpoint naming and structure
+   └─ Review request/response schemas
+   └─ Confirm authorization approach
+
+3. ☐ JSON Import Specification
+   └─ Verify schema v1.0 meets requirements
+   └─ Confirm operations (create|upsert|patch) are sufficient
+   └─ Review update rules and idempotency strategy
+
+4. ☐ Curriculum V1 Protection
+   └─ Confirm separation strategy is adequate
+   └─ Review regression test scope
+   └─ Approve rollback procedure
+
+5. ☐ Timeline & Resources
+   └─ Is 7-10 day timeline acceptable?
+   └─ Are resources available for Phase B?
+   └─ Should testing be in parallel with development?
+
+6. ☐ Scope Questions
+   └─ Is structured-import-item-log (optional) needed now or Phase 2?
+   └─ Do we need multi-tenant isolation (tenant field)?
+   └─ Should we implement incremental migration strategy?
+
+CONTACT & FEEDBACK
+────────────────────────────────────────────────────────────────────────────────
+
+Phase A documents location: E:\\Codes\\cogi_ws\\
+
+Questions or changes?
+  → Review specific document section
+  → Update requirements and re-approve
+  → Modifications before Phase B start are quick
+
+Ready to proceed to Phase B?
+  → Confirm all approvals above
+  → Issue Phase B go-ahead
+  → Begin implementation step 1
+
+════════════════════════════════════════════════════════════════════════════════
+
+PHASE A STATUS: ✓ COMPLETE & READY FOR REVIEW
+
+Generated: 2026-11-06 14:51:56
+All documents in: E:\\Codes\\cogi_ws\\STRUCTURED_TREE_*.md

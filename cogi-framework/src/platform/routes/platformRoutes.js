@@ -83,6 +83,19 @@ export const platformNavGroups = [
 export function PlatformAccessGuard({ children }) {
   const auth = useAuth()
 
+  if (auth?.isChecking || auth?.status === 'checking') {
+    return createElement('div', null, 'Đang xác minh phiên đăng nhập...')
+  }
+
+  if (auth?.status === 'error') {
+    return createElement(
+      'div',
+      null,
+      createElement('p', null, 'Không thể xác minh phiên đăng nhập do lỗi kết nối hoặc hệ thống.'),
+      createElement('button', { type: 'button', onClick: () => auth?.retryVerification?.() }, 'Thử lại'),
+    )
+  }
+
   if (auth?.user?.isPlatformAdmin !== true) {
     return createElement(Forbidden)
   }

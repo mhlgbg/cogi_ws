@@ -36,6 +36,7 @@ function emptyForm() {
     questionLayoutContent: '',
     questionLayoutContentType: 'html',
     audioPlayLimit: '',
+    shuffleQuestions: false,
     order: '0',
     skill: '',
   }
@@ -54,6 +55,7 @@ function normalizeForm(section) {
     questionLayoutContent: section?.questionLayoutContent || '',
     questionLayoutContentType: section?.questionLayoutContentType || 'html',
     audioPlayLimit: section?.audioPlayLimit === null || section?.audioPlayLimit === undefined ? '' : String(section.audioPlayLimit),
+    shuffleQuestions: section?.shuffleQuestions === true,
     order: String(section?.order ?? 0),
     skill: getEntityId(section?.skill),
   }
@@ -130,6 +132,7 @@ export default function AssessmentSectionEditorModal({ visible, saving, section,
         questionLayoutContent: form.questionDisplayMode === 'inline_fill' ? String(form.questionLayoutContent || '').trim() || null : null,
         questionLayoutContentType: 'html',
         audioPlayLimit: form.audioPlayLimit === '' ? null : Number(form.audioPlayLimit),
+        shuffleQuestions: form.shuffleQuestions === true,
         order: Number(form.order || 0),
         skill: form.skill || null,
       })
@@ -249,6 +252,22 @@ export default function AssessmentSectionEditorModal({ visible, saving, section,
               <CRow className='g-3'>
                 <CCol md={4}><CFormLabel>Số lần nghe</CFormLabel><CFormInput type='number' min={1} value={form.audioPlayLimit} onChange={(event) => setForm((prev) => ({ ...prev, audioPlayLimit: event.target.value }))} placeholder='Để trống = theo câu hỏi' /></CCol>
                 <CCol md={8} className='d-flex align-items-end'><div className='small text-body-secondary'>Áp dụng cho audio dùng chung của phần. Nếu để trống, runner tiếp tục dùng cấu hình nghe ở từng câu như hiện tại.</div></CCol>
+                <CCol xs={12}>
+                  <CFormCheck
+                    id='section-shuffle-questions'
+                    type='checkbox'
+                    label='Xáo trộn thứ tự câu hỏi khi thi'
+                    checked={form.shuffleQuestions}
+                    disabled={saving || form.questionDisplayMode === 'inline_fill'}
+                    onChange={(event) => setForm((prev) => ({ ...prev, shuffleQuestions: event.target.checked }))}
+                  />
+                  <div className='small text-body-secondary mt-1'>
+                    Khi bật, mỗi lượt thi có thể hiển thị các câu hỏi của phần thi này theo một thứ tự ngẫu nhiên khác nhau. Thứ tự được giữ cố định trong suốt lượt thi.
+                  </div>
+                  <div className='small text-warning mt-1'>
+                    Không nên bật đối với các phần thi có câu hỏi phụ thuộc vào thứ tự hoặc kết quả của câu hỏi trước.
+                  </div>
+                </CCol>
                 <CCol xs={12}>
                   <CFormLabel className='d-block'>Hiển thị câu hỏi</CFormLabel>
                   <div className='d-flex gap-4 flex-wrap'>

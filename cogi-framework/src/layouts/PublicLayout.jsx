@@ -18,6 +18,7 @@ import PublicChatWidget from '../components/public/PublicChatWidget.jsx'
 import { getTenantConfigByKey } from '../modules/content-management/services/tenantConfigService'
 import { buildTenantUrl } from '../utils/tenantRouting'
 import useTenantPageTitle from '../utils/useTenantPageTitle'
+import { normalizeInternalRedirect } from '../utils/internalRedirect'
 import './public-layout.css'
 
 const defaultMenu = [
@@ -275,8 +276,8 @@ export default function PublicLayout({ children }) {
 
   const loginPath = useMemo(() => {
     const nextPath = buildTenantUrl('/login', { tenantCode, isMainDomain }) || '/login'
-    const redirectPath = `${location.pathname}${location.search || ''}`
-    if (!redirectPath || !redirectPath.startsWith('/')) return nextPath
+    const redirectPath = normalizeInternalRedirect(`${location.pathname}${location.search || ''}${location.hash || ''}`)
+    if (!redirectPath) return nextPath
     if (redirectPath === '/login' || redirectPath === '/forgot-password' || redirectPath === '/reset-password' || redirectPath === '/activate' || redirectPath === '/set-password') {
       return nextPath
     }
@@ -284,7 +285,7 @@ export default function PublicLayout({ children }) {
     const nextUrl = new URL(nextPath, 'http://localhost')
     nextUrl.searchParams.set('redirect', redirectPath)
     return `${nextUrl.pathname}${nextUrl.search}`
-  }, [location.pathname, location.search, isMainDomain, tenantCode])
+  }, [location.pathname, location.search, location.hash, isMainDomain, tenantCode])
 
   const accountUserName = useMemo(() => {
     const fullName = String(auth?.user?.fullName || '').trim()

@@ -25,6 +25,7 @@ function formatDate(value) {
 function statusBadge(row, now = Date.now()) {
   if (row?.participationStatus === 'in_progress') return <CBadge color='warning'>Đang làm bài</CBadge>
   if (row?.participationStatus === 'submitted') return <CBadge color='success'>Đã nộp</CBadge>
+  if (row?.participationStatus === 'retry_granted') return <CBadge color='info'>Được phép thi lại</CBadge>
   if (row?.participationStatus === 'expired') return <CBadge color='danger'>Hết thời gian</CBadge>
   if (row?.examMode === 'official' && row?.examAccessStatus === 'closed') return <CBadge color='dark'>Đã đóng thi</CBadge>
   if (row?.examMode === 'official' && row?.examAccessStatus === 'not_open') return <CBadge color='secondary'>Chờ cán bộ mở phiên</CBadge>
@@ -115,6 +116,7 @@ export default function LearnerExamSessionsPage() {
                 <div className='mb-3'>{row.examMode === 'practice' ? 'Thi thử (Practice)' : 'Thi chính thức'}</div>
                 {row.status === 'draft' ? <CAlert color='secondary' className='py-2'>Phiên đang chuẩn bị và chưa mở thi.</CAlert> : null}
                 {row.examMode === 'official' && row.examAccessStatus === 'not_open' ? <CAlert color='secondary' className='py-2'>Phiên chính thức đã chốt, đang chờ cán bộ coi thi mở phiên.</CAlert> : null}
+                {row.participationStatus === 'retry_granted' ? <CAlert color='info' className='py-2'>Cán bộ coi thi đã cấp cho bạn một lượt thi mới.</CAlert> : null}
                 <CButton
                   color='primary'
                   disabled={
@@ -122,7 +124,7 @@ export default function LearnerExamSessionsPage() {
                     || (row.status !== 'ready' && row.examMode !== 'practice')
                     || (row.examMode === 'official' && row.examAccessStatus !== 'open')
                     || row.participationStatus === 'submitted'
-                    || row.participationStatus === 'expired'
+                    || (row.participationStatus === 'expired' && !row.retryGrantPending)
                     || (row.startAt && now < new Date(row.startAt).getTime())
                     || (row.endAt && now >= new Date(row.endAt).getTime())
                   }
@@ -132,6 +134,8 @@ export default function LearnerExamSessionsPage() {
                     ? 'Đang vào...'
                     : row.participationStatus === 'in_progress'
                       ? 'Tiếp tục làm bài'
+                      : row.participationStatus === 'retry_granted'
+                      ? 'Vào thi lại'
                       : row.examMode === 'official' && row.examAccessStatus !== 'open'
                         ? 'Chờ mở thi'
                         : row.status === 'draft'

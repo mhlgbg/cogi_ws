@@ -13,6 +13,7 @@ const ASSESSMENT_RESULT_UID = 'api::assessment-result.assessment-result';
 const ASSESSMENT_SPEAKING_REVIEW_UID = 'api::assessment-speaking-review.assessment-speaking-review';
 const ASSESSMENT_PLACEMENT_CONFIRMATION_UID = 'api::assessment-placement-confirmation.assessment-placement-confirmation';
 const ASSIGNMENT_TASK_UID = 'api::assignment-task.assignment-task';
+const SESSION_UID = 'api::assessment-session.assessment-session';
 const FILE_ASSET_UID = 'api::file-asset.file-asset';
 const QUESTION_UID = 'api::question.question';
 const LEARNER_UID = 'api::learner.learner';
@@ -127,6 +128,17 @@ function parseAssignmentTaskSourceRef(sourceRef: unknown) {
   return {
     taskId: Number(match[1]),
     learnerId: Number(match[2]),
+  };
+}
+
+function parseExamSessionSourceRef(sourceRef: unknown) {
+  const text = toText(sourceRef);
+  const match = /^exam-session:(\d+):(\d+):candidate:(\d+)(?::attempt:[^:]+:.+)?$/i.exec(text);
+  if (!match) return null;
+  return {
+    tenantId: Number(match[1]),
+    sessionId: Number(match[2]),
+    candidateId: Number(match[3]),
   };
 }
 
@@ -565,6 +577,7 @@ export function buildAttemptSnapshots(versionDetail: any) {
       questionDisplayMode: normalizeQuestionDisplayMode(section?.questionDisplayMode),
       questionLayoutContent: section?.questionLayoutContent || '',
       questionLayoutContentType: normalizeQuestionLayoutContentType(section?.questionLayoutContentType),
+      shuffleQuestions: section?.shuffleQuestions === true,
       audioPlayLimit: section?.audioPlayLimit ?? null,
       listenLimit: section?.audioPlayLimit ?? null,
       order: Number(section?.order || 0),
@@ -651,6 +664,53 @@ export function buildAttemptSnapshots(versionDetail: any) {
   };
 }
 
+function fisherYatesShuffle<T>(items: T[], randomSource: () => number = Math.random): T[] {
+  const shuffled = [...items];
+  for (let index = shuffled.length - 1; index > 0; index -= 1) {
+    let randomIndex = Math.floor(randomSource() * (index + 1));
+    if (!Number.isFinite(randomIndex)) randomIndex = 0;
+    randomIndex = Math.max(0, Math.min(index, randomIndex));
+    [shuffled[index], shuffled[randomIndex]] = [shuffled[randomIndex], shuffled[index]];
+  }
+  return shuffled;
+}
+
+export function buildAttemptDefinitionSnapshot(
+  definitionSnapshot: any,
+  randomSource: () => number = Math.random,
+) {
+  if (!definitionSnapshot || typeof definitionSnapshot !== 'object') return definitionSnapshot;
+  if (!Array.isArray(definitionSnapshot.sections)) return definitionSnapshot;
+
+  const questionOrderBySection: Record<string, string[]> = {};
+  const sections = definitionSnapshot.sections.map((section: any) => {
+    const questions = Array.isArray(section?.questions) ? [...section.questions] : [];
+    if (section?.shuffleQuestions !== true || section?.questionDisplayMode === 'inline_fill') {
+      return { ...section, questions };
+    }
+
+    const shuffledQuestions = fisherYatesShuffle(questions, randomSource);
+    const sectionKey = String(
+      section?.documentId
+      || section?.id
+      || section?.code
+      || '',
+    );
+    if (sectionKey) {
+      questionOrderBySection[sectionKey] = shuffledQuestions.map((item: any) =>
+        String(item?.assessmentQuestionDocumentId || item?.assessmentQuestionId || item?.documentId || item?.id || ''),
+      ).filter(Boolean);
+    }
+    return { ...section, questions: shuffledQuestions };
+  });
+
+  return {
+    ...definitionSnapshot,
+    sections,
+    attemptQuestionOrder: questionOrderBySection,
+  };
+}
+
 function flattenAttemptQuestions(definitionSnapshot: any) {
   const sections = Array.isArray(definitionSnapshot?.sections) ? definitionSnapshot.sections : [];
   const rows: any[] = [];
@@ -659,6 +719,8 @@ function flattenAttemptQuestions(definitionSnapshot: any) {
     for (const item of questions) {
       rows.push({
         ...item,
+        assessmentQuestionId: item?.assessmentQuestionId || item?.id || item?.assessmentQuestionDocumentId || item?.documentId || null,
+        assessmentQuestionDocumentId: item?.assessmentQuestionDocumentId || item?.documentId || null,
         sectionCode: section?.code || '',
         sectionTitle: section?.title || '',
         sectionOrder: Number(section?.order || 0),
@@ -676,6 +738,16 @@ function findAttemptQuestionSnapshot(definitionSnapshot: any, assessmentQuestion
   const target = String(assessmentQuestionRef || '').trim();
   if (!target) return null;
   return flattenAttemptQuestions(definitionSnapshot).find((item) => String(item?.assessmentQuestionId || '') === target || String(item?.assessmentQuestionDocumentId || '') === target) || null;
+}
+
+function resolveSnapshotQuestionRef(snapshotQuestion: any) {
+  return (
+    snapshotQuestion?.questionId
+    || snapshotQuestion?.questionDocumentId
+    || snapshotQuestion?.question?.id
+    || snapshotQuestion?.question?.documentId
+    || null
+  );
 }
 
 async function resolveSnapshotAudioFileAsset(snapshotAudioAsset: any, tenantId: number | string) {
@@ -963,10 +1035,15 @@ async function finalizeAttemptSubmission(attempt: any, tenantId: number | string
   if (status === 'cancelled') throw new AssessmentRuntimeError(409, 'ATTEMPT_CANCELLED')
 
   const answers: Array<ReturnType<typeof mapAnswer>> = (attempt?.answers || []).map(mapAnswer)
-  const answerMap = new Map<string, ReturnType<typeof mapAnswer>>(answers.map((answer) => [String(answer?.assessmentQuestionId || ''), answer]))
+  const answerMap = new Map<string, ReturnType<typeof mapAnswer>>()
+  for (const answer of answers) {
+    for (const ref of getAnswerQuestionRefs(answer)) {
+      answerMap.set(ref, answer)
+    }
+  }
   const missing = flattenAttemptQuestions(attempt?.definitionSnapshot).filter((item) => {
     if (item?.required === false) return false
-    const answer: ReturnType<typeof mapAnswer> | undefined = answerMap.get(String(item?.assessmentQuestionId || ''))
+    const answer: ReturnType<typeof mapAnswer> | undefined = findAnswerForSnapshotQuestion(answerMap, item)
     return !answer || !isAnswerComplete(answer?.questionSnapshot?.questionType || item?.question?.type, answer?.answerData)
   }).map((item) => ({
     assessmentQuestionId: item?.assessmentQuestionId || null,
@@ -1063,11 +1140,36 @@ function ensureWritableAttempt(attempt: any) {
   if (status !== 'created' && status !== 'in_progress') throw new AssessmentRuntimeError(409, 'Assessment Attempt is not writable');
 }
 
+function getAnswerQuestionRefs(answer: any) {
+  return [
+    answer?.assessmentQuestionId,
+    answer?.assessmentQuestionDocumentId,
+    answer?.questionSnapshot?.assessmentQuestionId,
+    answer?.questionSnapshot?.assessmentQuestionDocumentId,
+  ].map((value) => String(value || '').trim()).filter(Boolean);
+}
+
+function findAnswerForSnapshotQuestion(answerMap: Map<string, any>, snapshotQuestion: any) {
+  const refs = [
+    snapshotQuestion?.assessmentQuestionId,
+    snapshotQuestion?.assessmentQuestionDocumentId,
+  ].map((value) => String(value || '').trim()).filter(Boolean);
+  for (const ref of refs) {
+    if (answerMap.has(ref)) return answerMap.get(ref);
+  }
+  return undefined;
+}
+
 function resolveAttemptProgress(definitionSnapshot: any, answers: any[], progressState: any) {
   const questions = flattenAttemptQuestions(definitionSnapshot);
-  const answerMap = new Map((answers || []).map((answer) => [String(answer?.assessmentQuestionId || ''), answer]));
+  const answerMap = new Map<string, any>();
+  for (const answer of (answers || [])) {
+    for (const ref of getAnswerQuestionRefs(answer)) {
+      answerMap.set(ref, answer);
+    }
+  }
   const answeredCount = questions.reduce((count, item) => {
-    const answer = answerMap.get(String(item?.assessmentQuestionId || ''));
+    const answer = findAnswerForSnapshotQuestion(answerMap, item);
     return count + (answer && isAnswerComplete(answer?.questionSnapshot?.questionType || item?.question?.type, answer?.answerData) ? 1 : 0);
   }, 0);
   return {
@@ -1104,10 +1206,12 @@ function buildRuntimeResponse(attempt: any, answers: any[] = []) {
           listenLimit: section?.listenLimit ?? section?.audioPlayLimit ?? null,
           questions: Array.isArray(section?.questions)
             ? section.questions.map((item: any) => {
-                const assessmentQuestionRefValue = String(item?.assessmentQuestionId || item?.assessmentQuestionDocumentId || '');
+                const assessmentQuestionRefValue = String(item?.assessmentQuestionId || item?.id || item?.assessmentQuestionDocumentId || item?.documentId || '');
                 const question = item?.question || {};
                 return {
                   ...item,
+                  assessmentQuestionId: assessmentQuestionRefValue || null,
+                  assessmentQuestionDocumentId: String(item?.assessmentQuestionDocumentId || item?.documentId || '') || null,
                   question: {
                     ...question,
                     questionImageAsset: buildRuntimeFileAssetDescriptor(attempt, question?.questionImageAsset),
@@ -1188,7 +1292,36 @@ function mapCandidateConfirmation(row: any, options: { revealScores?: boolean } 
 }
 
 async function resolveAssignmentAttemptVisibility(attempt: any, tenantId: number | string) {
-  if (toText(attempt?.sourceType) !== 'learner') return null
+  const sourceType = toText(attempt?.sourceType)
+  if (sourceType === 'exam') {
+    const parsed = parseExamSessionSourceRef(attempt?.sourceRef)
+    if (!parsed?.sessionId || Number(parsed.tenantId) !== Number(tenantId)) return null
+    const session = await strapi.db.query(SESSION_UID).findOne({
+      where: mergeTenantWhere({ id: { $eq: parsed.sessionId } }, tenantId),
+      select: ['id', 'settings'],
+    })
+    if (!session?.id) return null
+    const publicationStatus = toText(session?.settings?.examResultPublicationStatus).toLowerCase()
+    const publishedCandidates = session?.settings?.examResultPublishedCandidates;
+    let publishedAttemptId: number | null = null;
+    if (publishedCandidates && typeof publishedCandidates === 'object' && !Array.isArray(publishedCandidates)) {
+      const record = (publishedCandidates as any)?.[String(parsed.candidateId)];
+      if (typeof record === 'number') {
+        const value = Number(record);
+        if (Number.isInteger(value) && value > 0) publishedAttemptId = value;
+      } else if (record && typeof record === 'object') {
+        const value = Number((record as any)?.attemptId || 0);
+        if (Number.isInteger(value) && value > 0) publishedAttemptId = value;
+      }
+    }
+    return {
+      sessionId: Number(session.id),
+      showScoreAfterSubmit: publicationStatus === 'published',
+      publicationStatus: publicationStatus === 'published' ? 'published' : 'hidden',
+      publishedAttemptId,
+    }
+  }
+  if (sourceType !== 'learner') return null
   const parsed = parseAssignmentTaskSourceRef(attempt?.sourceRef)
   if (!parsed?.taskId) return null
   const task = await strapi.db.query(ASSIGNMENT_TASK_UID).findOne({
@@ -1205,8 +1338,11 @@ async function resolveAssignmentAttemptVisibility(attempt: any, tenantId: number
   }
 }
 
-function shouldRevealCandidateScores(result: any, confirmation: any, visibility: { showScoreAfterSubmit: boolean } | null) {
+function shouldRevealCandidateScores(result: any, confirmation: any, visibility: { showScoreAfterSubmit: boolean; publicationStatus?: string; publishedAttemptId?: number | null } | null, attempt: any) {
   if (visibility?.showScoreAfterSubmit === false) return false
+  if (visibility?.publicationStatus === 'published' && Number(visibility?.publishedAttemptId || 0) > 0) {
+    if (Number(attempt?.id || 0) !== Number(visibility?.publishedAttemptId || 0)) return false
+  }
   if (!result?.id) return false
   if (Number(result?.pendingManualCount || 0) > 0) return false
   return rowHasCandidateVisibleScore(result, confirmation)
@@ -1230,12 +1366,12 @@ function deriveCandidateWorkflowState(attempt: any, result: any, speakingReview:
   if (!result?.id) return 'scoring'
   if (Number(result?.pendingManualCount || 0) > 0) return 'manual_scoring_pending'
   if (toText(confirmation?.status) === 'confirmed' && confirmation?.confirmedLevel) return 'confirmed'
-  if (attempt?.assessmentVersion?.requiresSpeaking !== false) {
+  if (result?.speakingReviewStatus !== null && result?.speakingReviewStatus !== undefined) {
     const speakingStatus = toText(speakingReview?.status)
     if (!speakingReview?.id || speakingStatus === 'pending') return 'speaking_pending'
     if (speakingStatus === 'in_review') return 'speaking_in_review'
   }
-  if (attempt?.assessmentVersion?.requiresTeacherConfirmation !== false) return 'confirmation_pending'
+  if (result?.confirmationStatus !== null && result?.confirmationStatus !== undefined) return 'confirmation_pending'
   return 'provisional_ready'
 }
 
@@ -1402,10 +1538,16 @@ async function ensureAttemptAccess(attempt: any, context: RuntimeContext = {}) {
   if (context.allowManagerAccess) return;
   const authUserId = String(context.authUserId || '');
   if (!authUserId) throw new AssessmentRuntimeError(401, 'Unauthorized');
-  const attemptUserRef = String(normalizeId(attempt?.user) || '');
-  const learnerUserRef = String(normalizeId(attempt?.learner?.user) || '');
-  if (attemptUserRef && attemptUserRef === authUserId) return;
-  if (learnerUserRef && learnerUserRef === authUserId) return;
+  const attemptUserRefs = [
+    normalizeDbId(attempt?.user),
+    attempt?.user?.documentId,
+  ].filter((value: any) => value !== null && value !== undefined).map((value: any) => String(value));
+  const learnerUserRefs = [
+    normalizeDbId(attempt?.learner?.user),
+    attempt?.learner?.user?.documentId,
+  ].filter((value: any) => value !== null && value !== undefined).map((value: any) => String(value));
+  if (attemptUserRefs.includes(authUserId)) return;
+  if (learnerUserRefs.includes(authUserId)) return;
   throw new AssessmentRuntimeError(403, 'You do not have access to this assessment attempt');
 }
 
@@ -1445,7 +1587,9 @@ export async function startAssessmentAttempt(versionId: unknown, body: any, tena
   }
 
   const { versionDetail, assessmentVersionEntity, assessmentEntity } = await resolveAttemptDefinitionContext(versionId, tenantId, allowDraft);
-  const { definitionSnapshot, scoringSnapshot } = buildAttemptSnapshots(versionDetail);
+  const snapshots = buildAttemptSnapshots(versionDetail);
+  const definitionSnapshot = buildAttemptDefinitionSnapshot(snapshots.definitionSnapshot);
+  const { scoringSnapshot } = snapshots;
   const startedAt = new Date();
   const durationMinutes = parseOptionalInteger(versionDetail?.durationMinutes, 'durationMinutes');
   if (!durationMinutes || durationMinutes <= 0) {
@@ -1538,7 +1682,9 @@ export async function saveAssessmentAnswer(attemptId: unknown, assessmentQuestio
   const snapshotQuestion = findAttemptQuestionSnapshot(attempt?.definitionSnapshot, assessmentQuestionId);
   if (!snapshotQuestion) throw new AssessmentRuntimeError(400, 'assessmentQuestion does not belong to this attempt');
   const assessmentQuestion = await ensureEntityInTenant(ASSESSMENT_QUESTION_UID, snapshotQuestion.assessmentQuestionId || snapshotQuestion.assessmentQuestionDocumentId, tenantId, 'assessmentQuestion');
-  const question = await ensureEntityInTenant(QUESTION_UID, snapshotQuestion.questionId || snapshotQuestion.questionDocumentId, tenantId, 'question');
+  const question = await ensureEntityInTenant(QUESTION_UID, resolveSnapshotQuestionRef(snapshotQuestion), tenantId, 'question');
+  if (!assessmentQuestion?.id) throw new AssessmentRuntimeError(400, 'assessmentQuestion is missing from attempt snapshot');
+  if (!question?.id) throw new AssessmentRuntimeError(400, 'question is missing from attempt snapshot');
   const answerData = validateAnswerData(snapshotQuestion, payload.answerData);
   const timeSpentDelta = payload.timeSpentDelta !== undefined ? parseNonNegativeInteger(payload.timeSpentDelta, 'timeSpentDelta') : (payload.timeSpentSeconds !== undefined ? parseNonNegativeInteger(payload.timeSpentSeconds, 'timeSpentSeconds') : 0);
   const progressState = payload.progressState && typeof payload.progressState === 'object' && !Array.isArray(payload.progressState) ? payload.progressState : null;
@@ -1612,7 +1758,9 @@ export async function registerAssessmentAudioPlay(attemptId: unknown, assessment
   const mediaDelivery = await getAssessmentQuestionAudioDelivery(attempt.id, assessmentQuestionId, tenantId, context);
 
   const assessmentQuestion = await ensureEntityInTenant(ASSESSMENT_QUESTION_UID, snapshotQuestion.assessmentQuestionId || snapshotQuestion.assessmentQuestionDocumentId, tenantId, 'assessmentQuestion');
-  const question = await ensureEntityInTenant(QUESTION_UID, snapshotQuestion.questionId || snapshotQuestion.questionDocumentId, tenantId, 'question');
+  const question = await ensureEntityInTenant(QUESTION_UID, resolveSnapshotQuestionRef(snapshotQuestion), tenantId, 'question');
+  if (!assessmentQuestion?.id) throw new AssessmentRuntimeError(400, 'assessmentQuestion is missing from attempt snapshot');
+  if (!question?.id) throw new AssessmentRuntimeError(400, 'question is missing from attempt snapshot');
   const audioPlayLimit = resolveEffectiveAudioPlayLimit(snapshotQuestion);
   const allowSeek = snapshotQuestion?.allowSeek !== false;
   const existing = await findAttemptAnswer(attempt.id, normalizeId(assessmentQuestion), tenantId);
@@ -1691,6 +1839,7 @@ export async function markAudioListenRequirementSatisfied(attemptId: unknown, as
   }
 
   const assessmentQuestion = await ensureEntityInTenant(ASSESSMENT_QUESTION_UID, snapshotQuestion.assessmentQuestionId || snapshotQuestion.assessmentQuestionDocumentId, tenantId, 'assessmentQuestion');
+  if (!assessmentQuestion?.id) throw new AssessmentRuntimeError(400, 'assessmentQuestion is missing from attempt snapshot');
   const existing = await findAttemptAnswer(attempt.id, normalizeId(assessmentQuestion), tenantId);
   if (!existing?.id) throw new AssessmentRuntimeError(409, 'LISTEN_REQUIREMENT_PLAY_NOT_FOUND');
   if (existing?.listenRequirementSatisfied === true) {
@@ -1748,9 +1897,6 @@ export async function updateAssessmentProgress(attemptId: unknown, body: any, te
 export async function submitAssessmentAttempt(attemptId: unknown, tenantId: number | string, context: RuntimeContext = {}) {
   let attempt = await markAttemptExpiredIfNeeded(await findAttemptOrThrow(attemptId, tenantId, { includeAnswers: true }), tenantId);
   await ensureAttemptAccess(attempt, context);
-  if (toText(attempt?.sourceType) === 'exam') {
-    throw new AssessmentRuntimeError(409, 'MVP hiện chưa hỗ trợ nộp bài và chấm điểm');
-  }
   const status = toText(attempt?.status);
   if (status === 'submitted') {
     await ensureAttemptScored(attempt.id, tenantId)
@@ -1776,8 +1922,8 @@ export async function getCandidateAssessmentResultPayloadByAttempt(attemptId: un
   const visibility = await resolveAssignmentAttemptVisibility(attempt, tenantId)
 
   const workflowState = deriveCandidateWorkflowState(attempt, result, speakingReview, confirmation)
-  const revealScores = shouldRevealCandidateScores(result, confirmation, visibility)
-  const effectiveWorkflowState = visibility?.showScoreAfterSubmit === false && workflowState === 'provisional_ready'
+  const revealScores = shouldRevealCandidateScores(result, confirmation, visibility, attempt)
+  const effectiveWorkflowState = visibility?.showScoreAfterSubmit === false && ['provisional_ready', 'confirmed'].includes(workflowState)
     ? 'submitted'
     : workflowState
   const banner = buildCandidateStatusBanner(effectiveWorkflowState, attempt?.assessmentVersion)

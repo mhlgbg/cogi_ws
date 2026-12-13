@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { mergeTenantWhere, resolveCurrentTenantId, whereByParam } from '../../../utils/tenant-scope';
 import { resolveCurrentLearner } from '../../exam-round/services/exam-round-management';
 import { getAssessmentVersionDetail } from '../../assessment-management/services/assessment-management';
-import { buildAttemptSnapshots } from '../../assessment-runtime/services/assessment-runtime';
+import { buildAttemptSnapshots, buildAttemptDefinitionSnapshot } from '../../assessment-runtime/services/assessment-runtime';
 import { assessVersionQuality } from '../../assessment-quality/services/assessment-quality';
 
 const SESSION_UID = 'api::assessment-session.assessment-session';
@@ -74,6 +74,8 @@ function safeCandidateSnapshot(formSnapshot: any) {
       ...section,
       questions: (Array.isArray(section?.questions) ? section.questions : []).map((item: any) => ({
         ...item,
+        assessmentQuestionId: item?.assessmentQuestionId || item?.id || item?.documentId || null,
+        assessmentQuestionDocumentId: item?.assessmentQuestionDocumentId || item?.documentId || null,
         question: (() => {
           if (!item?.question) return null;
           const {
@@ -102,6 +104,54 @@ function safeCandidateSnapshot(formSnapshot: any) {
             }),
           };
         })(),
+      })),
+    })),
+  };
+}
+
+function safeScoringSnapshot(formSnapshot: any) {
+  const source = formSnapshot && typeof formSnapshot === 'object' ? formSnapshot : null;
+  if (!source) return null;
+  return {
+    snapshotVersion: 1,
+    assessment: source.assessment ? {
+      id: source.assessment.id ?? source.assessment.documentId ?? null,
+      documentId: source.assessment.documentId ?? null,
+      code: source.assessment.code || '',
+    } : null,
+    version: source.version || source.assessmentVersion ? {
+      id: source.version?.id ?? source.version?.documentId ?? source.assessmentVersion?.id ?? source.assessmentVersion?.documentId ?? null,
+      documentId: source.version?.documentId ?? source.assessmentVersion?.documentId ?? null,
+      code: source.version?.code || source.assessmentVersion?.code || '',
+      requiresSpeaking: source.version?.requiresSpeaking === true,
+      requiresTeacherConfirmation: source.version?.requiresTeacherConfirmation === true,
+    } : null,
+    sections: (Array.isArray(source.sections) ? source.sections : []).map((section: any) => ({
+      id: section?.id ?? section?.documentId ?? null,
+      documentId: section?.documentId ?? null,
+      code: section?.code || '',
+      title: section?.title || '',
+      order: Number(section?.order || 0),
+      questions: (Array.isArray(section?.questions) ? section.questions : []).map((item: any) => ({
+        assessmentQuestionId: item?.assessmentQuestionId || item?.id || item?.documentId || null,
+        assessmentQuestionDocumentId: item?.assessmentQuestionDocumentId || item?.documentId || null,
+        questionId: item?.question?.id || item?.question?.documentId || null,
+        questionDocumentId: item?.question?.documentId || null,
+        questionCode: item?.question?.code || '',
+        questionType: item?.question?.type || '',
+        order: Number(item?.order || 0),
+        points: Number(item?.points || 0),
+        correctAnswer: item?.question?.correctAnswer ?? null,
+        rubric: item?.question?.rubric ?? null,
+        explanation: item?.question?.explanation || '',
+        options: (Array.isArray(item?.question?.options) ? item.question.options : []).map((option: any) => ({
+          id: option?.id ?? option?.documentId ?? null,
+          documentId: option?.documentId ?? null,
+          label: option?.label || '',
+          value: option?.value || '',
+          isCorrect: option?.isCorrect === true,
+          order: Number(option?.order || 0),
+        })),
       })),
     })),
   };
@@ -139,17 +189,45 @@ async function loadAssignment(candidateId: number, tenantId: number | string) {
   });
 }
 
-function mapSessionStatus(session: any, candidate: any, attempt: any) {
+async function loadLatestExamAttempt(sessionId: number, candidateId: number, tenantId: number | string) {
+  const baseRef = `exam-session:${tenantId}:${sessionId}:candidate:${candidateId}`;
+  return strapi.db.query(ATTEMPT_UID).findOne({
+    where: mergeTenantWhere({
+      sourceType: 'exam',
+      $or: [
+        { sourceRef: baseRef },
+        { sourceRef: { $contains: `${baseRef}:attempt:` } },
+      ],
+    }, tenantId),
+    select: ['id', 'documentId', 'status', 'startedAt', 'expiresAt', 'submittedAt', 'examMode', 'examAttemptSequence'],
+    orderBy: [{ startedAt: 'desc' }, { id: 'desc' }],
+  });
+}
+
+async function loadPendingRetryGrant(sessionId: number, candidateId: number, tenantId: number | string) {
+  return strapi.db.query(RETRY_GRANT_UID).findOne({
+    where: mergeTenantWhere({
+      assessmentSession: { id: sessionId },
+      sessionCandidate: { id: candidateId },
+      status: 'pending',
+    }, tenantId),
+    select: ['id', 'documentId', 'status', 'grantedAt', 'reason', 'reasonCode', 'note'],
+  });
+}
+
+function mapSessionStatus(session: any, candidate: any, attempt: any, retryGrant: any) {
   const settings = session?.settings && typeof session.settings === 'object' ? session.settings : {};
   const examMode = ['practice', 'official'].includes(String(settings.examMode || '').toLowerCase())
     ? String(settings.examMode).toLowerCase()
     : 'official';
   let participationStatus = 'not_started';
   const deadlinePassed = attempt?.expiresAt && new Date(attempt.expiresAt).getTime() < Date.now();
+  const activeInProgress = (attempt?.status === 'in_progress' || attempt?.status === 'created') && !deadlinePassed;
   if ((attempt?.status === 'in_progress' || attempt?.status === 'created') && !deadlinePassed) participationStatus = 'in_progress';
   if ((attempt?.status === 'in_progress' || attempt?.status === 'created') && deadlinePassed) participationStatus = 'expired';
   if (attempt?.status === 'submitted') participationStatus = 'submitted';
   if (attempt?.status === 'expired') participationStatus = 'expired';
+  if (retryGrant?.id && !activeInProgress) participationStatus = 'retry_granted';
   return {
     id: session.id,
     documentId: session.documentId || null,
@@ -196,6 +274,15 @@ function mapSessionStatus(session: any, candidate: any, attempt: any) {
         ? 'ready'
         : 'other',
     participationStatus,
+    retryGrantPending: Boolean(retryGrant?.id),
+    retryGrant: retryGrant ? {
+      id: retryGrant.id,
+      documentId: retryGrant.documentId || null,
+      status: retryGrant.status || 'pending',
+      grantedAt: retryGrant.grantedAt || null,
+      reasonCode: retryGrant.reasonCode || 'other',
+      note: retryGrant.note || null,
+    } : null,
     attempt: attempt ? {
       id: attempt.id,
       documentId: attempt.documentId || null,
@@ -203,6 +290,8 @@ function mapSessionStatus(session: any, candidate: any, attempt: any) {
       startedAt: attempt.startedAt || null,
       expiresAt: attempt.expiresAt || null,
       submittedAt: attempt.submittedAt || null,
+      examMode: attempt.examMode || null,
+      examAttemptSequence: Number(attempt.examAttemptSequence || 1),
     } : null,
   };
 }
@@ -226,16 +315,11 @@ export async function listLearnerExamSessions(ctx: any) {
   for (const candidate of candidates || []) {
     const session = candidate.assessmentSession;
     if (!session?.id) continue;
-    const sourceRef = `exam-session:${tenantId}:${session.id}:candidate:${candidate.id}`;
-    const attempt = await strapi.db.query(ATTEMPT_UID).findOne({
-      where: mergeTenantWhere({
-        sourceType: 'exam',
-        sourceRef,
-      }, tenantId),
-      select: ['id', 'documentId', 'status', 'startedAt', 'expiresAt', 'submittedAt'],
-      orderBy: [{ startedAt: 'desc' }, { id: 'desc' }],
-    });
-    rows.push(mapSessionStatus(session, candidate, attempt));
+    const [attempt, retryGrant] = await Promise.all([
+      loadLatestExamAttempt(Number(session.id), Number(candidate.id), tenantId),
+      loadPendingRetryGrant(Number(session.id), Number(candidate.id), tenantId),
+    ]);
+    rows.push(mapSessionStatus(session, candidate, attempt, retryGrant));
   }
   const serverNow = new Date();
   rows.sort((left: any, right: any) => {
@@ -269,12 +353,11 @@ export async function getLearnerExamSession(ctx: any) {
     throw Object.assign(new Error('Learner không được ghi danh trong phiên thi này'), { status: 403 });
   }
 
-  const sourceRef = `exam-session:${tenantId}:${session.id}:candidate:${candidate.id}`;
-  const attempt = await strapi.db.query(ATTEMPT_UID).findOne({
-    where: mergeTenantWhere({ sourceType: 'exam', sourceRef }, tenantId),
-    select: ['id', 'documentId', 'status', 'startedAt', 'expiresAt', 'submittedAt'],
-  });
-  return { data: { ...mapSessionStatus(session, candidate, attempt), serverTime: new Date().toISOString() } };
+  const [attempt, retryGrant] = await Promise.all([
+    loadLatestExamAttempt(Number(session.id), Number(candidate.id), tenantId),
+    loadPendingRetryGrant(Number(session.id), Number(candidate.id), tenantId),
+  ]);
+  return { data: { ...mapSessionStatus(session, candidate, attempt, retryGrant), serverTime: new Date().toISOString() } };
 }
 
 export async function enterLearnerExamSession(ctx: any) {
@@ -321,6 +404,18 @@ export async function enterLearnerExamSession(ctx: any) {
       ]);
     }
 
+    const pendingRetryGrant = examMode === 'official'
+      ? await strapi.db.query(RETRY_GRANT_UID).findOne({
+          where: mergeTenantWhere({
+            assessmentSession: { id: session.id },
+            sessionCandidate: { id: candidate.id },
+            status: 'pending',
+          }, tenantId),
+          populate: ['previousAttempt'],
+          transacting: trx,
+        } as any)
+      : null;
+
     const existing = await strapi.db.query(ATTEMPT_UID).findOne({
       where: mergeTenantWhere({
         sourceType: 'exam',
@@ -334,21 +429,29 @@ export async function enterLearnerExamSession(ctx: any) {
       transacting: trx,
     } as any);
     if (existing?.id && examMode === 'official'
-      && (!existing.examMode || String(existing.examMode).toLowerCase() === 'practice')) {
-      const retryGrant = await strapi.db.query(RETRY_GRANT_UID).findOne({
-        where: mergeTenantWhere({
-          assessmentSession: { id: session.id },
-          sessionCandidate: { id: candidate.id },
-          status: 'pending',
-        }, tenantId),
-        populate: ['previousAttempt'],
-        transacting: trx,
-      } as any);
-      if (!retryGrant?.id) {
-        throw Object.assign(new Error('Cần được cán bộ cấp lượt thi chính thức mới'), { status: 409 });
-      }
+      && (!existing.examMode || String(existing.examMode).toLowerCase() === 'practice')
+      && !pendingRetryGrant?.id) {
+      throw Object.assign(new Error('Cần được cán bộ cấp lượt thi chính thức mới'), { status: 409 });
     }
     if (existing?.id && (examMode !== 'official' || String(existing.examMode || '').toLowerCase() === 'official')) {
+      const existingExpired = Boolean(existing.expiresAt && new Date(existing.expiresAt).getTime() <= now.getTime());
+      if (existingExpired) {
+        await strapi.db.query(ATTEMPT_UID).update({
+          where: { id: existing.id },
+          data: { status: 'expired' },
+          transacting: trx,
+        } as any);
+        if (!pendingRetryGrant?.id) {
+          throw Object.assign(new Error('Lượt thi đã hết thời gian'), { status: 409 });
+        }
+      }
+      if (['in_progress', 'created'].includes(String(existing.status)) && !existingExpired) {
+        createdAttemptId = existing.id;
+        return;
+      }
+      if (!pendingRetryGrant?.id) {
+        throw Object.assign(new Error(existingExpired ? 'Lượt thi đã hết thời gian' : 'Lượt thi đã kết thúc hoặc không cho phép bắt đầu lại'), { status: 409 });
+      }
       const assignment = await loadAssignment(candidate.id, tenantId);
       const form = assignment?.sessionExamForm?.id
         ? await strapi.db.query(FORM_UID).findOne({
@@ -370,19 +473,6 @@ export async function enterLearnerExamSession(ctx: any) {
           throw Object.assign(new Error('Attempt không thuộc đúng Candidate và phiên thi'), { status: 409 });
         }
       }
-      if (existing.expiresAt && new Date(existing.expiresAt).getTime() <= now.getTime()) {
-        await strapi.db.query(ATTEMPT_UID).update({
-          where: { id: existing.id },
-          data: { status: 'expired' },
-          transacting: trx,
-        } as any);
-        throw Object.assign(new Error('Lượt thi đã hết thời gian'), { status: 409 });
-      }
-      if (['in_progress', 'created'].includes(String(existing.status))) {
-        createdAttemptId = existing.id;
-        return;
-      }
-      throw Object.assign(new Error('Lượt thi đã kết thúc hoặc không cho phép bắt đầu lại'), { status: 409 });
     }
 
     const assignment = await loadAssignment(candidate.id, tenantId);
@@ -413,6 +503,10 @@ export async function enterLearnerExamSession(ctx: any) {
       const actualHash = createHash('sha256').update(canonicalJson(form.snapshot)).digest('hex');
       if (actualHash !== String(form.snapshotHash)) throw Object.assign(new Error('Snapshot đề không toàn vẹn'), { status: 409 });
       candidateSnapshot = safeCandidateSnapshot(form.snapshot);
+      scoringSnapshot = safeScoringSnapshot(form.snapshot);
+      if (!scoringSnapshot || !Array.isArray(scoringSnapshot.sections) || scoringSnapshot.sections.length === 0) {
+        throw Object.assign(new Error('Scoring snapshot đề không hợp lệ'), { status: 409 });
+      }
     } else {
       const versionId = relationId(form.assessmentVersion);
       if (!versionId) throw Object.assign(new Error('Assessment Version không tồn tại'), { status: 409 });
@@ -483,6 +577,8 @@ export async function enterLearnerExamSession(ctx: any) {
       };
     }
 
+    candidateSnapshot = buildAttemptDefinitionSnapshot(candidateSnapshot);
+
     const durationMinutes = Number(session.durationMinutes || candidateSnapshot.durationMinutes || 0);
     if (!Number.isInteger(durationMinutes) || durationMinutes <= 0) {
       throw Object.assign(new Error('Thời lượng phiên thi không hợp lệ'), { status: 409 });
@@ -502,16 +598,7 @@ export async function enterLearnerExamSession(ctx: any) {
           transacting: trx,
         } as any)
       : [];
-    const retryGrant = examMode === 'official'
-      ? await strapi.db.query(RETRY_GRANT_UID).findOne({
-          where: mergeTenantWhere({
-            assessmentSession: { id: session.id },
-            sessionCandidate: { id: candidate.id },
-            status: 'pending',
-          }, tenantId),
-          transacting: trx,
-        } as any)
-      : null;
+    const retryGrant = pendingRetryGrant;
     const attemptSequence = existingExamAttempts.length + 1;
     const attemptKey = retryGrant?.grantKey || randomUUID();
     const attemptSourceRef = `${sourceRef}:attempt:${examMode}:${attemptKey}`;
@@ -533,7 +620,7 @@ export async function enterLearnerExamSession(ctx: any) {
         examAttemptSequence: attemptSequence,
         retryGrant: retryGrant?.id || null,
         definitionSnapshot: candidateSnapshot,
-        scoringSnapshot: examMode === 'practice' ? scoringSnapshot : null,
+        scoringSnapshot,
         progressState: null,
         tenant: tenantId,
       },

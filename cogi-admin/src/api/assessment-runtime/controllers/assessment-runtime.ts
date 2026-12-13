@@ -23,6 +23,42 @@ type AuthUser = {
   blocked?: boolean | null;
 };
 
+function whereByAttemptParam(idParam: unknown) {
+  const rawId = String(idParam || '').trim();
+  if (!rawId) return null;
+  const numericId = Number(rawId);
+  if (Number.isInteger(numericId) && numericId > 0) return { id: numericId };
+  return { documentId: rawId };
+}
+
+async function resolveAttemptTenantFromParam(attemptId: unknown): Promise<number | string | null> {
+  const where = whereByAttemptParam(attemptId);
+  if (!where) return null;
+  const attempt = await strapi.db.query('api::assessment-attempt.assessment-attempt').findOne({
+    where,
+    populate: { tenant: { select: ['id', 'documentId', 'code'] } },
+  });
+  const tenant = attempt?.tenant || null;
+  return tenant?.id || tenant?.documentId || null;
+}
+
+async function resolveRuntimeTenantId(ctx: any): Promise<number | string> {
+  try {
+    return getTenantIdFromContext(ctx);
+  } catch (error: any) {
+    const status = Number(error?.status || 0);
+    const message = String(error?.message || '').trim();
+    if (ctx.params?.id && status === 400 && (message === 'Tenant context is required' || message === 'Tenant context conflict')) {
+      const inferredTenantId = await resolveAttemptTenantFromParam(ctx.params.id);
+      if (inferredTenantId !== null && inferredTenantId !== undefined && inferredTenantId !== '') {
+        ctx.state.tenantId = inferredTenantId;
+        return inferredTenantId;
+      }
+    }
+    throw error;
+  }
+}
+
 async function resolveUserFromJwt(ctx: any): Promise<AuthUser | null> {
   try {
     const authHeader = ctx.request?.headers?.authorization || ctx.request?.header?.authorization || '';
@@ -74,7 +110,7 @@ function getPublicAccessToken(ctx: any) {
 }
 
 async function runAttemptHandler(ctx: any, handler: (context: { authUserId?: number; allowManagerAccess: boolean }) => Promise<any>, options: { requireCandidateOwnership?: boolean } = {}) {
-  const tenantId = getTenantIdFromContext(ctx);
+  const tenantId = await resolveRuntimeTenantId(ctx);
   const authUser = await resolveUserFromJwt(ctx) || ctx.state?.user || null;
 
   if (authUser?.blocked) {
@@ -144,27 +180,27 @@ export default {
   },
 
   async getAssessmentAttempt(ctx: any) {
-    return runAttemptHandler(ctx, (context) => getAssessmentAttempt(ctx.params?.id, getTenantIdFromContext(ctx), context));
+    return runAttemptHandler(ctx, (context) => getAssessmentAttempt(ctx.params?.id, ctx.state?.tenantId || getTenantIdFromContext(ctx), context));
   },
 
   async getCandidateAssessmentResult(ctx: any) {
-    return runAttemptHandler(ctx, (context) => getCandidateAssessmentResult(ctx.params?.id, getTenantIdFromContext(ctx), context), { requireCandidateOwnership: true });
+    return runAttemptHandler(ctx, (context) => getCandidateAssessmentResult(ctx.params?.id, ctx.state?.tenantId || getTenantIdFromContext(ctx), context), { requireCandidateOwnership: true });
   },
 
   async resumeAssessmentAttempt(ctx: any) {
-    return runAttemptHandler(ctx, (context) => resumeAssessmentAttempt(ctx.params?.id, getTenantIdFromContext(ctx), context));
+    return runAttemptHandler(ctx, (context) => resumeAssessmentAttempt(ctx.params?.id, ctx.state?.tenantId || getTenantIdFromContext(ctx), context));
   },
 
   async saveAssessmentAnswer(ctx: any) {
-    return runAttemptHandler(ctx, (context) => saveAssessmentAnswer(ctx.params?.id, ctx.params?.assessmentQuestionId, ctx.request?.body || {}, getTenantIdFromContext(ctx), context));
+    return runAttemptHandler(ctx, (context) => saveAssessmentAnswer(ctx.params?.id, ctx.params?.assessmentQuestionId, ctx.request?.body || {}, ctx.state?.tenantId || getTenantIdFromContext(ctx), context));
   },
 
   async registerAssessmentAudioPlay(ctx: any) {
-    return runAttemptHandler(ctx, (context) => registerAssessmentAudioPlay(ctx.params?.id, ctx.params?.assessmentQuestionId, ctx.request?.body || {}, getTenantIdFromContext(ctx), context));
+    return runAttemptHandler(ctx, (context) => registerAssessmentAudioPlay(ctx.params?.id, ctx.params?.assessmentQuestionId, ctx.request?.body || {}, ctx.state?.tenantId || getTenantIdFromContext(ctx), context));
   },
 
   async markAudioListenRequirementSatisfied(ctx: any) {
-    return runAttemptHandler(ctx, (context) => markAudioListenRequirementSatisfied(ctx.params?.id, ctx.params?.assessmentQuestionId, ctx.request?.body || {}, getTenantIdFromContext(ctx), context));
+    return runAttemptHandler(ctx, (context) => markAudioListenRequirementSatisfied(ctx.params?.id, ctx.params?.assessmentQuestionId, ctx.request?.body || {}, ctx.state?.tenantId || getTenantIdFromContext(ctx), context));
   },
 
   async getAssessmentQuestionAudio(ctx: any) {
@@ -180,7 +216,7 @@ export default {
       const signedPayload = signedAudioToken
         ? verifyAssessmentRuntimeAudioToken(signedAudioToken, ctx.params?.id, ctx.params?.assessmentQuestionId)
         : null;
-      const tenantId = signedPayload?.tenantId || getTenantIdFromContext(ctx);
+      const tenantId = signedPayload?.tenantId || await resolveRuntimeTenantId(ctx);
       if (signedPayload?.tenantId) {
         ctx.state.tenantId = signedPayload.tenantId;
         ctx.state.runtimeAudioTenantCode = signedPayload.tenantCode || null;
@@ -216,10 +252,10 @@ export default {
   },
 
   async updateAssessmentProgress(ctx: any) {
-    return runAttemptHandler(ctx, (context) => updateAssessmentProgress(ctx.params?.id, ctx.request?.body || {}, getTenantIdFromContext(ctx), context));
+    return runAttemptHandler(ctx, (context) => updateAssessmentProgress(ctx.params?.id, ctx.request?.body || {}, ctx.state?.tenantId || getTenantIdFromContext(ctx), context));
   },
 
   async submitAssessmentAttempt(ctx: any) {
-    return runAttemptHandler(ctx, (context) => submitAssessmentAttempt(ctx.params?.id, getTenantIdFromContext(ctx), context));
+    return runAttemptHandler(ctx, (context) => submitAssessmentAttempt(ctx.params?.id, ctx.state?.tenantId || getTenantIdFromContext(ctx), context));
   },
 };

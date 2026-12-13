@@ -1,0 +1,41 @@
+services:
+  cogi-backend:
+    container_name: cogi-backend
+    image: cogi-backend:phase1
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - ${COGI_BACKEND_ENV_FILE:-/etc/cogi/backend/backend.env}
+    networks:
+      - cogi-app-network
+      - cogi-db-network
+      - cogi-egress-network
+    expose:
+      - "1337"
+    restart: unless-stopped
+    init: true
+    stop_signal: SIGTERM
+    stop_grace_period: 60s
+    volumes:
+      - /srv/cogi/uploads:/app/public/uploads
+      - /srv/cogi/storage:/app/storage
+      - ${COGI_BACKEND_DB_PASSWORD_FILE:-/etc/cogi/backend/database-password}:/run/secrets/backend_database_password:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "node -e \"const http=require('http');const req=http.get('http://127.0.0.1:1337/admin',res=>process.exit(res.statusCode>=200&&res.statusCode<400?0:1));req.on('error',()=>process.exit(1));req.setTimeout(5000,()=>{req.destroy();process.exit(1);});\"",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+
+networks:
+  cogi-app-network:
+    external: true
+  cogi-db-network:
+    external: true
+  cogi-egress-network:
+    external: true

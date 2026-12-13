@@ -1,17 +1,6 @@
 import axios from 'axios'
-
-function resolveApiBaseUrl() {
-	const configured = String(import.meta.env.VITE_API_BASE_URL || '').trim()
-
-	if (typeof window !== 'undefined') {
-		const hostname = String(window.location.hostname || '').trim().toLowerCase()
-		if (hostname === 'localhost' || hostname === '127.0.0.1') {
-			return 'http://localhost:1339/api'
-		}
-	}
-
-	return configured || 'http://localhost:1339/api'
-}
+import { resolveApiBaseUrl } from '../utils/apiBaseUrl'
+import { requestUnauthorizedVerification } from '../authSession'
 
 const apiBaseUrl = resolveApiBaseUrl()
 
@@ -129,6 +118,21 @@ api.interceptors.response.use(
 				responseBody,
 				requestPayload,
 			})
+		}
+
+		const status = error?.response?.status
+		if (
+			status === 401
+			&& error?.config?.suppressSessionInvalidation !== true
+			&& !shouldSkipContextHeaders(error?.config?.url)
+		) {
+			const authHeader = error?.config?.headers?.Authorization
+				|| error?.config?.headers?.authorization
+				|| ''
+			const token = typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+				? authHeader.slice(7).trim()
+				: readStoredToken()
+			requestUnauthorizedVerification(token)
 		}
 
 		return Promise.reject(error)

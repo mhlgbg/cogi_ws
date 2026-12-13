@@ -8,12 +8,16 @@ import {
   relationsMatch,
 } from '../../../utils/exam-session-workflow';
 import { assessVersionQuality } from '../../assessment-quality/services/assessment-quality';
+import { getAssessmentResultDetail, previewAssessmentAttemptRescore, rescoreAssessmentAttempt, scoreAssessmentAttempt } from '../../assessment-scoring/services/assessment-scoring';
 
 const SESSION_UID = 'api::assessment-session.assessment-session';
 const CANDIDATE_UID = 'api::assessment-session-candidate.assessment-session-candidate';
 const FORM_UID = 'api::session-exam-form.session-exam-form';
 const ASSIGNMENT_UID = 'api::session-exam-assignment.session-exam-assignment';
 const ASSESSMENT_ATTEMPT_UID = 'api::assessment-attempt.assessment-attempt';
+const ASSESSMENT_RESULT_UID = 'api::assessment-result.assessment-result';
+const ASSESSMENT_SPEAKING_REVIEW_UID = 'api::assessment-speaking-review.assessment-speaking-review';
+const ASSESSMENT_PLACEMENT_CONFIRMATION_UID = 'api::assessment-placement-confirmation.assessment-placement-confirmation';
 const CAMPAIGN_UID = 'api::exam-campaign.exam-campaign';
 const ASSESSMENT_UID = 'api::assessment.assessment';
 const ASSESSMENT_VERSION_UID = 'api::assessment-version.assessment-version';
@@ -38,6 +42,10 @@ function relationId(value: any) {
 
 function sessionRefFromContext(ctx: any) {
   return ctx?.params?.id ?? ctx?.params?.documentId ?? ctx?.params?.sessionId ?? null;
+}
+
+function attemptRefFromContext(ctx: any) {
+  return ctx?.params?.attemptId ?? ctx?.params?.attemptDocumentId ?? null;
 }
 
 async function resolveAuthUser(ctx: any) {
@@ -1015,11 +1023,350 @@ function examAccessStatusFromSession(session: any) {
   return status === 'open' || status === 'closed' ? status : 'not_open';
 }
 
+function examResultPublicationStatusFromSession(session: any) {
+  const status = String(session?.settings?.examResultPublicationStatus || '').toLowerCase();
+  return status === 'published' ? 'published' : 'hidden';
+}
+
+function parseExamAttemptSourceRef(sourceRef: unknown) {
+  const matched = /^exam-session:\d+:(\d+):candidate:(\d+)/.exec(String(sourceRef || '').trim());
+  if (!matched) return null;
+  return {
+    sessionId: Number(matched[1]),
+    candidateId: Number(matched[2]),
+  };
+}
+
+function deriveResultWorkflowState(attempt: any, result: any, speakingReview: any, confirmation: any) {
+  const attemptStatus = String(attempt?.status || '').toLowerCase();
+  if (attemptStatus === 'cancelled') return 'cancelled';
+  if (attemptStatus === 'expired') return 'expired';
+  if (attemptStatus !== 'submitted') return attempt?.id ? 'in_progress' : 'not_started';
+  if (!result?.id) return 'scoring';
+  if (Number(result?.pendingManualCount || 0) > 0) return 'manual_scoring_pending';
+  if (String(confirmation?.status || '').toLowerCase() === 'confirmed' && confirmation?.confirmedLevel) return 'confirmed';
+  if (result?.speakingReviewStatus !== null && result?.speakingReviewStatus !== undefined) {
+    const speakingStatus = String(speakingReview?.status || '').toLowerCase();
+    if (!speakingReview?.id || speakingStatus === 'pending') return 'speaking_pending';
+    if (speakingStatus === 'in_review') return 'speaking_in_review';
+  }
+  if (result?.confirmationStatus !== null && result?.confirmationStatus !== undefined) return 'confirmation_pending';
+  return 'provisional_ready';
+}
+
+function toEpoch(value: unknown) {
+  if (!value) return null;
+  const epoch = new Date(String(value)).getTime();
+  return Number.isFinite(epoch) ? epoch : null;
+}
+
+function getAttemptSequenceValue(attempt: any) {
+  const value = Number(attempt?.examAttemptSequence || 0);
+  return Number.isInteger(value) && value > 0 ? value : null;
+}
+
+function compareAttemptsByOrderEvidenceDesc(left: any, right: any) {
+  const leftSequence = getAttemptSequenceValue(left);
+  const rightSequence = getAttemptSequenceValue(right);
+  if (leftSequence !== null || rightSequence !== null) {
+    if (leftSequence === null) return 1;
+    if (rightSequence === null) return -1;
+    if (leftSequence !== rightSequence) return rightSequence - leftSequence;
+  }
+  const leftSubmitted = toEpoch(left?.submittedAt);
+  const rightSubmitted = toEpoch(right?.submittedAt);
+  if (leftSubmitted !== null || rightSubmitted !== null) {
+    if (leftSubmitted === null) return 1;
+    if (rightSubmitted === null) return -1;
+    if (leftSubmitted !== rightSubmitted) return rightSubmitted - leftSubmitted;
+  }
+  const leftStarted = toEpoch(left?.startedAt);
+  const rightStarted = toEpoch(right?.startedAt);
+  if (leftStarted !== null || rightStarted !== null) {
+    if (leftStarted === null) return 1;
+    if (rightStarted === null) return -1;
+    if (leftStarted !== rightStarted) return rightStarted - leftStarted;
+  }
+  return 0;
+}
+
+function sortAttemptsByOrderEvidenceDesc(attempts: any[]) {
+  return [...(Array.isArray(attempts) ? attempts : [])].sort(compareAttemptsByOrderEvidenceDesc);
+}
+
+function isAttemptOrderAmbiguous(attempts: any[]) {
+  if (!Array.isArray(attempts) || attempts.length < 2) return false;
+  const [first, second] = sortAttemptsByOrderEvidenceDesc(attempts);
+  if (!first?.id || !second?.id) return false;
+  if (compareAttemptsByOrderEvidenceDesc(first, second) !== 0) return false;
+  return getAttemptSequenceValue(first) === null && getAttemptSequenceValue(second) === null;
+}
+
+function isActiveInProgressAttempt(attempt: any, nowEpoch = Date.now()) {
+  if (!attempt?.id) return false;
+  const status = String(attempt?.status || '').toLowerCase();
+  if (!['created', 'in_progress'].includes(status)) return false;
+  const expiresAt = toEpoch(attempt?.expiresAt);
+  return expiresAt === null || expiresAt > nowEpoch;
+}
+
+function isCompletedAttemptStatus(status: unknown) {
+  const normalized = String(status || '').toLowerCase();
+  return normalized === 'submitted' || normalized === 'expired';
+}
+
+function hasScoredResultPayload(result: any) {
+  if (!result?.id) return false;
+  if (result?.rawScore === null || result?.rawScore === undefined) return false;
+  if (result?.maxScore === null || result?.maxScore === undefined) return false;
+  const maxScore = Number(result?.maxScore || 0);
+  if (!Number.isFinite(maxScore) || maxScore <= 0) return false;
+  if (!result?.scoredAt) return false;
+  const status = String(result?.status || '').toLowerCase();
+  return !['cancelled', 'superseded'].includes(status);
+}
+
+function resolveCurrentResultAttempt(candidateAttempts: any[], resultByAttemptId: Map<number, any>) {
+  const orderedAttempts = sortAttemptsByOrderEvidenceDesc(candidateAttempts || []);
+  const scoredAttempts = orderedAttempts.filter((attempt) => isCompletedAttemptStatus(attempt?.status))
+    .filter((attempt) => hasScoredResultPayload(resultByAttemptId.get(Number(attempt.id))));
+  if (!scoredAttempts.length) {
+    return { attempt: null, result: null, ambiguous: false };
+  }
+  const orderedScored = sortAttemptsByOrderEvidenceDesc(scoredAttempts);
+  const ambiguous = isAttemptOrderAmbiguous(orderedScored);
+  if (ambiguous) {
+    return { attempt: null, result: null, ambiguous: true };
+  }
+  const attempt = orderedScored[0];
+  return { attempt, result: resultByAttemptId.get(Number(attempt.id)) || null, ambiguous: false };
+}
+
+function readPublishedCandidateSnapshot(settings: any) {
+  const snapshot = settings?.examResultPublishedCandidates;
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return {};
+  return snapshot;
+}
+
+function resolvePublishedAttemptIdForCandidate(settings: any, candidateId: number) {
+  const snapshot = readPublishedCandidateSnapshot(settings);
+  const record = snapshot?.[String(candidateId)];
+  if (record === null || record === undefined) return null;
+  if (typeof record === 'number') return Number.isInteger(record) && record > 0 ? record : null;
+  if (typeof record === 'object') {
+    const value = Number((record as any)?.attemptId || 0);
+    return Number.isInteger(value) && value > 0 ? value : null;
+  }
+  return null;
+}
+
 function mergeSessionSettings(session: any, patch: Record<string, any>) {
   const current = session?.settings && typeof session.settings === 'object' && !Array.isArray(session.settings)
     ? session.settings
     : {};
   return { ...current, ...patch };
+}
+
+function countSnapshotQuestions(definitionSnapshot: any) {
+  return (Array.isArray(definitionSnapshot?.sections) ? definitionSnapshot.sections : []).reduce((sum: number, section: any) =>
+    sum + (Array.isArray(section?.questions) ? section.questions.length : 0),
+  0);
+}
+
+function countScoringQuestions(scoringSnapshot: any) {
+  return (Array.isArray(scoringSnapshot?.sections) ? scoringSnapshot.sections : []).reduce((sum: number, section: any) =>
+    sum + (Array.isArray(section?.questions) ? section.questions.length : 0),
+  0);
+}
+
+function isLockedFormSnapshotRecoverable(form: any) {
+  if (!form?.id) return false;
+  if (String(form?.status || '').toLowerCase() !== 'locked') return false;
+  if (!form?.snapshot || !form?.snapshotHash) return false;
+  const actualHash = createHash('sha256').update(canonicalJson(form.snapshot)).digest('hex');
+  if (actualHash !== String(form.snapshotHash)) return false;
+  return countSnapshotQuestions(form.snapshot) > 0;
+}
+
+function buildProcessingIssue(attempt: any, result: any, workflowState: string) {
+  if (!attempt?.id) return null;
+  if (String(attempt?.status || '').toLowerCase() !== 'submitted') return 'attempt_not_submitted';
+  if (!attempt?.scoringSnapshot || typeof attempt.scoringSnapshot !== 'object') {
+    return attempt?.fallbackScoringSnapshotAvailable ? 'missing_scoring_snapshot_recoverable' : 'missing_scoring_snapshot';
+  }
+  if (countScoringQuestions(attempt.scoringSnapshot) <= 0) return 'invalid_scoring_snapshot';
+  if (!result?.id) return 'grading_not_executed_or_failed';
+  if (workflowState === 'manual_scoring_pending') return 'manual_scoring_pending';
+  if (workflowState === 'speaking_pending' || workflowState === 'speaking_in_review') return 'speaking_pending';
+  if (workflowState === 'confirmation_pending') return 'confirmation_pending';
+  return null;
+}
+
+async function withAttemptLock<T>(attemptId: number, run: () => Promise<T>) {
+  const client = String((strapi as any)?.db?.connection?.client?.config?.client || '').toLowerCase();
+  if (!client.includes('pg')) return run();
+  const namespace = 730119;
+  await (strapi as any).db.connection.raw('SELECT pg_advisory_lock(?, ?)', [Number(attemptId), namespace]);
+  try {
+    return await run();
+  } finally {
+    await (strapi as any).db.connection.raw('SELECT pg_advisory_unlock(?, ?)', [Number(attemptId), namespace]);
+  }
+}
+
+async function buildSessionResultRows(session: any, tenantId: number | string) {
+  const candidates = await strapi.db.query(CANDIDATE_UID).findMany({
+    where: mergeTenantWhere({ assessmentSession: { id: session.id } }, tenantId),
+    populate: ['learner'],
+    orderBy: [{ enrolledAt: 'asc' }, { id: 'asc' }],
+  });
+  const attempts = await strapi.db.query(ASSESSMENT_ATTEMPT_UID).findMany({
+    where: mergeTenantWhere({
+      sourceType: 'exam',
+      sourceRef: { $contains: `exam-session:${tenantId}:${session.id}:candidate:` },
+    }, tenantId),
+    populate: ['assessmentVersion', 'answers'],
+    orderBy: [{ startedAt: 'desc' }, { id: 'desc' }],
+  });
+  const assignments = await strapi.db.query(ASSIGNMENT_UID).findMany({
+    where: mergeTenantWhere({
+      assessmentSession: { id: session.id },
+      assignmentStatus: 'confirmed',
+    }, tenantId),
+    populate: ['sessionCandidate', 'sessionExamForm'],
+    orderBy: [{ id: 'asc' }],
+  });
+
+  const attemptIds = (attempts || []).map((item: any) => Number(item.id)).filter((id: number) => Number.isInteger(id) && id > 0);
+  const [results, speakingReviews, confirmations] = attemptIds.length > 0
+    ? await (async () => {
+        const resultRows = await strapi.db.query(ASSESSMENT_RESULT_UID).findMany({
+          where: mergeTenantWhere({ attempt: { id: { $in: attemptIds } }, isCurrent: true }, tenantId),
+          populate: ['attempt', 'assessmentVersion'],
+          orderBy: [{ scoredAt: 'desc' }, { id: 'desc' }],
+        });
+        const resultIds = (resultRows || []).map((item: any) => Number(item.id)).filter((id: number) => Number.isInteger(id) && id > 0);
+        if (!resultIds.length) return [resultRows, [], []];
+        const [reviewRows, confirmationRows] = await Promise.all([
+          strapi.db.query(ASSESSMENT_SPEAKING_REVIEW_UID).findMany({
+            where: mergeTenantWhere({ assessmentResult: { id: { $in: resultIds } } }, tenantId),
+            populate: ['assessmentResult'],
+            orderBy: [{ reviewedAt: 'desc' }, { id: 'desc' }],
+          }),
+          strapi.db.query(ASSESSMENT_PLACEMENT_CONFIRMATION_UID).findMany({
+            where: mergeTenantWhere({ assessmentResult: { id: { $in: resultIds } }, isCurrent: true }, tenantId),
+            populate: ['assessmentResult'],
+            orderBy: [{ confirmedAt: 'desc' }, { id: 'desc' }],
+          }),
+        ]);
+        return [resultRows, reviewRows, confirmationRows];
+      })()
+    : [[], [], []];
+
+  const attemptsByCandidate = new Map<number, any[]>();
+  const assignmentByCandidateId = new Map<number, any>();
+  for (const attempt of attempts || []) {
+    const parsed = parseExamAttemptSourceRef(attempt?.sourceRef);
+    if (!parsed || parsed.sessionId !== Number(session.id)) continue;
+    if (!attemptsByCandidate.has(parsed.candidateId)) attemptsByCandidate.set(parsed.candidateId, []);
+    attemptsByCandidate.get(parsed.candidateId)!.push(attempt);
+  }
+  for (const [candidateId, candidateAttempts] of attemptsByCandidate.entries()) {
+    attemptsByCandidate.set(candidateId, sortAttemptsByOrderEvidenceDesc(candidateAttempts));
+  }
+  for (const assignment of assignments || []) {
+    const candidateId = relationId(assignment?.sessionCandidate);
+    if (!candidateId) continue;
+    if (!assignmentByCandidateId.has(candidateId)) assignmentByCandidateId.set(candidateId, assignment);
+  }
+
+  const resultByAttemptId = new Map<number, any>();
+  for (const result of results || []) {
+    const attemptId = relationId(result?.attempt);
+    if (attemptId > 0 && !resultByAttemptId.has(attemptId)) resultByAttemptId.set(attemptId, result);
+  }
+
+  const speakingByResultId = new Map<number, any>();
+  for (const review of speakingReviews || []) {
+    const resultId = relationId(review?.assessmentResult);
+    if (resultId > 0 && !speakingByResultId.has(resultId)) speakingByResultId.set(resultId, review);
+  }
+  const confirmationByResultId = new Map<number, any>();
+  for (const confirmation of confirmations || []) {
+    const resultId = relationId(confirmation?.assessmentResult);
+    if (resultId > 0 && !confirmationByResultId.has(resultId)) confirmationByResultId.set(resultId, confirmation);
+  }
+
+  const rows = (candidates || []).map((candidate: any) => {
+    const candidateAttempts = attemptsByCandidate.get(Number(candidate.id)) || [];
+    const assignment = assignmentByCandidateId.get(Number(candidate.id)) || null;
+    const fallbackScoringSnapshotAvailable = isLockedFormSnapshotRecoverable(assignment?.sessionExamForm || null);
+    const latestAttempt = candidateAttempts[0] || null;
+    const latestAttemptResult = latestAttempt?.id ? resultByAttemptId.get(Number(latestAttempt.id)) || null : null;
+    const resolvedCurrent = resolveCurrentResultAttempt(candidateAttempts, resultByAttemptId);
+    const currentResultAttempt = resolvedCurrent?.attempt || null;
+    const currentResult = resolvedCurrent?.result || null;
+    const latestSpeakingReview = latestAttemptResult?.id ? speakingByResultId.get(Number(latestAttemptResult.id)) || null : null;
+    const latestConfirmation = latestAttemptResult?.id ? confirmationByResultId.get(Number(latestAttemptResult.id)) || null : null;
+    const speakingReview = currentResult?.id ? speakingByResultId.get(Number(currentResult.id)) || null : null;
+    const confirmation = currentResult?.id ? confirmationByResultId.get(Number(currentResult.id)) || null : null;
+    const workflowState = resolvedCurrent?.ambiguous
+      ? 'result_selection_ambiguous'
+      : deriveResultWorkflowState(latestAttempt, latestAttemptResult, latestSpeakingReview, latestConfirmation);
+    const publishedAttemptId = resolvePublishedAttemptIdForCandidate(session?.settings || {}, Number(candidate.id));
+    const learnerVisibleResult = examResultPublicationStatusFromSession(session) === 'published'
+      ? Boolean(currentResultAttempt?.id) && Number(currentResultAttempt.id) === Number(publishedAttemptId || 0)
+      : false;
+    const learner = candidate.learner || null;
+    return {
+      candidateId: Number(candidate.id),
+      candidateDocumentId: candidate.documentId || null,
+      studentCode: candidate.studentCode || learner?.code || '',
+      fullName: candidate.fullName || learner?.fullName || '',
+      enrollmentStatus: candidate.enrollmentStatus || 'enrolled',
+      attemptCount: candidateAttempts.length,
+      latestAttempt: latestAttempt ? {
+        id: latestAttempt.id,
+        documentId: latestAttempt.documentId || null,
+        status: latestAttempt.status || null,
+        startedAt: latestAttempt.startedAt || null,
+        submittedAt: latestAttempt.submittedAt || null,
+        examAttemptSequence: latestAttempt.examAttemptSequence || null,
+        answerCount: Array.isArray(latestAttempt.answers) ? latestAttempt.answers.length : 0,
+        snapshotQuestionCount: countSnapshotQuestions(latestAttempt.definitionSnapshot),
+        scoringQuestionCount: countScoringQuestions(latestAttempt.scoringSnapshot),
+        fallbackScoringSnapshotAvailable,
+      } : null,
+      currentResultAttempt: currentResultAttempt ? {
+        id: currentResultAttempt.id,
+        documentId: currentResultAttempt.documentId || null,
+        status: currentResultAttempt.status || null,
+        startedAt: currentResultAttempt.startedAt || null,
+        submittedAt: currentResultAttempt.submittedAt || null,
+        examAttemptSequence: currentResultAttempt.examAttemptSequence || null,
+      } : null,
+      result: currentResult ? {
+        id: currentResult.id,
+        documentId: currentResult.documentId || null,
+        status: currentResult.status || 'pending',
+        scoredAt: currentResult.scoredAt || null,
+        rawScore: currentResult.rawScore ?? null,
+        maxScore: currentResult.maxScore ?? null,
+        percentage: currentResult.percentage ?? null,
+        provisionalLevel: currentResult.provisionalLevel || null,
+        confirmedLevel: confirmation?.confirmedLevel || null,
+        pendingManualCount: Number(currentResult.pendingManualCount || 0),
+      } : null,
+      publication: {
+        status: examResultPublicationStatusFromSession(session),
+        learnerVisibleResult,
+        publishedAttemptId: publishedAttemptId || null,
+      },
+      workflowState,
+    };
+  });
+
+  return rows;
 }
 
 export async function inspectSessionMonitoring(ctx: any) {
@@ -1040,8 +1387,29 @@ export async function inspectSessionMonitoring(ctx: any) {
     populate: ['assessmentVersion', 'learner', 'answers'],
     orderBy: [{ startedAt: 'desc' }, { id: 'desc' }],
   });
+  const retryGrants = await strapi.db.query(RETRY_GRANT_UID).findMany({
+    where: mergeTenantWhere({
+      assessmentSession: { id: session.id },
+    }, tenantId),
+    populate: ['grantedBy', 'usedAttempt', 'sessionCandidate'],
+    orderBy: [{ grantedAt: 'desc' }, { id: 'desc' }],
+  });
+  const attemptIds = (attempts || []).map((item: any) => Number(item?.id || 0)).filter((value: number) => Number.isInteger(value) && value > 0);
+  const resultRows = attemptIds.length
+    ? await strapi.db.query(ASSESSMENT_RESULT_UID).findMany({
+        where: mergeTenantWhere({ attempt: { id: { $in: attemptIds } }, isCurrent: true }, tenantId),
+        populate: ['attempt'],
+        orderBy: [{ scoredAt: 'desc' }, { id: 'desc' }],
+      })
+    : [];
+  const resultByAttemptId = new Map<number, any>();
+  for (const row of resultRows || []) {
+    const attemptId = relationId(row?.attempt);
+    if (attemptId > 0 && !resultByAttemptId.has(attemptId)) resultByAttemptId.set(attemptId, row);
+  }
   const now = Date.now();
   const attemptsByCandidate = new Map<number, any[]>();
+  const grantsByCandidate = new Map<number, any[]>();
   for (const attempt of attempts || []) {
     const match = /^exam-session:\d+:(\d+):candidate:(\d+)/.exec(String(attempt.sourceRef || '').trim());
     if (!match) continue;
@@ -1049,9 +1417,18 @@ export async function inspectSessionMonitoring(ctx: any) {
     if (!attemptsByCandidate.has(candidateId)) attemptsByCandidate.set(candidateId, []);
     attemptsByCandidate.get(candidateId)!.push(attempt);
   }
+  for (const grant of retryGrants || []) {
+    const candidateId = relationId(grant.sessionCandidate);
+    if (!candidateId) continue;
+    if (!grantsByCandidate.has(candidateId)) grantsByCandidate.set(candidateId, []);
+    grantsByCandidate.get(candidateId)!.push(grant);
+  }
 
   const rows = (candidates || []).map((candidate: any) => {
     const candidateAttempts = attemptsByCandidate.get(Number(candidate.id)) || [];
+    const candidateGrants = grantsByCandidate.get(Number(candidate.id)) || [];
+    const pendingGrant = candidateGrants.find((item: any) => String(item.status || '').toLowerCase() === 'pending') || null;
+    const latestGrant = candidateGrants[0] || null;
     const latest = candidateAttempts[0] || null;
     let displayStatus = 'not_started';
     if (latest) {
@@ -1061,6 +1438,9 @@ export async function inspectSessionMonitoring(ctx: any) {
       else if (latest.expiresAt && new Date(latest.expiresAt).getTime() < now) displayStatus = 'expired';
       else if (['created', 'in_progress'].includes(String(latest.status))) displayStatus = 'in_progress';
     }
+    if (pendingGrant?.id && !isActiveInProgressAttempt(latest, now)) displayStatus = 'retry_granted';
+    const canGrantRetry = Boolean(latest?.id) && !pendingGrant?.id && !isActiveInProgressAttempt(latest, now)
+      && !['cancelled'].includes(String(latest?.status || '').toLowerCase());
     const answerCount = latest?.answers?.length
       ? latest.answers.length
       : 0;
@@ -1083,13 +1463,38 @@ export async function inspectSessionMonitoring(ctx: any) {
       answerCount,
       totalQuestions,
       displayStatus,
-      needsAction: displayStatus === 'expired',
+      needsAction: canGrantRetry,
+      retryGrant: latestGrant ? {
+        id: latestGrant.id,
+        documentId: latestGrant.documentId || null,
+        status: latestGrant.status || 'pending',
+        reason: latestGrant.reason || null,
+        reasonCode: latestGrant.reasonCode || 'other',
+        note: latestGrant.note || null,
+        grantedAt: latestGrant.grantedAt || null,
+        grantedByUserId: relationId(latestGrant.grantedBy) || null,
+        usedAt: latestGrant.usedAt || null,
+        usedAttemptId: relationId(latestGrant.usedAttempt) || null,
+      } : null,
       latestAttempt: latest ? {
         id: latest.id,
         documentId: latest.documentId || null,
         status: latest.status || null,
         examMode: latest.examMode || null,
       } : null,
+      latestResult: latest?.id ? (() => {
+        const latestResult = resultByAttemptId.get(Number(latest.id)) || null;
+        if (!latestResult?.id) return null;
+        return {
+          id: latestResult.id,
+          documentId: latestResult.documentId || null,
+          status: latestResult.status || null,
+          rawScore: latestResult.rawScore ?? null,
+          maxScore: latestResult.maxScore ?? null,
+          scoredAt: latestResult.scoredAt || null,
+        };
+      })() : null,
+      publicationStatus: examResultPublicationStatusFromSession(session),
     };
   });
 
@@ -1099,6 +1504,7 @@ export async function inspectSessionMonitoring(ctx: any) {
     inProgress: rows.filter((row: any) => row.displayStatus === 'in_progress').length,
     submitted: rows.filter((row: any) => row.displayStatus === 'submitted').length,
     expired: rows.filter((row: any) => row.displayStatus === 'expired').length,
+    retryGranted: rows.filter((row: any) => row.displayStatus === 'retry_granted').length,
     needsAction: rows.filter((row: any) => row.needsAction).length,
   };
   return { sessionId: session.id, sessionDocumentId: session.documentId || null, sessionCode: session.code || '', serverTime: new Date(now).toISOString(), counts, rows };
@@ -1110,11 +1516,20 @@ export async function grantExamRetry(ctx: any) {
   if (!session?.id) throw Object.assign(new Error('Phiên thi không tồn tại'), { status: 404 });
   if (String(session.status || '').toLowerCase() !== 'ready') throw Object.assign(new Error('Chỉ có thể cấp thi lại cho phiên đã chốt'), { status: 409 });
   if (String(session.settings?.examMode || '').toLowerCase() !== 'official') throw Object.assign(new Error('Chỉ cấp thi lại cho phiên thi chính thức'), { status: 409 });
+  if (examAccessStatusFromSession(session) !== 'open') throw Object.assign(new Error('Phiên thi chưa mở tiếp nhận hoặc đã đóng'), { status: 409 });
+  const now = Date.now();
+  if (session.startAt && now < new Date(session.startAt).getTime()) throw Object.assign(new Error('Chưa đến thời gian mở phiên thi'), { status: 409 });
+  if (session.endAt && now > new Date(session.endAt).getTime()) throw Object.assign(new Error('Phiên thi đã kết thúc'), { status: 409 });
 
   const payload = requestData(ctx);
   const candidateRef = payload?.candidateId ?? payload?.candidateDocumentId ?? ctx.params?.candidateId;
-  const reason = String(payload?.reason || '').trim();
-  if (!reason) throw Object.assign(new Error('Lý do cấp lượt thi lại là bắt buộc'), { status: 400 });
+  const reasonCode = String(payload?.reasonCode || 'other').trim().toLowerCase();
+  const note = String(payload?.note || '').trim();
+  const reasonText = String(payload?.reason || note || '').trim();
+  if (!reasonText && !reasonCode) throw Object.assign(new Error('Lý do cấp lượt thi lại là bắt buộc'), { status: 400 });
+  const allowedReasonCodes = ['technical_issue', 'makeup', 'improvement', 'admin_decision', 'other'];
+  if (!allowedReasonCodes.includes(reasonCode)) throw Object.assign(new Error('Mã lý do cấp lượt thi lại không hợp lệ'), { status: 400 });
+  const finalReason = reasonText || reasonCode;
   const candidate = await strapi.db.query(CANDIDATE_UID).findOne({
     where: mergeTenantWhere({ $and: [whereByParam(candidateRef), { assessmentSession: { id: session.id } }] }, tenantId),
     populate: ['learner', 'assessmentSession'],
@@ -1151,12 +1566,40 @@ export async function grantExamRetry(ctx: any) {
     } as any);
     const previousAttempt = previousAttempts?.[0];
     if (!previousAttempt?.id) throw Object.assign(new Error('Không có Attempt để cấp thi lại'), { status: 409 });
-    if (['submitted', 'cancelled'].includes(String(previousAttempt.status))) {
-      throw Object.assign(new Error('Không cấp tự động thi lại cho Attempt đã nộp hoặc đã hủy'), { status: 409 });
+    if (isActiveInProgressAttempt(previousAttempt)) {
+      throw Object.assign(new Error('Attempt gần nhất vẫn đang làm bài hợp lệ, chưa thể cấp lượt mới'), { status: 409 });
     }
-    const expired = previousAttempt.status === 'expired'
-      || (previousAttempt.expiresAt && new Date(previousAttempt.expiresAt).getTime() < Date.now());
-    if (!expired) throw Object.assign(new Error('Chỉ cấp thi lại khi Attempt đã hết thời gian'), { status: 409 });
+    if (String(previousAttempt.status || '').toLowerCase() === 'cancelled') {
+      throw Object.assign(new Error('Attempt gần nhất đang bị hủy, cần xử lý nghiệp vụ trước khi cấp lượt mới'), { status: 409 });
+    }
+
+    const assignment = await strapi.db.query(ASSIGNMENT_UID).findOne({
+      where: mergeTenantWhere({
+        assessmentSession: { id: session.id },
+        sessionCandidate: { id: candidate.id },
+      }, tenantId),
+      populate: ['sessionExamForm'],
+      transacting: trx,
+    } as any);
+    if (!assignment?.id) throw Object.assign(new Error('Chưa có assignment đề thi cho thí sinh'), { status: 409 });
+    if (String(assignment?.assignmentStatus || '').toLowerCase() !== 'confirmed') {
+      throw Object.assign(new Error('Assignment đề thi chưa được xác nhận'), { status: 409 });
+    }
+    const form = assignment?.sessionExamForm;
+    if (!form?.id || String(form?.status || '').toLowerCase() !== 'locked' || !form?.snapshot || !form?.snapshotHash) {
+      throw Object.assign(new Error('Session Exam Form chưa khóa hoặc snapshot không hợp lệ'), { status: 409 });
+    }
+    const actualHash = createHash('sha256').update(canonicalJson(form.snapshot)).digest('hex');
+    if (actualHash !== String(form.snapshotHash)) {
+      throw Object.assign(new Error('Session Exam Form snapshot không toàn vẹn'), { status: 409 });
+    }
+
+    const previousResult = await strapi.db.query(ASSESSMENT_RESULT_UID).findOne({
+      where: mergeTenantWhere({ attempt: { id: previousAttempt.id }, isCurrent: true }, tenantId),
+      select: ['id', 'rawScore', 'maxScore'],
+      orderBy: [{ scoredAt: 'desc' }, { id: 'desc' }],
+      transacting: trx,
+    } as any);
 
     const grantKey = randomUUID();
     const grant = await strapi.db.query(RETRY_GRANT_UID).create({
@@ -1166,7 +1609,13 @@ export async function grantExamRetry(ctx: any) {
         sessionCandidate: candidate.id,
         learner: relationId(candidate.learner),
         previousAttempt: previousAttempt.id,
-        reason,
+        reason: finalReason,
+        reasonCode,
+        note: note || null,
+        previousAttemptStatus: String(previousAttempt.status || ''),
+        previousScore: previousResult?.rawScore ?? null,
+        previousMaxScore: previousResult?.maxScore ?? null,
+        previousPublishedResultVisible: examResultPublicationStatusFromSession(session) === 'published',
         status: 'pending',
         grantKey,
         grantedBy: user.id,
@@ -1182,6 +1631,7 @@ export async function grantExamRetry(ctx: any) {
       grantKey,
       previousAttemptId: previousAttempt.id,
       candidateId: candidate.id,
+      reasonCode: grant.reasonCode || reasonCode,
     };
   });
   strapi.log.info(`[exam-retry] tenant=${tenantId} session=${session.id} candidate=${candidate.id} actor=${user.id}`);
@@ -1460,4 +1910,590 @@ export async function closeExam(ctx: any, campaignRef?: unknown) {
     results.push(result);
   }
   return { sessions: results, totals: { sessions: results.length, successful: results.filter((row) => row.status === 'success').length, failed: results.filter((row) => row.status === 'failed').length } };
+}
+
+export async function inspectSessionResults(ctx: any) {
+  const { tenantId } = await authorize(ctx);
+  const session = await loadSession(sessionRefFromContext(ctx), tenantId);
+  if (!session?.id) throw Object.assign(new Error('Phiên thi không tồn tại'), { status: 404 });
+  const rows = await buildSessionResultRows(session, tenantId);
+  const publicationStatus = examResultPublicationStatusFromSession(session);
+  const totals = {
+    totalCandidates: rows.length,
+    notStarted: rows.filter((row: any) => row.workflowState === 'not_started').length,
+    inProgress: rows.filter((row: any) => row.workflowState === 'in_progress').length,
+    submitted: rows.filter((row: any) => row.workflowState === 'submitted').length,
+    scoring: rows.filter((row: any) => row.workflowState === 'scoring').length,
+    ambiguous: rows.filter((row: any) => row.workflowState === 'result_selection_ambiguous').length,
+    manualPending: rows.filter((row: any) => row.workflowState === 'manual_scoring_pending').length,
+    speakingPending: rows.filter((row: any) => ['speaking_pending', 'speaking_in_review'].includes(row.workflowState)).length,
+    confirmationPending: rows.filter((row: any) => row.workflowState === 'confirmation_pending').length,
+    provisionalReady: rows.filter((row: any) => row.workflowState === 'provisional_ready').length,
+    confirmed: rows.filter((row: any) => row.workflowState === 'confirmed').length,
+  };
+  return {
+    sessionId: Number(session.id),
+    sessionDocumentId: session.documentId || null,
+    sessionCode: session.code || '',
+    publicationStatus,
+    publishedAt: session?.settings?.examResultPublishedAt || null,
+    publishedByUserId: Number(session?.settings?.examResultPublishedByUserId || 0) || null,
+    totals,
+    rows,
+  };
+}
+
+export async function inspectSessionResultProcessing(ctx: any) {
+  const { tenantId } = await authorize(ctx);
+  const session = await loadSession(sessionRefFromContext(ctx), tenantId);
+  if (!session?.id) throw Object.assign(new Error('Phiên thi không tồn tại'), { status: 404 });
+  const rows = await buildSessionResultRows(session, tenantId);
+  const issues = rows
+    .map((row: any) => {
+      const attempt = row?.latestAttempt || null;
+      const result = row?.result || null;
+      const workflowState = String(row?.workflowState || '');
+      const issue = buildProcessingIssue(attempt, result, workflowState);
+      if (!attempt?.id || !issue) return null;
+      return {
+        candidateId: row.candidateId,
+        candidateDocumentId: row.candidateDocumentId || null,
+        studentCode: row.studentCode || '',
+        fullName: row.fullName || '',
+        attemptId: attempt.id,
+        attemptDocumentId: attempt.documentId || null,
+        attemptStatus: attempt.status || null,
+        examAttemptSequence: attempt.examAttemptSequence || null,
+        submittedAt: attempt.submittedAt || null,
+        workflowState,
+        issueCode: issue,
+        issueMessage:
+          issue === 'missing_scoring_snapshot_recoverable' ? 'Attempt thiếu scoringSnapshot nhưng có snapshot bất biến từ đề đã chốt để chấm bù'
+            : issue === 'missing_scoring_snapshot' ? 'Attempt thiếu scoringSnapshot'
+            : issue === 'invalid_scoring_snapshot' ? 'Scoring snapshot không hợp lệ'
+              : issue === 'grading_not_executed_or_failed' ? 'Đã nộp nhưng chưa có bản ghi kết quả chấm'
+                : issue === 'manual_scoring_pending' ? 'Đang chờ chấm tay'
+                  : issue === 'speaking_pending' ? 'Đang chờ Speaking hoặc đánh giá Speaking'
+                    : issue === 'confirmation_pending' ? 'Đang chờ xác nhận kết quả'
+                      : 'Attempt chưa đủ điều kiện xử lý',
+        answerCount: Number(attempt?.answerCount || 0),
+        snapshotQuestionCount: Number(attempt?.snapshotQuestionCount || 0),
+        scoringQuestionCount: Number(attempt?.scoringQuestionCount || 0),
+        canRegrade: ['missing_scoring_snapshot_recoverable', 'grading_not_executed_or_failed'].includes(issue),
+      };
+    })
+    .filter(Boolean);
+  return {
+    sessionId: Number(session.id),
+    sessionDocumentId: session.documentId || null,
+    sessionCode: session.code || '',
+    totals: {
+      issues: issues.length,
+      regradeEligible: issues.filter((item: any) => item.canRegrade).length,
+    },
+    issues,
+  };
+}
+
+export async function regradeSessionPendingResults(ctx: any) {
+  const { tenantId, user } = await authorize(ctx);
+  const session = await loadSession(sessionRefFromContext(ctx), tenantId);
+  if (!session?.id) throw Object.assign(new Error('Phiên thi không tồn tại'), { status: 404 });
+  const payload = requestData(ctx);
+  const requestedAttemptIds = Array.isArray(payload?.attemptIds) ? payload.attemptIds : [];
+  if (!requestedAttemptIds.length) throw Object.assign(new Error('Vui lòng chọn ít nhất một attempt để chấm bù'), { status: 400 });
+  const report = await inspectSessionResultProcessing(ctx);
+  const eligibleById = new Map<number, any>();
+  for (const issue of report.issues || []) {
+    if (issue.canRegrade) eligibleById.set(Number(issue.attemptId), issue);
+  }
+  const results: any[] = [];
+  for (const item of requestedAttemptIds) {
+    const attemptId = Number(item);
+    const eligible = eligibleById.get(attemptId);
+    if (!eligible) {
+      results.push({ attemptId, status: 'skipped', message: 'Attempt không đủ điều kiện chấm bù' });
+      continue;
+    }
+    try {
+      await withAttemptLock(attemptId, async () => {
+        await scoreAssessmentAttempt(attemptId, tenantId, { scoringVersion: 1 });
+      });
+      results.push({
+        attemptId,
+        attemptDocumentId: eligible.attemptDocumentId || null,
+        studentCode: eligible.studentCode || '',
+        fullName: eligible.fullName || '',
+        status: 'success',
+      });
+    } catch (error: any) {
+      results.push({
+        attemptId,
+        attemptDocumentId: eligible.attemptDocumentId || null,
+        studentCode: eligible.studentCode || '',
+        fullName: eligible.fullName || '',
+        status: 'failed',
+        message: error?.message || 'Không thể chấm bù attempt',
+      });
+    }
+  }
+  strapi.log.info(`[exam-results-regrade] tenant=${tenantId} session=${session.id} actor=${user.id} total=${results.length} success=${results.filter((item) => item.status === 'success').length} failed=${results.filter((item) => item.status === 'failed').length}`);
+  return {
+    sessionId: Number(session.id),
+    sessionDocumentId: session.documentId || null,
+    sessionCode: session.code || '',
+    results,
+    totals: {
+      total: results.length,
+      success: results.filter((item) => item.status === 'success').length,
+      failed: results.filter((item) => item.status === 'failed').length,
+      skipped: results.filter((item) => item.status === 'skipped').length,
+    },
+  };
+}
+
+export async function inspectSessionAttemptReview(ctx: any) {
+  const { tenantId } = await authorize(ctx);
+  const session = await loadSession(sessionRefFromContext(ctx), tenantId);
+  if (!session?.id) throw Object.assign(new Error('Phiên thi không tồn tại'), { status: 404 });
+  const attemptRef = attemptRefFromContext(ctx);
+  if (!attemptRef) throw Object.assign(new Error('Thiếu tham số attempt'), { status: 400 });
+
+  const targetAttempt = await strapi.db.query(ASSESSMENT_ATTEMPT_UID).findOne({
+    where: mergeTenantWhere({
+      $and: [
+        whereByParam(attemptRef),
+        {
+          sourceType: 'exam',
+          sourceRef: { $contains: `exam-session:${tenantId}:${session.id}:candidate:` },
+        },
+      ],
+    }, tenantId),
+    populate: ['answers'],
+  });
+  if (!targetAttempt?.id) throw Object.assign(new Error('Attempt không thuộc phiên thi hiện tại hoặc không tồn tại'), { status: 404 });
+
+  const parsedRef = parseExamAttemptSourceRef(targetAttempt.sourceRef);
+  if (!parsedRef || parsedRef.sessionId !== Number(session.id)) {
+    throw Object.assign(new Error('Attempt không thuộc phiên thi hiện tại'), { status: 404 });
+  }
+
+  const candidate = await strapi.db.query(CANDIDATE_UID).findOne({
+    where: mergeTenantWhere({ id: parsedRef.candidateId, assessmentSession: { id: session.id } }, tenantId),
+    populate: ['learner'],
+  });
+  if (!candidate?.id) throw Object.assign(new Error('Không tìm thấy thí sinh của attempt trong phiên thi'), { status: 404 });
+
+  const candidateAttemptRef = `exam-session:${tenantId}:${session.id}:candidate:${candidate.id}`;
+  const candidateAttempts = await strapi.db.query(ASSESSMENT_ATTEMPT_UID).findMany({
+    where: mergeTenantWhere({
+      sourceType: 'exam',
+      sourceRef: { $contains: candidateAttemptRef },
+    }, tenantId),
+    populate: ['answers'],
+    orderBy: [{ startedAt: 'desc' }, { id: 'desc' }],
+  });
+
+  const attemptIds = (candidateAttempts || []).map((attempt: any) => Number(attempt.id)).filter((id: number) => Number.isInteger(id) && id > 0);
+  const resultRows = attemptIds.length
+    ? await strapi.db.query(ASSESSMENT_RESULT_UID).findMany({
+        where: mergeTenantWhere({ attempt: { id: { $in: attemptIds } }, isCurrent: true }, tenantId),
+        populate: ['attempt'],
+        orderBy: [{ scoredAt: 'desc' }, { id: 'desc' }],
+      })
+    : [];
+  const resultByAttemptId = new Map<number, any>();
+  for (const result of resultRows || []) {
+    const attemptId = relationId(result?.attempt);
+    if (attemptId > 0 && !resultByAttemptId.has(attemptId)) resultByAttemptId.set(attemptId, result);
+  }
+
+  const selectedAttemptId = Number(targetAttempt.id);
+  const selectedResult = resultByAttemptId.get(selectedAttemptId) || null;
+  const detail = selectedResult?.id ? await getAssessmentResultDetail(selectedResult.id, tenantId) : null;
+
+  return {
+    session: {
+      id: Number(session.id),
+      documentId: session.documentId || null,
+      code: session.code || '',
+      name: session.name || '',
+    },
+    candidate: {
+      id: Number(candidate.id),
+      documentId: candidate.documentId || null,
+      studentCode: candidate.studentCode || candidate?.learner?.code || '',
+      fullName: candidate.fullName || candidate?.learner?.fullName || '',
+      attemptCount: Number(candidateAttempts.length || 0),
+    },
+    selectedAttempt: {
+      id: selectedAttemptId,
+      documentId: targetAttempt.documentId || null,
+      status: targetAttempt.status || null,
+      startedAt: targetAttempt.startedAt || null,
+      submittedAt: targetAttempt.submittedAt || null,
+      examAttemptSequence: targetAttempt.examAttemptSequence || null,
+      answerCount: Array.isArray(targetAttempt.answers) ? targetAttempt.answers.length : 0,
+      snapshotQuestionCount: countSnapshotQuestions(targetAttempt.definitionSnapshot),
+      scoringQuestionCount: countScoringQuestions(targetAttempt.scoringSnapshot),
+      resultId: selectedResult?.id || null,
+      resultDocumentId: selectedResult?.documentId || null,
+    },
+    attemptHistory: (candidateAttempts || []).map((attempt: any) => {
+      const attemptResult = resultByAttemptId.get(Number(attempt.id)) || null;
+      return {
+        id: Number(attempt.id),
+        documentId: attempt.documentId || null,
+        status: attempt.status || null,
+        startedAt: attempt.startedAt || null,
+        submittedAt: attempt.submittedAt || null,
+        examAttemptSequence: attempt.examAttemptSequence || null,
+        answerCount: Array.isArray(attempt.answers) ? attempt.answers.length : 0,
+        snapshotQuestionCount: countSnapshotQuestions(attempt.definitionSnapshot),
+        scoringQuestionCount: countScoringQuestions(attempt.scoringSnapshot),
+        rawScore: attemptResult?.rawScore ?? null,
+        maxScore: attemptResult?.maxScore ?? null,
+        resultStatus: attemptResult?.status || null,
+        isCurrentResult: attemptResult?.isCurrent !== false,
+      };
+    }),
+    review: detail ? {
+      result: detail.result,
+      versionConfig: detail.versionConfig,
+      reviewItems: detail.reviewItems,
+      manualScoringItems: detail.manualScoringItems,
+    } : null,
+  };
+}
+
+function normalizeAttemptRefs(value: any): Array<string | number> {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((item) => {
+      if (item === null || item === undefined || item === '') return null;
+      if (typeof item === 'number') return Number(item);
+      const text = String(item).trim();
+      if (!text) return null;
+      return /^[0-9]+$/.test(text) ? Number(text) : text;
+    })
+    .filter(Boolean) as Array<string | number>;
+}
+
+async function loadSessionAttemptsByRefs(session: any, tenantId: number | string, refs: Array<string | number>) {
+  const filters = refs.map((ref) => whereByParam(ref)).filter(Boolean);
+  if (!filters.length) return [];
+  return strapi.db.query(ASSESSMENT_ATTEMPT_UID).findMany({
+    where: mergeTenantWhere({
+      $and: [
+        { sourceType: 'exam' },
+        { sourceRef: { $contains: `exam-session:${tenantId}:${session.id}:candidate:` } },
+        { $or: filters },
+      ],
+    }, tenantId),
+    select: ['id', 'documentId', 'status', 'sourceRef', 'submittedAt', 'examAttemptSequence'],
+    orderBy: [{ id: 'asc' }],
+  });
+}
+
+function buildRescoreEligibility(session: any, preview: any) {
+  if (examResultPublicationStatusFromSession(session) === 'published') {
+    return { canRescore: false, reasonCode: 'result_already_published', reason: 'Phiên đã công bố kết quả, không thể chấm lại trực tiếp' };
+  }
+  if (!preview?.currentResult?.id) {
+    return { canRescore: false, reasonCode: 'missing_current_result', reason: 'Attempt chưa có kết quả chấm hiện hành' };
+  }
+  if (preview?.guard?.confirmationLocked) {
+    return { canRescore: false, reasonCode: 'confirmed_result_locked', reason: 'Kết quả đã xác nhận, cần workflow phê duyệt riêng' };
+  }
+  if (preview?.guard?.hasManualScored || preview?.guard?.hasPendingManual) {
+    return { canRescore: false, reasonCode: 'manual_scoring_locked', reason: 'Attempt có chấm tay hoặc đang chờ chấm tay, không chấm lại tự động' };
+  }
+  if (!preview?.guard?.hasDifference) {
+    return { canRescore: false, reasonCode: 'no_difference', reason: 'Điểm hiện tại đã khớp với kết quả dự kiến' };
+  }
+  return { canRescore: true, reasonCode: null, reason: null };
+}
+
+export async function previewSessionResultRescore(ctx: any) {
+  const { tenantId } = await authorize(ctx);
+  const session = await loadSession(sessionRefFromContext(ctx), tenantId);
+  if (!session?.id) throw Object.assign(new Error('Phiên thi không tồn tại'), { status: 404 });
+
+  const payload = requestData(ctx);
+  const requestedRefs = normalizeAttemptRefs(payload?.attemptIds);
+  const baseRows = await buildSessionResultRows(session, tenantId);
+  const candidateByAttemptId = new Map<number, any>();
+  const candidateByAttemptDocumentId = new Map<string, any>();
+  const autoAttemptRefs: Array<string | number> = [];
+  for (const row of baseRows) {
+    const latestAttempt = row?.latestAttempt;
+    const currentResultAttempt = row?.currentResultAttempt;
+    for (const attempt of [latestAttempt, currentResultAttempt]) {
+      if (!attempt?.id) continue;
+      candidateByAttemptId.set(Number(attempt.id), row);
+      if (attempt.documentId) candidateByAttemptDocumentId.set(String(attempt.documentId), row);
+    }
+    if (currentResultAttempt?.id && row?.result?.id) {
+      autoAttemptRefs.push(currentResultAttempt.documentId || Number(currentResultAttempt.id));
+    } else if (latestAttempt?.id && String(latestAttempt.status || '').toLowerCase() === 'submitted' && row?.result?.id) {
+      autoAttemptRefs.push(latestAttempt.documentId || Number(latestAttempt.id));
+    }
+  }
+  const refs = requestedRefs.length ? requestedRefs : autoAttemptRefs;
+  if (!refs.length) {
+    return {
+      sessionId: Number(session.id),
+      sessionDocumentId: session.documentId || null,
+      sessionCode: session.code || '',
+      publicationStatus: examResultPublicationStatusFromSession(session),
+      totals: { checked: 0, differs: 0, eligible: 0, blocked: 0 },
+      attempts: [],
+    };
+  }
+
+  const attempts = await loadSessionAttemptsByRefs(session, tenantId, refs);
+  const reportRows: any[] = [];
+  for (const attempt of attempts) {
+    const candidateRow = candidateByAttemptId.get(Number(attempt.id))
+      || candidateByAttemptDocumentId.get(String(attempt.documentId || ''))
+      || null;
+    try {
+      const preview = await previewAssessmentAttemptRescore(attempt.id, tenantId);
+      const eligibility = buildRescoreEligibility(session, preview);
+      reportRows.push({
+        candidateId: candidateRow?.candidateId || null,
+        studentCode: candidateRow?.studentCode || '',
+        fullName: candidateRow?.fullName || '',
+        attemptId: Number(attempt.id),
+        attemptDocumentId: attempt.documentId || null,
+        attemptStatus: attempt.status || null,
+        currentResultId: preview?.currentResult?.id || null,
+        currentResultDocumentId: preview?.currentResult?.documentId || null,
+        currentResultScoredAt: preview?.currentResult?.scoredAt || null,
+        currentScore: preview?.currentResult?.rawScore ?? null,
+        currentMaxScore: preview?.currentResult?.maxScore ?? null,
+        previewScore: preview?.previewResult?.rawScore ?? null,
+        previewMaxScore: preview?.previewResult?.maxScore ?? null,
+        deltaScore: preview?.scoreDelta?.rawScoreDelta ?? 0,
+        changedQuestionCount: Number(preview?.scoreDelta?.changedQuestionCount || 0),
+        hasDifference: preview?.guard?.hasDifference === true,
+        canRescore: eligibility.canRescore,
+        blockedReasonCode: eligibility.reasonCode,
+        blockedReason: eligibility.reason,
+      });
+    } catch (error: any) {
+      reportRows.push({
+        candidateId: candidateRow?.candidateId || null,
+        studentCode: candidateRow?.studentCode || '',
+        fullName: candidateRow?.fullName || '',
+        attemptId: Number(attempt.id),
+        attemptDocumentId: attempt.documentId || null,
+        attemptStatus: attempt.status || null,
+        currentResultId: null,
+        currentResultDocumentId: null,
+        currentResultScoredAt: null,
+        currentScore: null,
+        currentMaxScore: null,
+        previewScore: null,
+        previewMaxScore: null,
+        deltaScore: 0,
+        changedQuestionCount: 0,
+        hasDifference: false,
+        canRescore: false,
+        blockedReasonCode: 'preview_failed',
+        blockedReason: error?.message || 'Không thể kiểm tra chênh lệch điểm',
+      });
+    }
+  }
+
+  return {
+    sessionId: Number(session.id),
+    sessionDocumentId: session.documentId || null,
+    sessionCode: session.code || '',
+    publicationStatus: examResultPublicationStatusFromSession(session),
+    totals: {
+      checked: reportRows.length,
+      differs: reportRows.filter((item) => item.hasDifference).length,
+      eligible: reportRows.filter((item) => item.canRescore).length,
+      blocked: reportRows.filter((item) => !item.canRescore).length,
+    },
+    attempts: reportRows,
+  };
+}
+
+export async function executeSessionResultRescore(ctx: any) {
+  const { tenantId, user } = await authorize(ctx);
+  const session = await loadSession(sessionRefFromContext(ctx), tenantId);
+  if (!session?.id) throw Object.assign(new Error('Phiên thi không tồn tại'), { status: 404 });
+
+  const payload = requestData(ctx);
+  const reason = String(payload?.reason || '').trim() || 'Chấm lại do khắc phục lỗi đối chiếu Assessment Answer và scoringSnapshot.';
+  const requested = Array.isArray(payload?.attempts) ? payload.attempts : [];
+  if (!requested.length) throw Object.assign(new Error('Vui lòng chọn ít nhất một attempt để chấm lại'), { status: 400 });
+
+  const refs = requested.map((item) => item?.attemptId ?? item?.attemptDocumentId).filter(Boolean);
+  const attempts = await loadSessionAttemptsByRefs(session, tenantId, normalizeAttemptRefs(refs));
+  const attemptById = new Map<number, any>();
+  const attemptByDoc = new Map<string, any>();
+  for (const attempt of attempts) {
+    attemptById.set(Number(attempt.id), attempt);
+    if (attempt.documentId) attemptByDoc.set(String(attempt.documentId), attempt);
+  }
+
+  const rows = await buildSessionResultRows(session, tenantId);
+  const candidateByAttemptId = new Map<number, any>();
+  const candidateByAttemptDocumentId = new Map<string, any>();
+  for (const row of rows) {
+    const attempt = row?.latestAttempt;
+    if (!attempt?.id) continue;
+    candidateByAttemptId.set(Number(attempt.id), row);
+    if (attempt.documentId) candidateByAttemptDocumentId.set(String(attempt.documentId), row);
+  }
+
+  const results: any[] = [];
+  for (const item of requested) {
+    const ref = item?.attemptId ?? item?.attemptDocumentId;
+    const attempt = attemptById.get(Number(ref)) || attemptByDoc.get(String(ref || '')) || null;
+    if (!attempt?.id) {
+      results.push({ attemptId: Number(ref) || null, attemptDocumentId: typeof ref === 'string' ? ref : null, status: 'blocked', message: 'Attempt không thuộc phiên hiện tại' });
+      continue;
+    }
+    const candidateRow = candidateByAttemptId.get(Number(attempt.id)) || candidateByAttemptDocumentId.get(String(attempt.documentId || '')) || null;
+    const expectedResultId = Number(item?.expectedResultId || 0) || null;
+    const expectedScoredAt = item?.expectedScoredAt ? String(item.expectedScoredAt) : null;
+    try {
+      const outcome = await withAttemptLock(Number(attempt.id), async () => {
+        const preview = await previewAssessmentAttemptRescore(attempt.id, tenantId);
+        const eligibility = buildRescoreEligibility(session, preview);
+        if (!eligibility.canRescore) {
+          return {
+            status: 'blocked',
+            message: eligibility.reason,
+            oldScore: preview?.currentResult?.rawScore ?? null,
+            oldMaxScore: preview?.currentResult?.maxScore ?? null,
+            changedQuestionCount: Number(preview?.scoreDelta?.changedQuestionCount || 0),
+          };
+        }
+        if ((expectedResultId && Number(preview?.currentResult?.id || 0) !== expectedResultId)
+          || (expectedScoredAt && String(preview?.currentResult?.scoredAt || '') !== expectedScoredAt)) {
+          return {
+            status: 'blocked',
+            message: 'Kết quả đã thay đổi sau khi preview, vui lòng kiểm tra lại trước khi chấm lại',
+            oldScore: preview?.currentResult?.rawScore ?? null,
+            oldMaxScore: preview?.currentResult?.maxScore ?? null,
+            changedQuestionCount: Number(preview?.scoreDelta?.changedQuestionCount || 0),
+          };
+        }
+        const rescored = await rescoreAssessmentAttempt(attempt.id, tenantId, { scoringVersion: Number(preview?.currentResult?.scoringVersion || 1) || 1 });
+        strapi.log.info(`[exam-results-rescore] tenant=${tenantId} session=${session.id} attempt=${attempt.id} actor=${user.id} reason=${JSON.stringify(reason)} oldScore=${preview?.currentResult?.rawScore ?? 'null'} newScore=${rescored?.rawScore ?? 'null'} maxScore=${rescored?.maxScore ?? 'null'} changedQuestions=${Number(preview?.scoreDelta?.changedQuestionCount || 0)}`);
+        return {
+          status: 'success',
+          message: 'Đã chấm lại thành công',
+          oldScore: preview?.currentResult?.rawScore ?? null,
+          oldMaxScore: preview?.currentResult?.maxScore ?? null,
+          newScore: rescored?.rawScore ?? null,
+          newMaxScore: rescored?.maxScore ?? null,
+          changedQuestionCount: Number(preview?.scoreDelta?.changedQuestionCount || 0),
+          resultId: rescored?.id || null,
+          resultDocumentId: rescored?.documentId || null,
+        };
+      });
+      results.push({
+        candidateId: candidateRow?.candidateId || null,
+        studentCode: candidateRow?.studentCode || '',
+        fullName: candidateRow?.fullName || '',
+        attemptId: Number(attempt.id),
+        attemptDocumentId: attempt.documentId || null,
+        ...outcome,
+      });
+    } catch (error: any) {
+      results.push({
+        candidateId: candidateRow?.candidateId || null,
+        studentCode: candidateRow?.studentCode || '',
+        fullName: candidateRow?.fullName || '',
+        attemptId: Number(attempt.id),
+        attemptDocumentId: attempt.documentId || null,
+        status: 'failed',
+        message: error?.message || 'Không thể chấm lại attempt',
+      });
+    }
+  }
+
+  return {
+    sessionId: Number(session.id),
+    sessionDocumentId: session.documentId || null,
+    sessionCode: session.code || '',
+    reason,
+    results,
+    totals: {
+      total: results.length,
+      success: results.filter((item) => item.status === 'success').length,
+      blocked: results.filter((item) => item.status === 'blocked').length,
+      failed: results.filter((item) => item.status === 'failed').length,
+    },
+  };
+}
+
+export async function publishSessionResults(ctx: any) {
+  const { tenantId, user } = await authorize(ctx);
+  const session = await loadSession(sessionRefFromContext(ctx), tenantId);
+  if (!session?.id) throw Object.assign(new Error('Phiên thi không tồn tại'), { status: 404 });
+  if (examModeFromSession(session) !== 'official') throw Object.assign(new Error('Chỉ công bố kết quả cho phiên thi chính thức'), { status: 409 });
+
+  let result: any = null;
+  await strapi.db.transaction(async ({ trx }: any) => {
+    await lockSession(Number(session.id), trx);
+    const persisted = await loadSession(session.id, tenantId, trx);
+    if (!persisted?.id) throw Object.assign(new Error('Phiên thi không tồn tại'), { status: 404 });
+    const alreadyPublished = examResultPublicationStatusFromSession(persisted) === 'published';
+    const rows = await buildSessionResultRows(persisted, tenantId);
+    const blocked = rows.filter((row: any) =>
+      ['scoring', 'manual_scoring_pending', 'speaking_pending', 'speaking_in_review', 'confirmation_pending', 'result_selection_ambiguous'].includes(row.workflowState),
+    );
+    const ready = rows.filter((row: any) => ['provisional_ready', 'confirmed'].includes(row.workflowState));
+    if (!ready.length) throw Object.assign(new Error('Chưa có kết quả đủ điều kiện công bố'), { status: 409 });
+    if (blocked.length) {
+      throw Object.assign(new Error(`Còn ${blocked.length} thí sinh chưa đủ điều kiện công bố kết quả`), { status: 409 });
+    }
+    const readyCandidateSnapshot = rows.reduce((acc: Record<string, any>, row: any) => {
+      const candidateId = Number(row?.candidateId || 0);
+      const attemptId = Number(row?.currentResultAttempt?.id || 0);
+      if (!candidateId || !attemptId) return acc;
+      acc[String(candidateId)] = {
+        attemptId,
+        attemptDocumentId: row?.currentResultAttempt?.documentId || null,
+        resultId: Number(row?.result?.id || 0) || null,
+      };
+      return acc;
+    }, {});
+    const existingPublishedCandidates = readPublishedCandidateSnapshot(persisted?.settings || {});
+    const publishedCandidates = { ...existingPublishedCandidates, ...readyCandidateSnapshot };
+    const nowIso = new Date().toISOString();
+    await strapi.db.query(SESSION_UID).update({
+      where: { id: persisted.id },
+      data: {
+        settings: mergeSessionSettings(persisted, {
+          examResultPublicationStatus: 'published',
+          examResultPublishedAt: persisted?.settings?.examResultPublishedAt || nowIso,
+          examResultPublishedByUserId: Number(persisted?.settings?.examResultPublishedByUserId || user.id),
+          examResultPublishedUpdatedAt: nowIso,
+          examResultPublishedUpdatedByUserId: Number(user.id),
+          examResultPublishedCandidates: publishedCandidates,
+        }),
+      },
+      transacting: trx,
+    } as any);
+    result = {
+      sessionId: persisted.id,
+      sessionDocumentId: persisted.documentId || null,
+      sessionCode: persisted.code || '',
+      status: 'success',
+      idempotent: alreadyPublished,
+      publicationStatus: 'published',
+      publishedAt: persisted?.settings?.examResultPublishedAt || nowIso,
+      updatedAt: nowIso,
+      publishableCandidates: ready.length,
+    };
+  });
+  return result;
 }

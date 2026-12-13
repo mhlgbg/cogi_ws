@@ -238,6 +238,7 @@ function SectionCard({ section, currentVersionIsDraft, savingSection = false, on
           <div className='small text-body-secondary'>{`Stimulus chung: ${section.stimulus?.title || section.stimulus?.code || 'Không'}`}</div>
           <div className='small text-body-secondary'>{`Số lần nghe: ${section.listenLimit || section.audioPlayLimit || 'Theo câu hỏi'}`}</div>
           <div className='small text-body-secondary'>{`Hiển thị: ${getQuestionDisplayModeLabel(section.questionDisplayMode)}`}</div>
+          <div className='small text-body-secondary'>{section.shuffleQuestions ? '↝ Xáo trộn câu hỏi' : 'Thứ tự cố định'}</div>
           <div className='small text-body-secondary'>{`Hướng dẫn: ${section.instruction ? 'Có' : 'Không'}`}</div>
           <div className='small text-body-secondary'>{`Ảnh hướng dẫn: ${section.instructionImageAsset ? 'Có' : 'Không'}`}</div>
         </div>

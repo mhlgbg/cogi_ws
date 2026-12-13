@@ -54,6 +54,10 @@
       "enum": ["html"],
       "default": "html"
     },
+    "shuffleQuestions": {
+      "type": "boolean",
+      "default": false
+    },
     "audioPlayLimit": {
       "type": "integer"
     },

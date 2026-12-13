@@ -9,6 +9,7 @@ import {
   CCardHeader,
   CCol,
   CFormInput,
+  CFormCheck,
   CFormLabel,
   CFormSelect,
   CFormTextarea,
@@ -34,6 +35,7 @@ import SessionExamFormModal from '../components/SessionExamFormModal'
 import ApplySessionExamFormsModal from '../components/ApplySessionExamFormsModal'
 import AssessmentSessionCandidateImportModal from '../components/AssessmentSessionCandidateImportModal'
 import ExamQualityModal from '../components/ExamQualityModal'
+import StimulusContent from '../../learning-management/components/StimulusContent'
 import { getAssessments, getAssessmentVersions } from '../../assessments/services/assessmentService'
 import {
   addSessionCandidateManual,
@@ -56,7 +58,14 @@ import {
   openAssessmentSessionExam,
   closeAssessmentSessionExam,
   getAssessmentSessionMonitoring,
+  getAssessmentSessionResults,
+  getAssessmentSessionAttemptReview,
+  checkAssessmentSessionResultProcessing,
+  previewAssessmentSessionResultRescore,
+  executeAssessmentSessionResultRescore,
   grantAssessmentSessionRetry,
+  publishAssessmentSessionResults,
+  regradeAssessmentSessionPendingResults,
 } from '../services/examSessionApi'
 
 function normalizeRows(result) {
@@ -110,6 +119,33 @@ function formatStatusLabel(value) {
   return map[status] || status || '—'
 }
 
+function getReviewItemState(item) {
+  const selectedOptionIds = Array.isArray(item?.candidateAnswer?.selectedOptionIds) ? item.candidateAnswer.selectedOptionIds.filter(Boolean) : []
+  const hasTextAnswer = String(item?.answerText || '').trim().length > 0
+  const hasAnswer = selectedOptionIds.length > 0 || hasTextAnswer
+  const status = String(item?.status || '').toLowerCase()
+  const isCorrect = item?.isCorrect
+  const hasScore = item?.awardedPoints !== null && item?.awardedPoints !== undefined
+  const hasProblem = !item?.assessmentQuestionId
+    || (hasAnswer && hasScore && isCorrect === null)
+    || status === 'error'
+    || (status === 'not_scored' && hasAnswer && !item?.manualScoreRequired)
+
+  if (hasProblem) return 'problem'
+  if (!hasAnswer) return 'unanswered'
+  if (isCorrect === true) return 'correct'
+  if (isCorrect === false) return 'wrong'
+  return 'problem'
+}
+
+const RETRY_REASON_OPTIONS = [
+  { value: 'technical_issue', label: 'Sự cố kỹ thuật' },
+  { value: 'makeup', label: 'Thi bù' },
+  { value: 'improvement', label: 'Thi cải thiện kết quả' },
+  { value: 'admin_decision', label: 'Quyết định của cán bộ quản trị' },
+  { value: 'other', label: 'Khác' },
+]
+
 export default function AssessmentSessionDetailPage() {
   const { id, documentId } = useParams()
   const navigate = useNavigate()
@@ -161,9 +197,30 @@ export default function AssessmentSessionDetailPage() {
   const [monitoring, setMonitoring] = useState(null)
   const [loadingMonitoring, setLoadingMonitoring] = useState(false)
   const [retryCandidate, setRetryCandidate] = useState(null)
-  const [retryReason, setRetryReason] = useState('')
+  const [retryReasonCode, setRetryReasonCode] = useState('technical_issue')
+  const [retryReasonNote, setRetryReasonNote] = useState('')
   const [grantingRetry, setGrantingRetry] = useState(false)
   const [historyCandidate, setHistoryCandidate] = useState(null)
+  const [resultsReport, setResultsReport] = useState(null)
+  const [loadingResults, setLoadingResults] = useState(false)
+  const [publishingResults, setPublishingResults] = useState(false)
+  const [showProcessingModal, setShowProcessingModal] = useState(false)
+  const [processingReport, setProcessingReport] = useState(null)
+  const [checkingResultProcessing, setCheckingResultProcessing] = useState(false)
+  const [selectedRegradeAttemptIds, setSelectedRegradeAttemptIds] = useState([])
+  const [regradingPendingResults, setRegradingPendingResults] = useState(false)
+  const [regradeReport, setRegradeReport] = useState(null)
+  const [showAttemptReviewModal, setShowAttemptReviewModal] = useState(false)
+  const [attemptReview, setAttemptReview] = useState(null)
+  const [loadingAttemptReview, setLoadingAttemptReview] = useState(false)
+  const [attemptReviewFilter, setAttemptReviewFilter] = useState('all')
+  const [showRescoreModal, setShowRescoreModal] = useState(false)
+  const [rescorePreviewReport, setRescorePreviewReport] = useState(null)
+  const [selectedRescoreAttemptIds, setSelectedRescoreAttemptIds] = useState([])
+  const [loadingRescorePreview, setLoadingRescorePreview] = useState(false)
+  const [executingRescore, setExecutingRescore] = useState(false)
+  const [rescoreResultReport, setRescoreResultReport] = useState(null)
+  const [rescoreReason, setRescoreReason] = useState('Chấm lại do khắc phục lỗi đối chiếu Assessment Answer và scoringSnapshot.')
 
   async function loadSession() {
     setLoading(true)
@@ -232,17 +289,163 @@ export default function AssessmentSessionDetailPage() {
     }
   }
 
+  async function loadResults() {
+    if (!sessionId) return
+    setLoadingResults(true)
+    try {
+      const result = await getAssessmentSessionResults(sessionId)
+      setResultsReport(result || null)
+    } catch (err) {
+      setResultsReport(null)
+      setError(err?.response?.data?.error?.message || 'Không tải được dữ liệu kết quả')
+    } finally {
+      setLoadingResults(false)
+    }
+  }
+
+  async function handlePublishResults() {
+    if (!sessionId) return
+    if (!window.confirm('Công bố kết quả cho thí sinh của phiên thi này?')) return
+    setPublishingResults(true)
+    setError('')
+    setSuccessNotice('')
+    try {
+      const result = await publishAssessmentSessionResults(sessionId)
+      setSuccessNotice(result?.idempotent ? 'Kết quả đã được công bố trước đó.' : 'Đã công bố kết quả cho thí sinh.')
+      await Promise.all([loadResults(), loadSession()])
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || 'Không thể công bố kết quả')
+    } finally {
+      setPublishingResults(false)
+    }
+  }
+
+  async function handleCheckResultProcessing() {
+    if (!sessionId) return
+    setCheckingResultProcessing(true)
+    setError('')
+    try {
+      const result = await checkAssessmentSessionResultProcessing(sessionId)
+      setProcessingReport(result || null)
+      const eligible = (result?.issues || []).filter((item) => item.canRegrade).map((item) => Number(item.attemptId))
+      setSelectedRegradeAttemptIds(eligible)
+      setShowProcessingModal(true)
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || 'Không kiểm tra được trạng thái xử lý kết quả')
+    } finally {
+      setCheckingResultProcessing(false)
+    }
+  }
+
+  async function handleRegradePendingResults() {
+    if (!sessionId || regradingPendingResults) return
+    if (!selectedRegradeAttemptIds.length) {
+      setError('Chưa chọn attempt đủ điều kiện chấm bù.')
+      return
+    }
+    if (!window.confirm(`Chấm bù ${selectedRegradeAttemptIds.length} attempt đã chọn?`)) return
+    setRegradingPendingResults(true)
+    setError('')
+    try {
+      const result = await regradeAssessmentSessionPendingResults(sessionId, {
+        attemptIds: selectedRegradeAttemptIds,
+      })
+      setRegradeReport(result || null)
+      await Promise.all([loadResults(), handleCheckResultProcessing()])
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || 'Không thể chấm bù các attempt đã chọn')
+    } finally {
+      setRegradingPendingResults(false)
+    }
+  }
+
+  async function handleOpenAttemptReview(attemptRef) {
+    if (!sessionId || !attemptRef) return
+    setLoadingAttemptReview(true)
+    setAttemptReviewFilter('all')
+    setError('')
+    try {
+      const result = await getAssessmentSessionAttemptReview(sessionId, attemptRef)
+      setAttemptReview(result || null)
+      setShowAttemptReviewModal(true)
+    } catch (err) {
+      setAttemptReview(null)
+      setShowAttemptReviewModal(false)
+      setError(err?.response?.data?.error?.message || 'Không thể tải chi tiết bài làm')
+    } finally {
+      setLoadingAttemptReview(false)
+    }
+  }
+
+  async function handleOpenRescorePreview(attemptIds = []) {
+    if (!sessionId) return
+    setLoadingRescorePreview(true)
+    setError('')
+    setRescoreResultReport(null)
+    try {
+      const payload = Array.isArray(attemptIds) && attemptIds.length ? { attemptIds } : {}
+      const result = await previewAssessmentSessionResultRescore(sessionId, payload)
+      const rows = Array.isArray(result?.attempts) ? result.attempts : []
+      setRescorePreviewReport(result || null)
+      setSelectedRescoreAttemptIds(rows.filter((item) => item.canRescore).map((item) => Number(item.attemptId)))
+      setShowRescoreModal(true)
+    } catch (err) {
+      setRescorePreviewReport(null)
+      setShowRescoreModal(false)
+      setError(err?.response?.data?.error?.message || 'Không thể kiểm tra sai lệch điểm')
+    } finally {
+      setLoadingRescorePreview(false)
+    }
+  }
+
+  async function handleExecuteRescore() {
+    if (!sessionId || executingRescore) return
+    if (!selectedRescoreAttemptIds.length) {
+      setError('Chưa chọn attempt đủ điều kiện chấm lại.')
+      return
+    }
+    const rows = Array.isArray(rescorePreviewReport?.attempts) ? rescorePreviewReport.attempts : []
+    const selectedPayload = rows
+      .filter((item) => selectedRescoreAttemptIds.includes(Number(item.attemptId)))
+      .map((item) => ({
+        attemptId: Number(item.attemptId),
+        expectedResultId: item.currentResultId || null,
+        expectedScoredAt: item.currentResultScoredAt || null,
+      }))
+    if (!selectedPayload.length) {
+      setError('Không tìm thấy attempt hợp lệ để chấm lại.')
+      return
+    }
+    if (!window.confirm(`Xác nhận chấm lại ${selectedPayload.length} attempt đã chọn?`)) return
+    setExecutingRescore(true)
+    setError('')
+    try {
+      const result = await executeAssessmentSessionResultRescore(sessionId, {
+        attempts: selectedPayload,
+        reason: String(rescoreReason || '').trim() || undefined,
+      })
+      setRescoreResultReport(result || null)
+      await loadResults()
+    } catch (err) {
+      setError(err?.response?.data?.error?.message || 'Không thể chấm lại các attempt đã chọn')
+    } finally {
+      setExecutingRescore(false)
+    }
+  }
+
   async function handleGrantRetry() {
-    if (!retryCandidate || !retryReason.trim()) return
+    if (!retryCandidate || !retryReasonCode) return
     setGrantingRetry(true)
     setError('')
     try {
       await grantAssessmentSessionRetry(sessionId, {
         candidateId: retryCandidate.candidateId,
-        reason: retryReason.trim(),
+        reasonCode: retryReasonCode,
+        note: retryReasonNote.trim() || undefined,
       })
       setRetryCandidate(null)
-      setRetryReason('')
+      setRetryReasonCode('technical_issue')
+      setRetryReasonNote('')
       setSuccessNotice('Đã cấp lượt thi chính thức mới.')
       await loadMonitoring()
     } catch (err) {
@@ -262,6 +465,10 @@ export default function AssessmentSessionDetailPage() {
 
   useEffect(() => {
     if (activeTab === 'monitoring' && sessionId) loadMonitoring()
+  }, [activeTab, sessionId])
+
+  useEffect(() => {
+    if (activeTab === 'results' && sessionId) loadResults()
   }, [activeTab, sessionId])
 
   useEffect(() => {
@@ -303,6 +510,15 @@ export default function AssessmentSessionDetailPage() {
       .map((item) => getEntityDocumentId(item?.assessmentVersion))
       .filter(Boolean)
   }, [examForms])
+
+  const reviewItems = useMemo(() => {
+    return Array.isArray(attemptReview?.review?.reviewItems) ? attemptReview.review.reviewItems : []
+  }, [attemptReview])
+
+  const filteredReviewItems = useMemo(() => {
+    if (attemptReviewFilter === 'all') return reviewItems
+    return reviewItems.filter((item) => getReviewItemState(item) === attemptReviewFilter)
+  }, [reviewItems, attemptReviewFilter])
 
   async function handleOpenExamFormModal() {
     if (!row?.subject) {
@@ -1017,6 +1233,7 @@ export default function AssessmentSessionDetailPage() {
                         ['Đang làm bài', monitoring.counts?.inProgress || 0],
                         ['Đã nộp', monitoring.counts?.submitted || 0],
                         ['Hết giờ', monitoring.counts?.expired || 0],
+                        ['Đã cấp lượt mới', monitoring.counts?.retryGranted || 0],
                         ['Cần xử lý', monitoring.counts?.needsAction || 0],
                       ].map(([label, value]) => (
                         <CCol md={2} key={label}>
@@ -1055,23 +1272,32 @@ export default function AssessmentSessionDetailPage() {
                               <CBadge color={
                                 item.displayStatus === 'submitted' ? 'success'
                                   : item.displayStatus === 'expired' ? 'warning'
+                                    : item.displayStatus === 'retry_granted' ? 'info'
                                     : item.displayStatus === 'in_progress' ? 'primary'
                                       : 'secondary'
                               }>
                                 {item.displayStatus === 'submitted' ? 'Đã nộp'
                                   : item.displayStatus === 'expired' ? 'Hết thời gian'
+                                    : item.displayStatus === 'retry_granted' ? 'Đã cấp lượt mới'
                                     : item.displayStatus === 'in_progress' ? 'Đang làm bài'
                                       : item.displayStatus === 'cancelled' ? 'Đã hủy'
                                         : 'Chưa bắt đầu'}
                               </CBadge>
+                              {item.retryGrant?.status === 'pending' ? (
+                                <CBadge color='info' className='ms-2'>Chờ thí sinh sử dụng</CBadge>
+                              ) : null}
                             </CTableDataCell>
                             <CTableDataCell>
                               <div className='d-flex gap-2'>
                                 {item.needsAction ? (
                                   <CButton size='sm' color='warning' variant='outline' onClick={() => {
                                     setRetryCandidate(item)
-                                    setRetryReason('')
+                                    setRetryReasonCode('technical_issue')
+                                    setRetryReasonNote('')
                                   }}>Cho phép lượt thi mới</CButton>
+                                ) : null}
+                                {!item.needsAction && item.retryGrant?.status === 'pending' ? (
+                                  <span className='small text-body-secondary'>Đã cấp, chờ vào thi</span>
                                 ) : null}
                               </div>
                             </CTableDataCell>
@@ -1084,7 +1310,110 @@ export default function AssessmentSessionDetailPage() {
               </CTabPane>
 
               <CTabPane visible={activeTab === 'results'}>
-                <CAlert color='secondary'>Kết quả sẽ được triển khai ở bước sau.</CAlert>
+                <div className='d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3'>
+                  <div className='small text-body-secondary'>
+                    {resultsReport?.publicationStatus === 'published'
+                      ? `Đã công bố${resultsReport?.publishedAt ? ` lúc ${new Date(resultsReport.publishedAt).toLocaleString('vi-VN')}` : ''}`
+                      : 'Chưa công bố cho thí sinh'}
+                  </div>
+                  <div className='d-flex gap-2'>
+                    <CButton size='sm' color='secondary' variant='outline' onClick={loadResults} disabled={loadingResults || publishingResults}>
+                      {loadingResults ? 'Đang tải...' : 'Làm mới'}
+                    </CButton>
+                    <CButton size='sm' color='dark' variant='outline' onClick={() => handleOpenRescorePreview()} disabled={loadingRescorePreview || loadingResults || publishingResults}>
+                      {loadingRescorePreview ? 'Đang kiểm tra...' : 'Kiểm tra sai lệch điểm'}
+                    </CButton>
+                    <CButton size='sm' color='info' variant='outline' onClick={handleCheckResultProcessing} disabled={checkingResultProcessing || loadingResults || publishingResults}>
+                      {checkingResultProcessing ? 'Đang kiểm tra...' : 'Kiểm tra xử lý kết quả'}
+                    </CButton>
+                    {resultsReport?.publicationStatus !== 'published' ? (
+                      <CButton size='sm' color='success' onClick={handlePublishResults} disabled={loadingResults || publishingResults}>
+                        {publishingResults ? 'Đang công bố...' : 'Công bố kết quả'}
+                      </CButton>
+                    ) : null}
+                  </div>
+                </div>
+                {!resultsReport && loadingResults ? <div>Đang tải kết quả...</div> : null}
+                {resultsReport ? (
+                  <>
+                    <CRow className='g-3 mb-3'>
+                      <CCol md={2}><div className='border rounded p-2 h-100'><div className='small text-body-secondary'>Tổng thí sinh</div><div className='fw-semibold'>{resultsReport?.totals?.totalCandidates || 0}</div></div></CCol>
+                      <CCol md={2}><div className='border rounded p-2 h-100'><div className='small text-body-secondary'>Đang làm</div><div className='fw-semibold'>{resultsReport?.totals?.inProgress || 0}</div></div></CCol>
+                      <CCol md={2}><div className='border rounded p-2 h-100'><div className='small text-body-secondary'>Đang xử lý</div><div className='fw-semibold'>{resultsReport?.totals?.scoring || 0}</div></div></CCol>
+                      <CCol md={2}><div className='border rounded p-2 h-100'><div className='small text-body-secondary'>Chờ chấm tay</div><div className='fw-semibold'>{resultsReport?.totals?.manualPending || 0}</div></div></CCol>
+                      <CCol md={2}><div className='border rounded p-2 h-100'><div className='small text-body-secondary'>Chờ xác nhận</div><div className='fw-semibold'>{resultsReport?.totals?.confirmationPending || 0}</div></div></CCol>
+                      <CCol md={2}><div className='border rounded p-2 h-100'><div className='small text-body-secondary'>Đã hoàn tất</div><div className='fw-semibold'>{(resultsReport?.totals?.provisionalReady || 0) + (resultsReport?.totals?.confirmed || 0)}</div></div></CCol>
+                    </CRow>
+                    <CTable responsive hover>
+                      <CTableHead>
+                        <CTableRow>
+                          <CTableHeaderCell>Mã SV</CTableHeaderCell>
+                          <CTableHeaderCell>Họ tên</CTableHeaderCell>
+                          <CTableHeaderCell>Attempt</CTableHeaderCell>
+                          <CTableHeaderCell>Trạng thái xử lý</CTableHeaderCell>
+                          <CTableHeaderCell>Điểm</CTableHeaderCell>
+                          <CTableHeaderCell>Mức</CTableHeaderCell>
+                          <CTableHeaderCell>Thao tác</CTableHeaderCell>
+                        </CTableRow>
+                      </CTableHead>
+                      <CTableBody>
+                        {(resultsReport.rows || []).map((item) => (
+                          <CTableRow key={item.candidateId}>
+                            <CTableDataCell>{item.studentCode || '—'}</CTableDataCell>
+                            <CTableDataCell>{item.fullName || '—'}</CTableDataCell>
+                            <CTableDataCell>{item.currentResultAttempt?.documentId || item.currentResultAttempt?.id || item.latestAttempt?.documentId || item.latestAttempt?.id || '—'}</CTableDataCell>
+                            <CTableDataCell>
+                              <CBadge color={
+                                item.workflowState === 'confirmed' || item.workflowState === 'provisional_ready' ? 'success'
+                                  : item.workflowState === 'manual_scoring_pending' || item.workflowState === 'speaking_pending' || item.workflowState === 'speaking_in_review' || item.workflowState === 'confirmation_pending' ? 'warning'
+                                    : item.workflowState === 'result_selection_ambiguous' ? 'danger'
+                                    : item.workflowState === 'scoring' ? 'info'
+                                      : 'secondary'
+                              }>
+                                {item.workflowState === 'not_started' ? 'Chưa bắt đầu'
+                                  : item.workflowState === 'in_progress' ? 'Đang làm bài'
+                                    : item.workflowState === 'submitted' ? 'Đã nộp'
+                                      : item.workflowState === 'scoring' ? 'Đang xử lý'
+                                        : item.workflowState === 'manual_scoring_pending' ? 'Chờ chấm tay'
+                                          : item.workflowState === 'speaking_pending' ? 'Chờ Speaking'
+                                            : item.workflowState === 'speaking_in_review' ? 'Speaking đang chấm'
+                                              : item.workflowState === 'confirmation_pending' ? 'Chờ xác nhận'
+                                                : item.workflowState === 'confirmed' ? 'Đã xác nhận'
+                                                  : item.workflowState === 'provisional_ready' ? 'Sẵn sàng công bố'
+                                                    : item.workflowState === 'result_selection_ambiguous' ? 'Cần xử lý thứ tự Attempt'
+                                                    : item.workflowState}
+                              </CBadge>
+                            </CTableDataCell>
+                            <CTableDataCell>{item.result?.rawScore !== null && item.result?.rawScore !== undefined ? `${item.result.rawScore}/${item.result.maxScore ?? '—'}` : '—'}</CTableDataCell>
+                            <CTableDataCell>{item.result?.confirmedLevel || item.result?.provisionalLevel || '—'}</CTableDataCell>
+                            <CTableDataCell>
+                              <div className='d-flex gap-2'>
+                                <CButton
+                                  size='sm'
+                                  color='info'
+                                  variant='outline'
+                                  disabled={loadingAttemptReview || !(item?.currentResultAttempt?.id || item?.latestAttempt?.id)}
+                                  onClick={() => handleOpenAttemptReview(item?.currentResultAttempt?.documentId || item?.currentResultAttempt?.id || item?.latestAttempt?.documentId || item?.latestAttempt?.id)}
+                                >
+                                  {loadingAttemptReview ? 'Đang tải...' : 'Xem bài làm'}
+                                </CButton>
+                                <CButton
+                                  size='sm'
+                                  color='secondary'
+                                  variant='outline'
+                                  disabled={loadingRescorePreview || !(item?.currentResultAttempt?.id || item?.latestAttempt?.id) || !item?.result?.id}
+                                  onClick={() => handleOpenRescorePreview([item?.currentResultAttempt?.id || item?.latestAttempt?.id])}
+                                >
+                                  {loadingRescorePreview ? 'Đang kiểm tra...' : 'Kiểm tra điểm'}
+                                </CButton>
+                              </div>
+                            </CTableDataCell>
+                          </CTableRow>
+                        ))}
+                      </CTableBody>
+                    </CTable>
+                  </>
+                ) : null}
               </CTabPane>
 
               <CTabPane visible={activeTab === 'logs'}>
@@ -1140,6 +1469,290 @@ export default function AssessmentSessionDetailPage() {
         onConfirm={handleConfirmApplyForms}
       />
 
+      <CModal visible={showProcessingModal} onClose={() => !checkingResultProcessing && !regradingPendingResults && setShowProcessingModal(false)} size='xl' alignment='center'>
+        <CModalHeader><CModalTitle>Kiểm tra xử lý kết quả</CModalTitle></CModalHeader>
+        <CModalBody>
+          {!processingReport ? <div>Đang tải...</div> : (
+            <>
+              <div className='mb-2 small text-body-secondary'>
+                Tổng lỗi: {processingReport?.totals?.issues || 0} • Có thể chấm bù: {processingReport?.totals?.regradeEligible || 0}
+              </div>
+              {!(processingReport?.issues || []).length ? (
+                <CAlert color='success' className='mb-0'>Không phát hiện attempt kẹt xử lý.</CAlert>
+              ) : (
+                <CTable responsive hover>
+                  <CTableHead>
+                    <CTableRow>
+                      <CTableHeaderCell style={{ width: 48 }}>
+                        <CFormCheck
+                          checked={(processingReport?.issues || []).filter((item) => item.canRegrade).length > 0
+                            && (processingReport?.issues || []).filter((item) => item.canRegrade).every((item) => selectedRegradeAttemptIds.includes(Number(item.attemptId)))}
+                          onChange={(event) => {
+                            const checked = event.target.checked
+                            const eligible = (processingReport?.issues || []).filter((item) => item.canRegrade).map((item) => Number(item.attemptId))
+                            setSelectedRegradeAttemptIds(checked ? eligible : [])
+                          }}
+                        />
+                      </CTableHeaderCell>
+                      <CTableHeaderCell>Mã SV</CTableHeaderCell>
+                      <CTableHeaderCell>Họ tên</CTableHeaderCell>
+                      <CTableHeaderCell>Attempt</CTableHeaderCell>
+                      <CTableHeaderCell>Workflow</CTableHeaderCell>
+                      <CTableHeaderCell>Nguyên nhân</CTableHeaderCell>
+                      <CTableHeaderCell>Số câu/đáp án</CTableHeaderCell>
+                    </CTableRow>
+                  </CTableHead>
+                  <CTableBody>
+                    {(processingReport?.issues || []).map((item) => (
+                      <CTableRow key={`${item.attemptId}-${item.issueCode}`}>
+                        <CTableDataCell>
+                          <CFormCheck
+                            disabled={!item.canRegrade}
+                            checked={selectedRegradeAttemptIds.includes(Number(item.attemptId))}
+                            onChange={(event) => {
+                              const checked = event.target.checked
+                              const id = Number(item.attemptId)
+                              setSelectedRegradeAttemptIds((current) => checked
+                                ? [...new Set([...current, id])]
+                                : current.filter((value) => Number(value) !== id))
+                            }}
+                          />
+                        </CTableDataCell>
+                        <CTableDataCell>{item.studentCode || '—'}</CTableDataCell>
+                        <CTableDataCell>{item.fullName || '—'}</CTableDataCell>
+                        <CTableDataCell>{item.attemptDocumentId || item.attemptId}</CTableDataCell>
+                        <CTableDataCell>{item.workflowState || '—'}</CTableDataCell>
+                        <CTableDataCell>{item.issueMessage || item.issueCode || '—'}</CTableDataCell>
+                        <CTableDataCell>{item.answerCount ?? '—'} / {item.snapshotQuestionCount ?? '—'}</CTableDataCell>
+                      </CTableRow>
+                    ))}
+                  </CTableBody>
+                </CTable>
+              )}
+              {regradeReport ? (
+                <CAlert color={Number(regradeReport?.totals?.failed || 0) > 0 ? 'warning' : 'success'} className='mt-3 mb-0'>
+                  Chấm bù: thành công {regradeReport?.totals?.success || 0}, lỗi {regradeReport?.totals?.failed || 0}, bỏ qua {regradeReport?.totals?.skipped || 0}.
+                </CAlert>
+              ) : null}
+            </>
+          )}
+        </CModalBody>
+        <CModalFooter>
+          <CButton color='secondary' variant='outline' onClick={() => setShowProcessingModal(false)} disabled={regradingPendingResults}>Đóng</CButton>
+          <CButton color='primary' onClick={handleRegradePendingResults} disabled={regradingPendingResults || !selectedRegradeAttemptIds.length}>
+            {regradingPendingResults ? 'Đang chấm bù...' : `Chấm bù bài chưa có kết quả (${selectedRegradeAttemptIds.length})`}
+          </CButton>
+        </CModalFooter>
+      </CModal>
+
+      <CModal visible={showAttemptReviewModal} onClose={() => setShowAttemptReviewModal(false)} size='xl' alignment='center'>
+        <CModalHeader><CModalTitle>Xem bài làm</CModalTitle></CModalHeader>
+        <CModalBody style={{ maxHeight: '75vh', overflowY: 'auto' }}>
+          {!attemptReview ? <div>Đang tải...</div> : (
+            <div className='d-flex flex-column gap-3'>
+              <div className='small text-body-secondary'>
+                <div><strong>Thí sinh:</strong> {attemptReview?.candidate?.studentCode || '—'} - {attemptReview?.candidate?.fullName || '—'}</div>
+                <div><strong>Phiên:</strong> {attemptReview?.session?.code || '—'}{attemptReview?.session?.name ? ` - ${attemptReview.session.name}` : ''}</div>
+                <div><strong>Attempt:</strong> {attemptReview?.selectedAttempt?.documentId || attemptReview?.selectedAttempt?.id || '—'}</div>
+              </div>
+
+              <CRow className='g-2'>
+                <CCol md={3}><div className='border rounded p-2 h-100'><div className='small text-body-secondary'>Tổng câu</div><div className='fw-semibold'>{reviewItems.length}</div></div></CCol>
+                <CCol md={3}><div className='border rounded p-2 h-100'><div className='small text-body-secondary'>Đã trả lời</div><div className='fw-semibold'>{reviewItems.filter((item) => getReviewItemState(item) !== 'unanswered').length}</div></div></CCol>
+                <CCol md={3}><div className='border rounded p-2 h-100'><div className='small text-body-secondary'>Điểm</div><div className='fw-semibold'>{attemptReview?.review?.result?.rawScore ?? '—'} / {attemptReview?.review?.result?.maxScore ?? '—'}</div></div></CCol>
+                <CCol md={3}><div className='border rounded p-2 h-100'><div className='small text-body-secondary'>Có vấn đề đối chiếu</div><div className='fw-semibold'>{reviewItems.filter((item) => getReviewItemState(item) === 'problem').length}</div></div></CCol>
+              </CRow>
+
+              <CRow className='g-2 align-items-end'>
+                <CCol md={4}>
+                  <CFormLabel>Lọc câu hỏi</CFormLabel>
+                  <CFormSelect value={attemptReviewFilter} onChange={(event) => setAttemptReviewFilter(event.target.value)}>
+                    <option value='all'>Tất cả</option>
+                    <option value='correct'>Đúng</option>
+                    <option value='wrong'>Sai</option>
+                    <option value='unanswered'>Chưa trả lời</option>
+                    <option value='problem'>Có vấn đề đối chiếu</option>
+                  </CFormSelect>
+                </CCol>
+                <CCol md={4}>
+                  <CFormLabel>Attempt khác của thí sinh</CFormLabel>
+                  <CFormSelect
+                    value={String(attemptReview?.selectedAttempt?.documentId || attemptReview?.selectedAttempt?.id || '')}
+                    onChange={(event) => handleOpenAttemptReview(event.target.value)}
+                    disabled={loadingAttemptReview || !(attemptReview?.attemptHistory || []).length}
+                  >
+                    {(attemptReview?.attemptHistory || []).map((attempt) => (
+                      <option key={attempt.documentId || attempt.id} value={attempt.documentId || attempt.id}>
+                        {(attempt.documentId || attempt.id)} • {attempt.status || '—'} • {attempt.answerCount}/{attempt.snapshotQuestionCount || 0}
+                      </option>
+                    ))}
+                  </CFormSelect>
+                </CCol>
+                <CCol md={4}>
+                  <CFormLabel>Đi tới câu</CFormLabel>
+                  <CFormSelect
+                    onChange={(event) => {
+                      const id = String(event.target.value || '').trim()
+                      if (!id) return
+                      const element = document.getElementById(id)
+                      if (element) element.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                    }}
+                    defaultValue=''
+                  >
+                    <option value=''>Chọn câu để cuộn nhanh</option>
+                    {filteredReviewItems.map((item) => (
+                      <option key={`jump-${item.assessmentQuestionId || item.order}`} value={`review-item-${item.assessmentQuestionId || item.order}`}>
+                        {item.sectionCode || 'SEC'} - {item.questionCode || `Q${item.order}`}
+                      </option>
+                    ))}
+                  </CFormSelect>
+                </CCol>
+              </CRow>
+
+              {attemptReview?.review ? null : <CAlert color='warning' className='mb-0'>Attempt này chưa có kết quả chấm hiện hành để đối chiếu.</CAlert>}
+
+              {filteredReviewItems.map((item) => {
+                const state = getReviewItemState(item)
+                return (
+                  <CCard key={`review-${item.assessmentQuestionId || item.order}`} id={`review-item-${item.assessmentQuestionId || item.order}`} className='border'>
+                    <CCardBody>
+                      <div className='d-flex justify-content-between align-items-start gap-2'>
+                        <div>
+                          <div className='fw-semibold'>{item.questionCode || `Câu ${item.order || '—'}`} • {item.questionTitle || item.sectionTitle || 'Câu hỏi'}</div>
+                          <div className='small text-body-secondary'>{item.sectionCode || ''} {item.sectionTitle ? `- ${item.sectionTitle}` : ''}</div>
+                        </div>
+                        <CBadge color={state === 'correct' ? 'success' : state === 'wrong' ? 'danger' : state === 'unanswered' ? 'secondary' : 'warning'}>
+                          {state === 'correct' ? 'Đúng' : state === 'wrong' ? 'Sai' : state === 'unanswered' ? 'Chưa trả lời' : 'Có vấn đề đối chiếu'}
+                        </CBadge>
+                      </div>
+                      {item.questionPrompt ? (
+                        <StimulusContent
+                          value={item.questionPrompt}
+                          contentType={item.questionPromptType}
+                          className='mt-2'
+                        />
+                      ) : null}
+                      {(item.options || []).length ? (
+                        <div className='mt-2 d-flex flex-column gap-2'>
+                          {(item.options || []).map((option) => {
+                            const optionId = String(option?.assessmentQuestionOptionId || option?.id || option?.documentId || '')
+                            const selected = Array.isArray(item?.candidateAnswer?.selectedOptionIds) && item.candidateAnswer.selectedOptionIds.map(String).includes(optionId)
+                            const correct = Array.isArray(item?.correctOptionIds) && item.correctOptionIds.map(String).includes(optionId)
+                            return (
+                              <div key={optionId || option?.label || option?.content} className='border rounded px-2 py-1'>
+                                <span className='fw-semibold'>{option?.label || 'Option'}:</span> {option?.content || option?.text || option?.label}
+                                {selected ? <CBadge color='primary' className='ms-2'>Thí sinh chọn</CBadge> : null}
+                                {correct ? <CBadge color='success' className='ms-2'>Đáp án đúng</CBadge> : null}
+                              </div>
+                            )
+                          })}
+                        </div>
+                      ) : (
+                        <div className='mt-2 small'>
+                          <strong>Trả lời:</strong> {item?.answerText || '—'} {item?.correctAnswer ? `| Đáp án chuẩn: ${item.correctAnswer}` : ''}
+                        </div>
+                      )}
+                      <div className='mt-2 small text-body-secondary'>
+                        Điểm câu: {item?.awardedPoints ?? '—'} / {item?.maxPoints ?? '—'} • Trạng thái chấm: {item?.status || '—'}
+                      </div>
+                    </CCardBody>
+                  </CCard>
+                )
+              })}
+            </div>
+          )}
+        </CModalBody>
+        <CModalFooter>
+          <CButton color='secondary' variant='outline' onClick={() => setShowAttemptReviewModal(false)}>Đóng</CButton>
+        </CModalFooter>
+      </CModal>
+
+      <CModal visible={showRescoreModal} onClose={() => !loadingRescorePreview && !executingRescore && setShowRescoreModal(false)} size='xl' alignment='center'>
+        <CModalHeader><CModalTitle>Kiểm tra và chấm lại</CModalTitle></CModalHeader>
+        <CModalBody>
+          {!rescorePreviewReport ? <div>Đang tải...</div> : (
+            <>
+              <div className='mb-2 small text-body-secondary'>
+                Đã kiểm tra: {rescorePreviewReport?.totals?.checked || 0} • Sai lệch: {rescorePreviewReport?.totals?.differs || 0} • Có thể chấm lại: {rescorePreviewReport?.totals?.eligible || 0} • Bị chặn: {rescorePreviewReport?.totals?.blocked || 0}
+              </div>
+              <CTable responsive hover>
+                <CTableHead>
+                  <CTableRow>
+                    <CTableHeaderCell style={{ width: 48 }}>
+                      <CFormCheck
+                        checked={((rescorePreviewReport?.attempts || []).filter((item) => item.canRescore).length > 0)
+                          && (rescorePreviewReport?.attempts || []).filter((item) => item.canRescore).every((item) => selectedRescoreAttemptIds.includes(Number(item.attemptId)))}
+                        onChange={(event) => {
+                          const checked = event.target.checked
+                          const ids = (rescorePreviewReport?.attempts || []).filter((item) => item.canRescore).map((item) => Number(item.attemptId))
+                          setSelectedRescoreAttemptIds(checked ? ids : [])
+                        }}
+                      />
+                    </CTableHeaderCell>
+                    <CTableHeaderCell>Thí sinh</CTableHeaderCell>
+                    <CTableHeaderCell>Attempt</CTableHeaderCell>
+                    <CTableHeaderCell>Điểm cũ</CTableHeaderCell>
+                    <CTableHeaderCell>Điểm dự kiến</CTableHeaderCell>
+                    <CTableHeaderCell>Chênh lệch</CTableHeaderCell>
+                    <CTableHeaderCell>Số câu lệch</CTableHeaderCell>
+                    <CTableHeaderCell>Trạng thái</CTableHeaderCell>
+                  </CTableRow>
+                </CTableHead>
+                <CTableBody>
+                  {(rescorePreviewReport?.attempts || []).map((item) => (
+                    <CTableRow key={`rescore-preview-${item.attemptId}`}>
+                      <CTableDataCell>
+                        <CFormCheck
+                          disabled={!item.canRescore}
+                          checked={selectedRescoreAttemptIds.includes(Number(item.attemptId))}
+                          onChange={(event) => {
+                            const checked = event.target.checked
+                            const id = Number(item.attemptId)
+                            setSelectedRescoreAttemptIds((current) => checked
+                              ? [...new Set([...current, id])]
+                              : current.filter((value) => Number(value) !== id))
+                          }}
+                        />
+                      </CTableDataCell>
+                      <CTableDataCell>{item.studentCode || '—'}{item.fullName ? ` - ${item.fullName}` : ''}</CTableDataCell>
+                      <CTableDataCell>{item.attemptDocumentId || item.attemptId}</CTableDataCell>
+                      <CTableDataCell>{item.currentScore ?? '—'} / {item.currentMaxScore ?? '—'}</CTableDataCell>
+                      <CTableDataCell>{item.previewScore ?? '—'} / {item.previewMaxScore ?? '—'}</CTableDataCell>
+                      <CTableDataCell>{item.deltaScore ?? 0}</CTableDataCell>
+                      <CTableDataCell>{item.changedQuestionCount ?? 0}</CTableDataCell>
+                      <CTableDataCell>
+                        {item.canRescore ? <CBadge color='success'>Có thể chấm lại</CBadge> : <CBadge color='secondary'>{item.blockedReason || 'Bị chặn'}</CBadge>}
+                      </CTableDataCell>
+                    </CTableRow>
+                  ))}
+                </CTableBody>
+              </CTable>
+              <div className='mt-3'>
+                <CFormLabel htmlFor='rescore-reason'>Lý do chấm lại</CFormLabel>
+                <CFormTextarea
+                  id='rescore-reason'
+                  rows={3}
+                  value={rescoreReason}
+                  onChange={(event) => setRescoreReason(event.target.value)}
+                  disabled={executingRescore}
+                />
+              </div>
+              {rescoreResultReport ? (
+                <CAlert color={Number(rescoreResultReport?.totals?.failed || 0) > 0 ? 'warning' : 'success'} className='mt-3 mb-0'>
+                  Chấm lại: thành công {rescoreResultReport?.totals?.success || 0}, bị chặn {rescoreResultReport?.totals?.blocked || 0}, lỗi {rescoreResultReport?.totals?.failed || 0}.
+                </CAlert>
+              ) : null}
+            </>
+          )}
+        </CModalBody>
+        <CModalFooter>
+          <CButton color='secondary' variant='outline' onClick={() => setShowRescoreModal(false)} disabled={executingRescore}>Đóng</CButton>
+          <CButton color='primary' onClick={handleExecuteRescore} disabled={executingRescore || !selectedRescoreAttemptIds.length}>
+            {executingRescore ? 'Đang chấm lại...' : `Xác nhận chấm lại (${selectedRescoreAttemptIds.length})`}
+          </CButton>
+        </CModalFooter>
+      </CModal>
+
       <CModal visible={Boolean(historyCandidate)} onClose={() => setHistoryCandidate(null)} size='lg' alignment='center'>
         <CModalHeader><CModalTitle>Lịch sử Attempt</CModalTitle></CModalHeader>
         <CModalBody>
@@ -1171,16 +1784,28 @@ export default function AssessmentSessionDetailPage() {
               <div><strong>Thí sinh:</strong> {retryCandidate.studentCode} - {retryCandidate.fullName}</div>
               <div><strong>Phiên:</strong> {row?.code} - {row?.name}</div>
               <div><strong>Attempt hiện tại:</strong> {retryCandidate.latestAttempt?.documentId || retryCandidate.latestAttempt?.id || '—'}</div>
-              <CFormLabel htmlFor='retryReason'>Lý do cấp lại</CFormLabel>
-              <CFormTextarea id='retryReason' rows={3} value={retryReason} onChange={(event) => setRetryReason(event.target.value)} />
-              <CAlert color='warning'>Thao tác giữ nguyên toàn bộ Attempt cũ và không đổi đề phân phối. Lượt mới chỉ được Learner bắt đầu sau khi cán bộ xác nhận.</CAlert>
+              <div><strong>Trạng thái Attempt:</strong> {retryCandidate.latestAttempt?.status || '—'}</div>
+              <div><strong>Điểm gần nhất:</strong> {retryCandidate.latestResult?.rawScore ?? '—'} / {retryCandidate.latestResult?.maxScore ?? '—'}</div>
+              <div><strong>Trạng thái công bố:</strong> {retryCandidate.publicationStatus === 'published' ? 'Đã công bố' : 'Chưa công bố'}</div>
+              <div><strong>Số lượt thi đã thực hiện:</strong> {retryCandidate.attemptCount || 0}</div>
+              <CFormLabel htmlFor='retryReasonCode'>Lý do cấp lại</CFormLabel>
+              <CFormSelect id='retryReasonCode' value={retryReasonCode} onChange={(event) => setRetryReasonCode(event.target.value)}>
+                {RETRY_REASON_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>{option.label}</option>
+                ))}
+              </CFormSelect>
+              <CFormLabel htmlFor='retryReasonNote'>Ghi chú</CFormLabel>
+              <CFormTextarea id='retryReasonNote' rows={3} value={retryReasonNote} onChange={(event) => setRetryReasonNote(event.target.value)} />
+              <CAlert color='warning'>
+                Thí sinh đã có kết quả từ lượt thi trước. Cấp lượt mới không xóa bài làm hoặc điểm cũ. Khi lượt mới chấm hoàn tất và hợp lệ, hệ thống dùng kết quả hợp lệ mới nhất theo chính sách phiên.
+              </CAlert>
             </div>
           ) : null}
         </CModalBody>
         <CModalFooter>
           <CButton color='secondary' variant='outline' disabled={grantingRetry} onClick={() => setRetryCandidate(null)}>Hủy</CButton>
-          <CButton color='warning' disabled={grantingRetry || retryReason.trim().length < 3} onClick={handleGrantRetry}>
-            {grantingRetry ? 'Đang cấp...' : 'Cấp lượt thi mới'}
+          <CButton color='warning' disabled={grantingRetry || !retryReasonCode} onClick={handleGrantRetry}>
+            {grantingRetry ? 'Đang cấp...' : 'Xác nhận cấp lượt thi mới'}
           </CButton>
         </CModalFooter>
       </CModal>

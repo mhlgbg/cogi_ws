@@ -100,6 +100,7 @@ function buildAssessmentSessionSnapshot(versionRecord, context = {}) {
     description: section?.description || '',
     instruction: section?.instruction || '',
     questionDisplayMode: section?.questionDisplayMode || 'single',
+    shuffleQuestions: section?.shuffleQuestions === true,
     order: Number(section?.order || 0),
     questions: normalizeList(section?.questions).map((assessmentQuestion) => ({
       id: assessmentQuestion?.id ?? assessmentQuestion?.documentId ?? null,

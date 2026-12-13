@@ -8,6 +8,12 @@
   margin: 0 auto;
 }
 
+.assessment-runner-control-card {
+  position: sticky;
+  top: 0.75rem;
+  z-index: 10;
+}
+
 .assessment-runner-header {
   display: flex;
   justify-content: space-between;
@@ -35,6 +41,11 @@
   display: grid;
   gap: 1rem;
   align-content: start;
+  position: sticky;
+  top: 8.75rem;
+  max-height: calc(100vh - 9.5rem);
+  overflow: auto;
+  padding-right: 0.25rem;
 }
 
 .assessment-runner-main {
@@ -104,6 +115,14 @@
   height: auto;
   min-height: 0;
   align-self: start;
+}
+
+.assessment-runner-section-top {
+  scroll-margin-top: 7rem;
+}
+
+.assessment-runner-section-footer-nav {
+  margin-top: 0.5rem;
 }
 
 .assessment-runner-stimulus img,
@@ -399,6 +418,11 @@
   min-height: 1.5rem;
 }
 
+.assessment-runner-save-badge {
+  min-width: 5.75rem;
+  text-align: center;
+}
+
 .assessment-runner-navigation {
   display: flex;
   justify-content: space-between;
@@ -463,6 +487,10 @@
 
   .assessment-runner-sidebar {
     order: 2;
+    position: static;
+    max-height: none;
+    overflow: visible;
+    padding-right: 0;
   }
 
   .assessment-runner-main {
@@ -479,6 +507,15 @@
     box-shadow: none;
     margin: 0;
     padding: 0.85rem 0 0;
+  }
+
+  .assessment-runner-control-card {
+    position: static;
+    top: auto;
+  }
+
+  .assessment-runner-section-top {
+    scroll-margin-top: 1rem;
   }
 
   .assessment-runner-navigation {

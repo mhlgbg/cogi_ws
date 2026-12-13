@@ -1,23 +1,14 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import api from '../api/axios'
 import { useAuth } from '../contexts/AuthContext'
 import { useTenant } from '../contexts/TenantContext'
 import { resolveMediaUrl } from '../utils/mediaUrl'
 import { buildTenantUrl } from '../utils/tenantRouting'
+import { normalizeInternalRedirect } from '../utils/internalRedirect'
 
 let chooseTenantEffectRuns = 0
 let chooseTenantRequestRuns = 0
-
-function resolveApiOrigin() {
-  const explicitBase = String(import.meta.env.VITE_API_BASE_URL || '').trim()
-  if (explicitBase) {
-    const normalized = explicitBase.replace(/\/+$/, '')
-    return normalized.endsWith('/api') ? normalized.slice(0, -4) : normalized
-  }
-
-  return 'http://localhost:1339'
-}
 
 function toAbsoluteUrl(url) {
   return resolveMediaUrl(url)
@@ -144,18 +135,27 @@ export default function ChooseTenant() {
   )
   const redirectPath = useMemo(() => {
     const rawRedirect = String(searchParams.get('redirect') || '').trim()
-    return rawRedirect.startsWith('/') ? rawRedirect : ''
+    return normalizeInternalRedirect(rawRedirect)
   }, [searchParams])
-  function resolvePostSelectionPath(selectedTenant) {
+  const resolvePostSelectionPath = useCallback((selectedTenant) => {
     if (redirectPath && !isPublicOrAuthPath(redirectPath)) return redirectPath
     return tenantContext?.resolveProtectedRoutePath?.({
       tenantCode: selectedTenant?.tenantCode,
       isMainDomain: tenantContext?.isMainDomain,
       forceTenantPath: true,
     }) || resolveTenantLandingPath(selectedTenant)
-  }
+  }, [redirectPath, tenantContext])
 
   useEffect(() => {
+    if (auth?.status === 'checking' || auth?.isChecking) {
+      setLoading(true)
+      return
+    }
+    if (!auth?.isAuthenticated) {
+      setLoading(false)
+      return
+    }
+
     chooseTenantEffectRuns += 1
     console.info('[ChooseTenant] effect-trigger', {
       effectRuns: chooseTenantEffectRuns,
@@ -182,7 +182,9 @@ export default function ChooseTenant() {
           requestedTenantCode,
           redirectPath,
         })
-        const response = await api.get('/auth/my-tenant-context')
+        const response = auth?.tenantContext
+          ? { data: auth.tenantContext }
+          : await api.get('/auth/my-tenant-context')
 
         const user = response?.data?.user || null
         const tenantItems = Array.isArray(response?.data?.tenants) ? response.data.tenants : []
@@ -225,7 +227,7 @@ export default function ChooseTenant() {
           message: requestError?.response?.data?.error?.message || requestError?.message || 'Unknown error',
         })
         if (requestError?.response?.status === 401) {
-          auth?.logout?.()
+          auth?.logout?.({ sessionExpired: true })
           tenantContext?.clearTenant?.()
           navigate(
             buildLoginPath(requestedTenantCode, redirectPath, tenantContext?.isMainDomain),
@@ -243,7 +245,17 @@ export default function ChooseTenant() {
     }
 
     fetchTenantContext()
-  }, [auth?.token, navigate, redirectPath, requestedTenantCode, tenantContext])
+  }, [
+    auth,
+    auth?.tenantContext,
+    auth?.status,
+    auth?.token,
+    navigate,
+    redirectPath,
+    requestedTenantCode,
+    resolvePostSelectionPath,
+    tenantContext,
+  ])
 
   const handleSelectTenant = (item) => {
     const selected = mapTenantForContext(item)

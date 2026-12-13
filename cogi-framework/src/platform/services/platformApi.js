@@ -1,6 +1,8 @@
 import axios from 'axios'
+import { resolveApiBaseUrl } from '../../utils/apiBaseUrl'
+import { requestUnauthorizedVerification } from '../../authSession'
 
-const apiBaseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:1339/api'
+const apiBaseUrl = resolveApiBaseUrl()
 
 function readStoredToken() {
   return localStorage.getItem('authJwt') || ''
@@ -48,6 +50,16 @@ platformApi.interceptors.response.use(
         responseBody,
         requestPayload,
       })
+    }
+
+    if (error?.response?.status === 401 && error?.config?.suppressSessionInvalidation !== true) {
+      const authHeader = error?.config?.headers?.Authorization
+      	|| error?.config?.headers?.authorization
+      	|| ''
+      const token = typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+      	? authHeader.slice(7).trim()
+      	: readStoredToken()
+      requestUnauthorizedVerification(token)
     }
 
     return Promise.reject(error)

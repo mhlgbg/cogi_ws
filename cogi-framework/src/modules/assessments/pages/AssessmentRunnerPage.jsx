@@ -27,6 +27,8 @@ function flattenQuestions(sections = []) {
     Array.isArray(section?.questions)
       ? section.questions.map((item, questionIndex) => ({
         ...item,
+        assessmentQuestionId: item?.assessmentQuestionId || item?.id || item?.assessmentQuestionDocumentId || item?.documentId || null,
+        assessmentQuestionDocumentId: item?.assessmentQuestionDocumentId || item?.documentId || null,
         section,
         sectionIndex,
         questionIndex,
@@ -42,9 +44,34 @@ function findQuestionEntry(sections, assessmentQuestionId) {
 
 function toAnswerMap(rows = []) {
   return rows.reduce((result, row) => {
-    result[String(row?.assessmentQuestionId || '')] = row
+    const refs = [
+      row?.assessmentQuestionId,
+      row?.assessmentQuestionDocumentId,
+      row?.questionSnapshot?.assessmentQuestionId,
+      row?.questionSnapshot?.assessmentQuestionDocumentId,
+    ].map((item) => String(item || '').trim()).filter(Boolean)
+    refs.forEach((ref) => {
+      result[ref] = row
+    })
     return result
   }, {})
+}
+
+function getQuestionRefs(item) {
+  return [
+    item?.assessmentQuestionId,
+    item?.assessmentQuestionDocumentId,
+    item?.documentId,
+    item?.id,
+  ].map((value) => String(value || '').trim()).filter(Boolean)
+}
+
+function findAnswerByQuestion(answerMap, item) {
+  const refs = getQuestionRefs(item)
+  for (const ref of refs) {
+    if (answerMap[ref]) return answerMap[ref]
+  }
+  return null
 }
 
 function isAnswerComplete(questionType, answerData) {
@@ -126,7 +153,13 @@ function getSectionQuestionDisplayMode(section) {
 }
 
 function getQuestionRef(item) {
-  return String(item?.assessmentQuestionId || item?.assessmentQuestionDocumentId || '')
+  return String(
+    item?.assessmentQuestionId
+    || item?.assessmentQuestionDocumentId
+    || item?.documentId
+    || item?.id
+    || ''
+  )
 }
 
 function getStimulusRef(stimulus) {
@@ -159,6 +192,8 @@ function buildDefaultAudioState(entry, options = {}) {
 export default function AssessmentRunnerPage() {
   const navigate = useNavigate()
   const { attemptId, tenantCode } = useParams()
+  const sectionTopRef = useRef(null)
+  const sidebarNavRef = useRef(null)
   const questionViewportRef = useRef(null)
   const audioPlayerRef = useRef(null)
   const questionItemRefs = useRef({})
@@ -187,14 +222,24 @@ export default function AssessmentRunnerPage() {
   const [resultPayload, setResultPayload] = useState(null)
   const [offline, setOffline] = useState(typeof navigator !== 'undefined' ? navigator.onLine === false : false)
   const saveTimersRef = useRef({})
+  const skipNextAutoScrollRef = useRef(false)
+  const inflightSavesRef = useRef({})
+  const saveStatesRef = useRef({})
   const mountedRef = useRef(false)
   const timeoutSubmitTriggeredRef = useRef(false)
+  const pendingSectionTopScrollRef = useRef(false)
   const serverSyncRef = useRef({ expiresAt: null, serverTime: null, loadedAt: null })
   const flowState = useMemo(() => getFlowState() || {}, [attemptId])
   const flowAttemptId = String(flowState?.publicSession?.attemptId || flowState?.participation?.attemptId || '')
   const flowToken = String(flowState?.publicSession?.token || '').trim()
   const flowTenantCode = String(flowState?.tenantCode || tenantCode || '').trim()
   const runtimeRequestOptions = useMemo(() => {
+    const authenticatedJwt = typeof window !== 'undefined'
+      ? String(window.localStorage?.getItem('authJwt') || '').trim()
+      : ''
+    if (authenticatedJwt) {
+      return flowTenantCode ? { tenantCode: flowTenantCode } : {}
+    }
     if (!flowAttemptId || flowAttemptId !== String(attemptId || '')) return {}
     if (!flowToken) return flowTenantCode ? { tenantCode: flowTenantCode } : {}
     return { tenantCode: flowTenantCode, publicAccessToken: flowToken }
@@ -208,7 +253,7 @@ export default function AssessmentRunnerPage() {
   const answerMap = useMemo(() => toAnswerMap(runtime?.answers || []), [runtime?.answers])
   const questionStates = useMemo(() => flatQuestions.reduce((result, item) => {
     const questionId = String(item?.assessmentQuestionId || item?.assessmentQuestionDocumentId || '')
-    const answer = answerMap[String(item?.assessmentQuestionId || '')]
+    const answer = findAnswerByQuestion(answerMap, item)
     const answerData = answerDrafts[questionId] ?? answer?.answerData
     result[questionId] = getQuestionStatus(item, answerData)
     return result
@@ -224,6 +269,13 @@ export default function AssessmentRunnerPage() {
   const currentSection = currentEntry?.section || null
   const currentSectionIndex = Math.max(0, sections.findIndex((item) => item?.code === currentSection?.code))
   const currentSectionEntries = useMemo(() => flatQuestions.filter((item) => item?.section?.code === currentSection?.code), [currentSection?.code, flatQuestions])
+  const currentSectionUnansweredCount = useMemo(
+    () => currentSectionEntries.filter((item) => questionStates[String(item?.assessmentQuestionId || item?.assessmentQuestionDocumentId || '')]?.answered !== true).length,
+    [currentSectionEntries, questionStates],
+  )
+  const hasMultipleSections = sections.length > 1
+  const previousSection = currentSectionIndex > 0 ? sections[currentSectionIndex - 1] : null
+  const nextSection = currentSectionIndex >= 0 && currentSectionIndex < sections.length - 1 ? sections[currentSectionIndex + 1] : null
   const currentSectionDisplayMode = getSectionQuestionDisplayMode(currentSection)
   const currentSectionSharedStimulus = currentSection?.stimulus || null
   const currentSectionInlineFillSharedStimulus = useMemo(() => {
@@ -245,7 +297,11 @@ export default function AssessmentRunnerPage() {
   const effectiveSectionDisplayMode = currentSectionDisplayMode === 'inline_fill' && !canRenderInlineFill ? 'all' : currentSectionDisplayMode
   const currentSectionAudioAnchorEntry = currentSectionEntries[0] || null
   const currentQuestionIndex = Math.max(0, currentSectionEntries.findIndex((item) => String(item?.assessmentQuestionId || item?.assessmentQuestionDocumentId || '') === String(currentEntry?.assessmentQuestionId || '')))
-  const currentAnswerDraft = currentEntry ? answerDrafts[String(currentEntry.assessmentQuestionId || currentEntry.assessmentQuestionDocumentId || '')] ?? answerMap[String(currentEntry.assessmentQuestionId || '')]?.answerData ?? {} : {}
+  const currentAnswerDraft = currentEntry
+    ? answerDrafts[String(currentEntry.assessmentQuestionId || currentEntry.assessmentQuestionDocumentId || '')]
+      ?? findAnswerByQuestion(answerMap, currentEntry)?.answerData
+      ?? {}
+    : {}
   const flatQuestionIndex = Math.max(0, flatQuestions.findIndex((item) => String(item?.assessmentQuestionId || '') === String(currentEntry?.assessmentQuestionId || '')))
   const previousRequiredUnanswered = useMemo(() => {
     if (!currentEntry) return null
@@ -321,6 +377,10 @@ export default function AssessmentRunnerPage() {
   const answersLockedByListenRequirement = !readOnly && !expired && currentCanAnswerAudio === false
   const audioDisabled = readOnly || expired
   const answerLockedMessage = currentAudioContext.answerLockedMessage
+
+  useEffect(() => {
+    saveStatesRef.current = saveStates
+  }, [saveStates])
 
   useEffect(() => {
     mountedRef.current = true
@@ -433,6 +493,10 @@ export default function AssessmentRunnerPage() {
 
   useEffect(() => {
     if (!currentEntry?.assessmentQuestionId) return undefined
+    if (skipNextAutoScrollRef.current) {
+      skipNextAutoScrollRef.current = false
+      return undefined
+    }
     const timerId = window.requestAnimationFrame(() => {
       if (effectiveSectionDisplayMode === 'all' || effectiveSectionDisplayMode === 'inline_fill') {
         questionItemRefs.current[String(currentEntry?.assessmentQuestionId || '')]?.scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -445,6 +509,15 @@ export default function AssessmentRunnerPage() {
     })
     return () => window.cancelAnimationFrame(timerId)
   }, [currentEntry?.assessmentQuestionId, effectiveSectionDisplayMode])
+
+  useEffect(() => {
+    if (!currentSection?.code || !pendingSectionTopScrollRef.current) return undefined
+    const timerId = window.requestAnimationFrame(() => {
+      pendingSectionTopScrollRef.current = false
+      sectionTopRef.current?.scrollIntoView({ behavior: getScrollBehavior(), block: 'start' })
+    })
+    return () => window.cancelAnimationFrame(timerId)
+  }, [currentSection?.code])
 
   useEffect(() => {
     if (currentSectionDisplayMode !== 'inline_fill' || canRenderInlineFill) return
@@ -485,6 +558,7 @@ export default function AssessmentRunnerPage() {
       return result
     }, {}))
     const questionId = payload?.progress?.currentAssessmentQuestionId || flattenQuestions(payload?.candidateDefinition?.sections || [])[0]?.assessmentQuestionId || ''
+    skipNextAutoScrollRef.current = true
     setCurrentAssessmentQuestionId(String(questionId || ''))
     serverSyncRef.current = { expiresAt: payload?.expiresAt || null, serverTime: payload?.serverTime || null, loadedAt: Date.now() }
     const runtimeStatus = String(payload?.attempt?.status || '').trim()
@@ -629,29 +703,38 @@ export default function AssessmentRunnerPage() {
   async function performSave(questionId, answerData, entry, withProgress = true) {
     if (!attempt?.id || !entry || readOnly) return
     markSaveState(questionId, 'saving')
-    try {
-      const payload = await saveAssessmentAnswer(attempt.id, questionId, {
-        answerData,
-        progressState: withProgress ? buildProgressState(entry.section, entry) : undefined,
-      }, runtimeRequestOptions)
-      setRuntime((prev) => prev ? {
-        ...prev,
-        progress: payload?.progress || prev.progress,
-        answers: (() => {
-          const map = toAnswerMap(prev.answers || [])
-          map[String(payload?.answer?.assessmentQuestionId || questionId)] = payload.answer
-          return Object.values(map)
-        })(),
-      } : prev)
-      markSaveState(questionId, 'saved')
-    } catch (requestError) {
-      const message = getRuntimeApiMessage(requestError, 'Không lưu được câu trả lời.')
-      if (message === 'ATTEMPT_CANCELLED') {
-        setError('Lượt làm bài này đã được quản trị viên hủy.')
-        setRuntime((prev) => prev ? { ...prev, attempt: { ...(prev.attempt || {}), status: 'cancelled' } } : prev)
+    const savePromise = (async () => {
+      try {
+        const payload = await saveAssessmentAnswer(attempt.id, questionId, {
+          answerData,
+          progressState: withProgress ? buildProgressState(entry.section, entry) : undefined,
+        }, runtimeRequestOptions)
+        setRuntime((prev) => prev ? {
+          ...prev,
+          progress: payload?.progress || prev.progress,
+          answers: (() => {
+            const nextById = new Map((prev.answers || []).map((item) => [String(item?.id || item?.documentId || ''), item]).filter(([key]) => key))
+            const answer = payload?.answer
+            if (answer) nextById.set(String(answer?.id || answer?.documentId || questionId), answer)
+            return Array.from(nextById.values())
+          })(),
+        } : prev)
+        markSaveState(questionId, 'saved')
+      } catch (requestError) {
+        const message = getRuntimeApiMessage(requestError, 'Không lưu được câu trả lời.')
+        if (message === 'ATTEMPT_CANCELLED') {
+          setError('Lượt làm bài này đã được quản trị viên hủy.')
+          setRuntime((prev) => prev ? { ...prev, attempt: { ...(prev.attempt || {}), status: 'cancelled' } } : prev)
+        }
+        markSaveState(questionId, 'error', message === 'ATTEMPT_CANCELLED' ? 'Lượt làm bài này đã được quản trị viên hủy.' : message)
+      } finally {
+        if (inflightSavesRef.current[questionId] === savePromise) {
+          delete inflightSavesRef.current[questionId]
+        }
       }
-      markSaveState(questionId, 'error', message === 'ATTEMPT_CANCELLED' ? 'Lượt làm bài này đã được quản trị viên hủy.' : message)
-    }
+    })()
+    inflightSavesRef.current[questionId] = savePromise
+    await savePromise
   }
 
   function scheduleSave(entry, nextAnswerData) {
@@ -676,8 +759,22 @@ export default function AssessmentRunnerPage() {
     if (!saveTimersRef.current[questionId]) return
     window.clearTimeout(saveTimersRef.current[questionId])
     delete saveTimersRef.current[questionId]
-    const answerData = answerDrafts[questionId] ?? answerMap[String(entry?.assessmentQuestionId || '')]?.answerData
+    const answerData = answerDrafts[questionId] ?? findAnswerByQuestion(answerMap, entry)?.answerData
     await performSave(questionId, answerData || {}, entry)
+  }
+
+  async function flushAllPendingSaves() {
+    const timers = Object.keys(saveTimersRef.current || {})
+    for (const questionId of timers) {
+      const entry = flatQuestions.find((item) => getQuestionRef(item) === questionId)
+      if (!entry) continue
+      await flushPendingSave(entry)
+    }
+  }
+
+  async function waitForInflightSaves() {
+    const inflight = Object.values(inflightSavesRef.current || {}).filter(Boolean)
+    if (inflight.length > 0) await Promise.allSettled(inflight)
   }
 
   function stopActiveAudioPlayback() {
@@ -706,6 +803,26 @@ export default function AssessmentRunnerPage() {
     }
     setCurrentAssessmentQuestionId(questionId)
     handleUpdateProgress(section, item)
+  }
+
+  function getScrollBehavior() {
+    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) return 'auto'
+    return 'smooth'
+  }
+
+  async function goToSection(section, { toQuestion = 'first' } = {}) {
+    if (!section) return
+    const sectionEntries = flatQuestions.filter((item) => item?.section?.code === section?.code)
+    if (!sectionEntries.length) return
+    const targetEntry = toQuestion === 'last' ? sectionEntries[sectionEntries.length - 1] : sectionEntries[0]
+    if (!targetEntry) return
+    pendingSectionTopScrollRef.current = true
+    await goToQuestion(section, targetEntry)
+  }
+
+  function handleReviewAnswers() {
+    sectionTopRef.current?.scrollIntoView({ behavior: getScrollBehavior(), block: 'start' })
+    sidebarNavRef.current?.scrollIntoView({ behavior: getScrollBehavior(), block: 'start' })
   }
 
   function handleInlineEntryFocus(entry) {
@@ -758,15 +875,26 @@ export default function AssessmentRunnerPage() {
       setRuntime((prev) => prev ? {
         ...prev,
         answers: (() => {
-          const map = toAnswerMap(prev.answers || [])
-          const key = String(targetEntry.assessmentQuestionId || '')
-          const existing = map[key] || { assessmentQuestionId: key, answerData: null, audioPlayCount: prev.answers?.find?.((item) => String(item?.assessmentQuestionId || '') === key)?.audioPlayCount || 0 }
-          map[key] = {
+          const targetRefs = new Set(getQuestionRefs(targetEntry))
+          const existing = (prev.answers || []).find((item) => (
+            getQuestionRefs({
+              assessmentQuestionId: item?.assessmentQuestionId || item?.questionSnapshot?.assessmentQuestionId,
+              assessmentQuestionDocumentId: item?.assessmentQuestionDocumentId || item?.questionSnapshot?.assessmentQuestionDocumentId,
+            }).some((ref) => targetRefs.has(ref))
+          )) || {
+            assessmentQuestionId: String(targetEntry?.assessmentQuestionId || targetEntry?.assessmentQuestionDocumentId || ''),
+            answerData: null,
+            audioPlayCount: 0,
+          }
+          const merged = {
             ...existing,
             listenRequirementSatisfied: payload?.listenRequirementSatisfied === true,
             listenRequirementSatisfiedAt: payload?.listenRequirementSatisfiedAt || null,
           }
-          return Object.values(map)
+          const nextById = new Map((prev.answers || []).map((item) => [String(item?.id || item?.documentId || ''), item]).filter(([key]) => key))
+          const mergedKey = String(merged?.id || merged?.documentId || merged?.assessmentQuestionId || targetEntry?.assessmentQuestionId || targetEntry?.assessmentQuestionDocumentId || '')
+          nextById.set(mergedKey, merged)
+          return Array.from(nextById.values())
         })(),
       } : prev)
     } catch (requestError) {
@@ -795,6 +923,7 @@ export default function AssessmentRunnerPage() {
   }
 
   function handleQuestionChange(entry, nextValue) {
+    skipNextAutoScrollRef.current = true
     setCurrentAssessmentQuestionId(getQuestionRef(entry))
     scheduleSave(entry, nextValue)
   }
@@ -802,6 +931,15 @@ export default function AssessmentRunnerPage() {
   async function handleSubmit() {
     if (!attempt?.id) return
     await beforeQuestionLeave()
+    await flushAllPendingSaves()
+    await waitForInflightSaves()
+    const unresolvedErrors = Object.values(saveStatesRef.current || {}).filter((state) => state?.status === 'error')
+    if (unresolvedErrors.length > 0) {
+      setSubmitError('Một số câu trả lời chưa lưu thành công. Vui lòng thử lưu lại trước khi nộp bài.')
+      setSubmitModalMode('incomplete')
+      setSubmitModalVisible(true)
+      return
+    }
     setSubmitting(true)
     setSubmitError('')
     setMissingRequired([])
@@ -934,7 +1072,7 @@ export default function AssessmentRunnerPage() {
       {submitted && resultLoading ? <div className='py-3 d-flex align-items-center gap-2'><CSpinner size='sm' /><span>Đang tải kết quả...</span></div> : null}
       {shouldShowInlineResult ? <CandidateAssessmentResultView payload={resultPayload} refreshing={resultLoading} onRefresh={refreshResultPayload} /> : null}
 
-      <CCard className='ai-card'>
+      <CCard className='ai-card assessment-runner-control-card'>
         <CCardBody>
           <RunnerHeader
             attempt={attempt}
@@ -953,12 +1091,14 @@ export default function AssessmentRunnerPage() {
       <div className='assessment-runner-layout'>
         <div className='assessment-runner-sidebar'>
           <RunnerProgress answeredCount={answeredCount} totalQuestions={totalQuestions} />
-          <RunnerSectionNav sections={sections} activeSectionCode={currentSection?.code || ''} answeredMap={answeredMap} currentAssessmentQuestionId={currentEntry?.assessmentQuestionId || ''} onSelectQuestion={goToQuestion} />
+          <div ref={sidebarNavRef}>
+            <RunnerSectionNav sections={sections} activeSectionCode={currentSection?.code || ''} answeredMap={answeredMap} currentAssessmentQuestionId={currentEntry?.assessmentQuestionId || ''} onSelectQuestion={goToQuestion} />
+          </div>
         </div>
 
         <div className='assessment-runner-main'>
           <div ref={questionViewportRef} className='assessment-runner-question-stage'>
-            <div className='assessment-runner-question-card mb-3'>
+            <div ref={sectionTopRef} className='assessment-runner-question-card mb-3 assessment-runner-section-top'>
               <div className='small text-body-secondary mb-2'>{`Phần ${currentSectionIndex + 1}`}</div>
               <div className='fw-semibold mb-3'>{currentSection?.title || currentSection?.code || 'Phần'}</div>
               {currentSection?.instruction ? (
@@ -1004,12 +1144,12 @@ export default function AssessmentRunnerPage() {
                     const entryAudioContext = currentSectionLayoutStimulus ? currentAudioContext : getEntryAudioContext(entry)
                     return (
                       <RunnerInlineFillQuestionField
-                        key={questionId || code}
+                        key={questionId || `inline-${currentSectionIndex}-${currentSectionEntries.indexOf(entry) + 1}-${code || 'question'}`}
                         entry={entry}
-                        value={answerDrafts[questionId] ?? answerMap[String(entry?.assessmentQuestionId || '')]?.answerData ?? {}}
+                        value={answerDrafts[questionId] ?? findAnswerByQuestion(answerMap, entry)?.answerData ?? {}}
                         disabled={readOnly || expired || entryAudioContext.locked}
                         answered={answeredMap[questionId] === true}
-                        saveState={saveStates[questionId] || { status: 'saved' }}
+                        saveState={saveStates[questionId]}
                         onFocus={() => handleInlineEntryFocus(entry)}
                         onChange={(nextValue) => handleQuestionChange(entry, nextValue)}
                         registerField={(node) => { questionItemRefs.current[questionId] = node }}
@@ -1027,7 +1167,7 @@ export default function AssessmentRunnerPage() {
                     : getEntryAudioContext(entry)
                   const questionId = getQuestionRef(entry)
                   return (
-                    <div key={questionId} ref={(node) => { questionItemRefs.current[questionId] = node }}>
+                    <div key={questionId || `question-${currentSectionIndex}-${entry.questionIndex + 1}-${entry.flatIndex + 1}`} ref={(node) => { questionItemRefs.current[questionId || `question-${currentSectionIndex}-${entry.questionIndex + 1}-${entry.flatIndex + 1}`] = node }}>
                       <RunnerQuestion
                         audioPlayerRef={audioPlayerRef}
                         attemptId={attempt?.id}
@@ -1035,11 +1175,11 @@ export default function AssessmentRunnerPage() {
                         sectionIndex={currentSectionIndex}
                         questionIndex={entry.questionIndex}
                         sectionQuestionCount={currentSectionEntries.length}
-                        value={answerDrafts[questionId] ?? answerMap[String(entry?.assessmentQuestionId || '')]?.answerData ?? {}}
+                        value={answerDrafts[questionId] ?? findAnswerByQuestion(answerMap, entry)?.answerData ?? {}}
                         disabled={readOnly || expired || entryAudioContext.locked}
                         audioDisabled={audioDisabled}
                         answerLockedMessage={entryAudioContext.answerLockedMessage}
-                        saveState={saveStates[questionId] || { status: 'saved' }}
+                        saveState={saveStates[questionId]}
                         audioState={entryAudioContext.audioState}
                         stimulus={currentSectionSharedStimulus ? null : entryAudioContext.stimulus}
                         onChange={(nextValue) => handleQuestionChange(entry, nextValue)}
@@ -1062,7 +1202,7 @@ export default function AssessmentRunnerPage() {
                   disabled={readOnly || expired || answersLockedByListenRequirement}
                   audioDisabled={audioDisabled}
                   answerLockedMessage={answerLockedMessage}
-                  saveState={saveStates[String(currentEntry?.assessmentQuestionId || '')] || { status: 'saved' }}
+                  saveState={saveStates[getQuestionRef(currentEntry)]}
                   audioState={currentAudioState}
                   stimulus={currentSectionSharedStimulus ? null : currentAudioContext.stimulus}
                   onChange={(nextValue) => handleQuestionChange(currentEntry, nextValue)}
@@ -1071,6 +1211,61 @@ export default function AssessmentRunnerPage() {
                   onSyncAudioState={handleSyncAudioState}
                 />
               )}
+
+            <div className='assessment-runner-section-footer-nav assessment-runner-question-card'>
+              {!readOnly && !submitted && currentSectionUnansweredCount > 0 ? (
+                <div className='small text-body-secondary mb-3'>
+                  {`Bạn còn ${currentSectionUnansweredCount} câu chưa trả lời trong phần này.`}
+                </div>
+              ) : null}
+              <div className='d-flex gap-2 flex-wrap justify-content-between align-items-center'>
+                <div className='d-flex gap-2 flex-wrap'>
+                  {hasMultipleSections && previousSection ? (
+                    <CButton
+                      type='button'
+                      color='secondary'
+                      variant='outline'
+                      onClick={() => void goToSection(previousSection, { toQuestion: 'first' })}
+                    >
+                      ← Phần trước
+                    </CButton>
+                  ) : null}
+                </div>
+                <div className='d-flex gap-2 flex-wrap justify-content-end'>
+                  {hasMultipleSections && nextSection ? (
+                    <CButton
+                      type='button'
+                      color='primary'
+                      variant='outline'
+                      onClick={() => void goToSection(nextSection, { toQuestion: 'first' })}
+                    >
+                      Sang phần tiếp theo →
+                    </CButton>
+                  ) : null}
+                  {!nextSection && !readOnly ? (
+                    <>
+                      <CButton
+                        type='button'
+                        color='secondary'
+                        variant='outline'
+                        onClick={handleReviewAnswers}
+                      >
+                        Xem lại bài làm
+                      </CButton>
+                      {!submitted ? (
+                        <CButton
+                          type='button'
+                          color='success'
+                          onClick={openSubmitModal}
+                        >
+                          Nộp bài
+                        </CButton>
+                      ) : null}
+                    </>
+                  ) : null}
+                </div>
+              </div>
+            </div>
           </div>
 
           <div className='assessment-runner-bottom-bar'>
@@ -1093,7 +1288,7 @@ export default function AssessmentRunnerPage() {
                 {readOnly
                   ? submitted ? 'Chế độ xem lại bài đã nộp' : 'Chế độ chỉ đọc'
                   : requiredUnansweredQuestions.length === 0 ? 'Bạn đã hoàn thành tất cả câu bắt buộc.'
-                  : saveStates[String(currentEntry?.assessmentQuestionId || '')]?.status === 'error' ? saveStates[String(currentEntry?.assessmentQuestionId || '')]?.message || 'Lỗi lưu. Vui lòng thử lại.' : saveStates[String(currentEntry?.assessmentQuestionId || '')]?.status === 'saving' ? 'Đang lưu...' : 'Đã lưu tự động'}
+                  : saveStates[getQuestionRef(currentEntry)]?.status === 'error' ? saveStates[getQuestionRef(currentEntry)]?.message || 'Lỗi lưu. Vui lòng thử lại.' : saveStates[getQuestionRef(currentEntry)]?.status === 'saving' ? 'Đang lưu...' : saveStates[getQuestionRef(currentEntry)]?.status === 'saved' ? 'Đã lưu tự động' : 'Chưa có thay đổi cần lưu'}
               </div>
               <div className='d-flex gap-2 flex-wrap assessment-runner-navigation-actions'>
                 {!readOnly && effectiveSectionDisplayMode === 'single' ? (

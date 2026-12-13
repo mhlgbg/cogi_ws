@@ -24,11 +24,12 @@ import {
 import SurveySection from '../components/SurveySection'
 import { useAuth } from '../../../contexts/AuthContext'
 import { getSurveyAssignmentDetail, saveSurveyAnswersBatch, submitSurvey } from '../services/surveyService'
+import { resolveApiBaseUrl } from '../../../utils/apiBaseUrl'
 
 const SURVEY_AUTOSAVE_BATCH_SIZE = 10
 const SURVEY_AUTOSAVE_IDLE_MS = 12000
 const SURVEY_LOCAL_DRAFT_PREFIX = 'survey-answer-buffer'
-const SURVEY_API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:1339/api'
+const SURVEY_API_BASE_URL = resolveApiBaseUrl()
 
 function getApiMessage(error, fallback) {
   return error?.response?.data?.error?.message || error?.response?.data?.message || error?.message || fallback
