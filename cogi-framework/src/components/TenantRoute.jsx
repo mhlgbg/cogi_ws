@@ -4,6 +4,7 @@ import { useAuth } from '../contexts/AuthContext'
 import { useTenant } from '../contexts/TenantContext'
 import { buildTenantUrl } from '../utils/tenantRouting'
 import { normalizeInternalRedirect } from '../utils/internalRedirect'
+import { resolveTenantRouteGuard } from '../utils/tenantRouteGuard'
 
 function normalizeComparablePath(path) {
   const normalizedPath = String(path || '').trim()
@@ -60,15 +61,16 @@ export default function TenantRoute({ children, requireAuth = true }) {
   const hasResolvedRequestedTenant = hasTenantPathParam
     ? Boolean(requestedTenantCode && resolvedTenantCode && requestedTenantCode.toLowerCase() === resolvedTenantCode.toLowerCase())
     : Boolean(tenant?.hasResolvedTenant)
+  const guardAction = resolveTenantRouteGuard({
+    requireAuth,
+    authStatus: auth?.status,
+    isChecking: auth?.isChecking,
+    isAuthenticated: auth?.isAuthenticated,
+  })
+  const loginIsMainDomain = hasTenantPathParam || nextIsMainDomain
 
   useEffect(() => {
     let cancelled = false
-
-    if (requireAuth && auth?.status !== 'authenticated') {
-      return () => {
-        cancelled = true
-      }
-    }
 
     async function ensureTenant() {
       setHasCheckedTenant(false)
@@ -83,13 +85,13 @@ export default function TenantRoute({ children, requireAuth = true }) {
     return () => {
       cancelled = true
     }
-  }, [auth?.status, requireAuth, location.pathname, location.search, location.hash, requestedTenantCode, resolveTenantAccess])
+  }, [location.pathname, location.search, location.hash, requestedTenantCode, resolveTenantAccess])
 
-  if (requireAuth && (auth?.isChecking || auth?.status === 'checking')) {
+  if (guardAction === 'checking-auth') {
     return <div>Đang xác minh phiên đăng nhập...</div>
   }
 
-  if (requireAuth && auth?.status === 'error') {
+  if (guardAction === 'auth-error') {
     return (
       <div>
         <p>Không thể xác minh phiên đăng nhập do lỗi kết nối hoặc hệ thống.</p>
@@ -98,6 +100,10 @@ export default function TenantRoute({ children, requireAuth = true }) {
         </button>
       </div>
     )
+  }
+
+  if (guardAction === 'redirect-login') {
+    return <Navigate to={buildLoginRedirectPath(requestedTenantCode, location, loginIsMainDomain, auth?.sessionExpired)} replace />
   }
 
   if (tenant?.isResolvingTenant || !hasCheckedTenant) {
@@ -115,7 +121,7 @@ export default function TenantRoute({ children, requireAuth = true }) {
   if (isTenantEntryPath && hasResolvedRequestedTenant) {
     const entryTarget = tenant?.resolvePublicRoutePath?.({
       tenantCode: requestedTenantCode,
-      isMainDomain: nextIsMainDomain,
+      isMainDomain: loginIsMainDomain,
       fallbackToLogin: !auth?.isAuthenticated,
     })
 
@@ -125,11 +131,29 @@ export default function TenantRoute({ children, requireAuth = true }) {
   }
 
   if (!requireAuth) {
-    return <>{children}</>
-  }
+    if (!tenant?.hasResolvedTenant && tenant?.tenantAccessError && !tenant?.isMainDomain) {
+      const message = tenant.tenantAccessError === 'tenant_not_found'
+        ? 'Tên miền này chưa được gán tenant.'
+        : 'Không thể xác định tenant. Vui lòng thử lại.'
 
-  if (requireAuth && !auth?.isAuthenticated) {
-    return <Navigate to={buildLoginRedirectPath(requestedTenantCode, location, nextIsMainDomain, auth?.sessionExpired)} replace />
+      return (
+        <div>
+          <p>{message}</p>
+          <button
+            type="button"
+            onClick={() => {
+              setHasCheckedTenant(false)
+              Promise.resolve(resolveTenantAccess?.({ tenantCode: requestedTenantCode }))
+                .finally(() => setHasCheckedTenant(true))
+            }}
+          >
+            Thử lại
+          </button>
+        </div>
+      )
+    }
+
+    return <>{children}</>
   }
 
   if (!hasResolvedRequestedTenant) {
@@ -137,7 +161,7 @@ export default function TenantRoute({ children, requireAuth = true }) {
       return <Navigate to={buildChooseTenantRedirectPath(requestedTenantCode, location)} replace />
     }
 
-    return <Navigate to={buildLoginRedirectPath(requestedTenantCode, location, nextIsMainDomain, auth?.sessionExpired)} replace />
+    return <Navigate to={buildLoginRedirectPath(requestedTenantCode, location, loginIsMainDomain, auth?.sessionExpired)} replace />
   }
 
   if (requireAuth && !tenant?.hasTenant) {

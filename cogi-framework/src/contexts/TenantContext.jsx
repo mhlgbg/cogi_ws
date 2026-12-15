@@ -5,6 +5,8 @@ import { resolveMediaUrl } from '../utils/mediaUrl'
 import { buildTenantUrl, isBrowserOnMainDomain } from '../utils/tenantRouting'
 import { clearTenantTitleSettings, persistTenantTitleSettings } from '../utils/tenantPageTitle'
 import { resolveTenantHomeLink } from '../utils/tenantRouting'
+import { isPublicTenantRoute } from '../utils/publicTenantRoutes'
+import { classifyTenantResolutionError, createTenantResolutionTracker } from '../utils/tenantResolution'
 
 const TenantContext = createContext(null)
 
@@ -245,8 +247,11 @@ export default function TenantContextProvider({ children }) {
   const [isResolvingTenant, setIsResolvingTenant] = useState(false)
   const [tenantAccessError, setTenantAccessError] = useState('')
   const [isMainDomain, setIsMainDomain] = useState(() => readTenantFromStorage()?.isMainDomain ?? isBrowserOnMainDomain())
-  const tenantGeneration = useRef(0)
-  const tenantRequestRef = useRef({ key: '', generation: -1, promise: null })
+  const resolutionTrackerRef = useRef(null)
+  if (!resolutionTrackerRef.current) {
+    resolutionTrackerRef.current = createTenantResolutionTracker()
+  }
+  const tenantRequestRef = useRef({ key: '', request: null, promise: null })
   const currentTenantRef = useRef(currentTenant)
   const resolvedTenantRef = useRef(resolvedTenant)
   const isMainDomainRef = useRef(isMainDomain)
@@ -255,8 +260,6 @@ export default function TenantContextProvider({ children }) {
   isMainDomainRef.current = isMainDomain
 
   const selectTenant = (tenantContextItem) => {
-    tenantGeneration.current += 1
-    tenantRequestRef.current = { key: '', generation: -1, promise: null }
     const tenantHomeLinkSource = tenantContextItem?.tenantHomeLink || tenantContextItem?.settings?.tenantHomeLink || tenantContextItem?.homeLink || {}
     const tenantHomeLink = resolveTenantHomeLink({
       tenantHomeLink: tenantHomeLinkSource,
@@ -302,6 +305,8 @@ export default function TenantContextProvider({ children }) {
       return
     }
 
+    resolutionTrackerRef.current.invalidate()
+    tenantRequestRef.current = { key: '', request: null, promise: null }
     localStorage.setItem('tenantCode', nextTenant.tenantCode)
     localStorage.setItem('tenantName', nextTenant.tenantName)
     localStorage.setItem('tenantShortName', nextTenant.tenantShortName)
@@ -332,8 +337,8 @@ export default function TenantContextProvider({ children }) {
   }
 
   const clearTenant = useCallback(() => {
-    tenantGeneration.current += 1
-    tenantRequestRef.current = { key: '', generation: -1, promise: null }
+    resolutionTrackerRef.current.invalidate()
+    tenantRequestRef.current = { key: '', request: null, promise: null }
     currentTenantRef.current = null
     resolvedTenantRef.current = null
     isMainDomainRef.current = isBrowserOnMainDomain()
@@ -354,13 +359,14 @@ export default function TenantContextProvider({ children }) {
     localStorage.removeItem('tenantRoles')
     localStorage.removeItem('featureContext')
     clearTenantTitleSettings()
+    setTenantAccessError('')
+    setIsResolvingTenant(false)
     setCurrentTenant(null)
     setResolvedTenant(null)
     setIsMainDomain(isBrowserOnMainDomain())
   }, [])
 
   const resolveTenantAccess = useCallback((options = {}) => {
-    const generation = tenantGeneration.current
     const requestedTenantCode = String(options?.tenantCode || '').trim()
     const knownTenantCode = String(
       requestedTenantCode
@@ -372,7 +378,7 @@ export default function TenantContextProvider({ children }) {
 
     if (
       tenantRequestRef.current.promise
-      && tenantRequestRef.current.generation === generation
+      && resolutionTrackerRef.current.canReuse(tenantRequestRef.current.request)
       && tenantRequestRef.current.key === requestKey
     ) {
       return tenantRequestRef.current.promise
@@ -380,89 +386,90 @@ export default function TenantContextProvider({ children }) {
 
     setIsResolvingTenant(true)
     setTenantAccessError('')
+    const request = resolutionTrackerRef.current.begin(requestKey)
 
     const requestPromise = (async () => {
       try {
+        if (!knownTenantCode && isLocalhostBrowser()) {
+          if (!resolutionTrackerRef.current.isCurrent(request)) return null
+          setResolvedTenant((previous) => previous || currentTenantRef.current || null)
+          setIsMainDomain(isBrowserOnMainDomain())
+          return null
+        }
 
-      if (!knownTenantCode && isLocalhostBrowser()) {
-        if (generation !== tenantGeneration.current) return null
-        setResolvedTenant((previous) => previous || currentTenantRef.current || null)
+        const requestConfig = requestedTenantCode
+          ? {
+            headers: {
+              'x-tenant-code': requestedTenantCode,
+            },
+          }
+          : undefined
+
+        const response = await api.get('/tenant-context', requestConfig)
+        if (!resolutionTrackerRef.current.isCurrent(request)) return null
+        const resolved = normalizeTenantContextPayload(response?.data)
+        if (!resolved.tenantCode) {
+          setResolvedTenant((previous) => previous || null)
+          return null
+        }
+
         setIsMainDomain(isBrowserOnMainDomain())
-        return null
-      }
 
-      const requestConfig = requestedTenantCode
-        ? {
-          headers: {
-            'x-tenant-code': requestedTenantCode,
-          },
-        }
-        : undefined
+        const nextResolvedTenant = mergeTenantState(
+          currentTenantRef.current || resolvedTenantRef.current,
+          resolved,
+        )
+        persistTenantTitleSettings(nextResolvedTenant)
+        setResolvedTenant(nextResolvedTenant)
 
-      const response = await api.get('/tenant-context', requestConfig)
-      if (generation !== tenantGeneration.current) return null
-      const resolved = normalizeTenantContextPayload(response?.data)
-      if (!resolved.tenantCode) {
-        setResolvedTenant((previous) => previous || null)
-        return null
-      }
+        setCurrentTenant((previous) => {
+          if (!previous) return previous
+          if (String(previous.tenantCode || '').trim().toLowerCase() !== resolved.tenantCode.toLowerCase()) {
+            return previous
+          }
 
-      setIsMainDomain(isBrowserOnMainDomain())
+          const nextTenant = mergeTenantState(previous, resolved)
+          localStorage.setItem('tenantName', nextTenant.tenantName)
+          localStorage.setItem('tenantLogoUrl', nextTenant.tenantLogoUrl)
+          localStorage.setItem('tenantFaviconUrl', nextTenant.tenantFaviconUrl)
+          localStorage.setItem('tenantChatAvatarUrl', nextTenant.tenantChatAvatarUrl)
+          localStorage.setItem('tenantHomeLink', JSON.stringify(nextTenant.tenantHomeLink || null))
+          localStorage.setItem('tenantSiteTitle', nextTenant.siteTitle)
+          localStorage.setItem('tenantTitleSuffix', nextTenant.titleSuffix)
+          localStorage.setItem('defaultPublicRoute', nextTenant.defaultPublicRoute)
+          localStorage.setItem('defaultProtectedRoute', nextTenant.defaultProtectedRoute)
+          localStorage.setItem('isMainDomain', String(nextTenant.isMainDomain))
+          return nextTenant
+        })
 
-      const nextResolvedTenant = mergeTenantState(
-        currentTenantRef.current || resolvedTenantRef.current,
-        resolved,
-      )
-      persistTenantTitleSettings(nextResolvedTenant)
-      setResolvedTenant(nextResolvedTenant)
-
-      setCurrentTenant((previous) => {
-        if (!previous) return previous
-        if (String(previous.tenantCode || '').trim().toLowerCase() !== resolved.tenantCode.toLowerCase()) {
-          return previous
-        }
-
-        const nextTenant = mergeTenantState(previous, resolved)
-        localStorage.setItem('tenantName', nextTenant.tenantName)
-        localStorage.setItem('tenantLogoUrl', nextTenant.tenantLogoUrl)
-        localStorage.setItem('tenantFaviconUrl', nextTenant.tenantFaviconUrl)
-        localStorage.setItem('tenantChatAvatarUrl', nextTenant.tenantChatAvatarUrl)
-        localStorage.setItem('tenantHomeLink', JSON.stringify(nextTenant.tenantHomeLink || null))
-        localStorage.setItem('tenantSiteTitle', nextTenant.siteTitle)
-        localStorage.setItem('tenantTitleSuffix', nextTenant.titleSuffix)
-        localStorage.setItem('defaultPublicRoute', nextTenant.defaultPublicRoute)
-        localStorage.setItem('defaultProtectedRoute', nextTenant.defaultProtectedRoute)
-        localStorage.setItem('isMainDomain', String(nextTenant.isMainDomain))
-        return nextTenant
-      })
-
-      return resolved
+        return resolved
       } catch (error) {
-        if (generation !== tenantGeneration.current) return null
-        const statusCode = error?.response?.status
-        if (statusCode === 404) {
-          setTenantAccessError('tenant_not_found')
+        if (!resolutionTrackerRef.current.isCurrent(request)) return null
+        const errorKind = classifyTenantResolutionError(error)
+        if (errorKind === 'canceled') return null
+        if (errorKind === 'tenant_not_found') {
           clearTenant()
-        } else if (statusCode === 403) {
+          setTenantAccessError('tenant_not_found')
+        } else if (errorKind === 'tenant_access_denied') {
           setTenantAccessError('tenant_access_denied')
-        } else if (!error?.response) {
+        } else if (errorKind === 'network') {
           setTenantAccessError('network')
-        } else if (statusCode >= 500) {
+        } else {
           setTenantAccessError('system')
         }
         setResolvedTenant((previous) => previous || currentTenantRef.current || null)
         return null
       } finally {
-        if (generation === tenantGeneration.current) {
+        if (resolutionTrackerRef.current.finish(request)) {
           setIsResolvingTenant(false)
         }
       }
     })()
 
-    tenantRequestRef.current = { key: requestKey, generation, promise: requestPromise }
+    tenantRequestRef.current = { key: requestKey, request, promise: requestPromise }
     requestPromise.finally(() => {
       if (tenantRequestRef.current.promise === requestPromise) {
-        tenantRequestRef.current = { key: '', generation: -1, promise: null }
+        tenantRequestRef.current = { key: '', request: null, promise: null }
       }
     })
 
@@ -497,10 +504,11 @@ export default function TenantContextProvider({ children }) {
       ? configuredProtectedPath
       : configuredFeaturePath || '/dashboard'
     const shouldForceTenantPath = Boolean(options?.forceTenantPath)
+    const shouldForceExplicitTenantPath = Boolean(options?.forceExplicitTenantPath)
 
     return buildTenantUrl(nextPath, {
       tenantCode,
-      isMainDomain: shouldForceTenantPath ? nextIsMainDomain : false,
+      isMainDomain: shouldForceTenantPath && (nextIsMainDomain || shouldForceExplicitTenantPath),
     })
   }, [])
 
@@ -509,55 +517,20 @@ export default function TenantContextProvider({ children }) {
       const pathname = typeof window !== 'undefined'
         ? String(window.location?.pathname || '').trim()
         : ''
-      const isPublicRoute = /^\/(?:t\/[^/]+)?(?:$|\/(?:journal(?:\/.*)?|page\/.*|article\/.*|category\/.*|archive\/.*|journal-category\/.*|journal-archive\/.*|journal-issue\/.*|frame\/.*|lucky-wheel\/.*|msg\/.*|join\/.*|community(?:\/.*)?|dang-ky-tuyen-sinh(?:\/.*)?|tra-cuu-tuyen-sinh\/.*|tra-cuu-diem\/.*|tra-cuu-phuc-khao\/.*|campaign\/.*|assessment-runner\/.*|login|forgot-password|reset-password|activate|set-password))$/i.test(pathname)
 
-      if (!isPublicRoute) {
+      if (!isPublicTenantRoute(pathname)) {
         clearTenant()
       }
     }
   }, [auth?.isAuthenticated, clearTenant])
 
   useEffect(() => {
-    let cancelled = false
-
-    async function hydrateTenantContext() {
-      if (!currentTenant?.tenantCode) {
-        return
-      }
-      if (auth?.status !== 'authenticated') {
-        return
-      }
-      const generation = tenantGeneration.current
-
-      try {
-        await resolveTenantAccess({ tenantCode: currentTenant.tenantCode })
-        if (cancelled) return
-        if (generation !== tenantGeneration.current) return
-      } catch (error) {
-        if (error?.response?.status === 404) {
-          setTenantAccessError('tenant_not_found')
-          clearTenant()
-        } else if (error?.response?.status === 403) {
-          setTenantAccessError('tenant_access_denied')
-        } else if (!error?.response) {
-          setTenantAccessError('network')
-        } else if (error?.response?.status >= 500) {
-          setTenantAccessError('system')
-        }
-        // Keep existing selected tenant state for network and system failures.
-      } finally {
-        if (!cancelled) {
-          setIsResolvingTenant(false)
-        }
-      }
+    if (!currentTenant?.tenantCode || auth?.status !== 'authenticated') {
+      return
     }
 
-    hydrateTenantContext()
-
-    return () => {
-      cancelled = true
-    }
-  }, [auth?.status, currentTenant?.tenantCode, resolveTenantAccess, clearTenant])
+    resolveTenantAccess({ tenantCode: currentTenant.tenantCode })
+  }, [auth?.status, currentTenant?.tenantCode, resolveTenantAccess])
 
   const value = useMemo(
     () => ({
