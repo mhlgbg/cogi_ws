@@ -1,0 +1,144 @@
+{
+  "kind": "collectionType",
+  "collectionName": "bank_statement_transactions",
+  "info": {
+    "singularName": "bank-statement-transaction",
+    "pluralName": "bank-statement-transactions",
+    "displayName": "Bank Statement Transaction",
+    "description": "Normalized pending bank statement transactions for fee reconciliation."
+  },
+  "options": {
+    "draftAndPublish": false
+  },
+  "attributes": {
+    "transactionKey": {
+      "type": "string",
+      "required": true,
+      "maxLength": 255,
+      "index": true
+    },
+    "rowNumber": {
+      "type": "integer",
+      "required": true
+    },
+    "requestDate": {
+      "type": "datetime"
+    },
+    "transactionDate": {
+      "type": "datetime",
+      "required": true
+    },
+    "externalRef": {
+      "type": "string"
+    },
+    "externalRefNormalized": {
+      "type": "string",
+      "maxLength": 255,
+      "index": true
+    },
+    "description": {
+      "type": "text"
+    },
+    "learnerCodeFromFile": {
+      "type": "string"
+    },
+    "detectedLearnerCode": {
+      "type": "string"
+    },
+    "creditAmount": {
+      "type": "decimal",
+      "default": 0
+    },
+    "debitAmount": {
+      "type": "decimal",
+      "default": 0
+    },
+    "bankCode": {
+      "type": "string"
+    },
+    "accountNumberSnapshot": {
+      "type": "string"
+    },
+    "debtAmount": {
+      "type": "decimal",
+      "default": 0
+    },
+    "differenceAmount": {
+      "type": "decimal",
+      "default": 0
+    },
+    "matchResult": {
+      "type": "enumeration",
+      "enum": [
+        "matched",
+        "underpaid",
+        "overpaid",
+        "no_debt",
+        "unidentified",
+        "multiple_learners",
+        "duplicate",
+        "manual_duplicate_suspected",
+        "cancelled_payment",
+        "missing_reference",
+        "invalid",
+        "debit_ignored",
+        "needs_review",
+        "not_fee"
+      ],
+      "default": "needs_review",
+      "required": true
+    },
+    "processingStatus": {
+      "type": "enumeration",
+      "enum": [
+        "pending",
+        "selected",
+        "confirmed",
+        "linked",
+        "ignored",
+        "failed",
+        "restored"
+      ],
+      "default": "pending",
+      "required": true
+    },
+    "selected": {
+      "type": "boolean",
+      "default": false
+    },
+    "warning": {
+      "type": "text"
+    },
+    "audit": {
+      "type": "json"
+    },
+    "batch": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::bank-statement-batch.bank-statement-batch",
+      "inversedBy": "transactions",
+      "required": true
+    },
+    "learner": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::learner.learner"
+    },
+    "payment": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::payment.payment"
+    },
+    "receivedPaymentProfile": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::payment-profile.payment-profile"
+    },
+    "tenant": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::tenant.tenant",
+      "required": true
+    }
+  }
+}

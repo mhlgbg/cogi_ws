@@ -131,7 +131,7 @@ export function resolveStoredFileAbsolutePath(relativePathValue: unknown) {
   return { storageRoot, relativePath, absolutePath };
 }
 
-export async function sendStoredFileResponse(ctx: any, fileMeta: any, options: { fallbackRelativePath?: unknown; fallbackMimeType?: unknown; fallbackFileName?: unknown; metadata?: unknown } = {}) {
+export async function sendStoredFileResponse(ctx: any, fileMeta: any, options: { fallbackRelativePath?: unknown; fallbackMimeType?: unknown; fallbackFileName?: unknown; downloadFileName?: unknown; metadata?: unknown } = {}) {
   const provider = toText(fileMeta?.provider || normalizeObject(fileMeta?.metadata || options.metadata || {})?.provider || '').toLowerCase();
 
   if (provider === 's3') {
@@ -154,7 +154,8 @@ export async function sendStoredFileResponse(ctx: any, fileMeta: any, options: {
       : await streamToBuffer(body);
 
     ctx.type = guessStoredFileContentType(fileMeta?.fileName || fileMeta?.originalName || '', fileMeta?.mimeType || options.fallbackMimeType);
-    ctx.set('Content-Disposition', `inline; filename="${toText(fileMeta?.fileName || fileMeta?.originalName || options.fallbackFileName || fileMeta?.id || 'file').replace(/"/g, '')}"`);
+    const disposition = options.downloadFileName ? 'attachment' : 'inline';
+    ctx.set('Content-Disposition', `${disposition}; filename="${toText(options.downloadFileName || fileMeta?.fileName || fileMeta?.originalName || options.fallbackFileName || fileMeta?.id || 'file').replace(/"/g, '')}"`);
     ctx.body = buffer;
     return;
   }
@@ -167,6 +168,7 @@ export async function sendStoredFileResponse(ctx: any, fileMeta: any, options: {
   }
 
   ctx.type = guessStoredFileContentType(absolutePath, fileMeta?.mimeType || options.fallbackMimeType);
-  ctx.set('Content-Disposition', `inline; filename="${toText(fileMeta?.fileName || fileMeta?.originalName || options.fallbackFileName || fileMeta?.id || 'file').replace(/"/g, '')}"`);
+  const disposition = options.downloadFileName ? 'attachment' : 'inline';
+  ctx.set('Content-Disposition', `${disposition}; filename="${toText(options.downloadFileName || fileMeta?.fileName || fileMeta?.originalName || options.fallbackFileName || fileMeta?.id || 'file').replace(/"/g, '')}"`);
   ctx.body = await fs.readFile(absolutePath);
 }

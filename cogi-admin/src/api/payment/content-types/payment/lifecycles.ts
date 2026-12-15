@@ -3,6 +3,11 @@ import { errors } from '@strapi/utils';
 const PAYMENT_UID = 'api::payment.payment';
 const LEARNER_UID = 'api::learner.learner';
 const PAYMENT_ALLOCATION_UID = 'api::payment-allocation.payment-allocation';
+const {
+  normalizeExternalRef,
+  normalizeBankCode,
+  normalizeAccountNumber,
+} = require('../../services/payment-integrity');
 
 function toText(value: unknown) {
   if (value === null || value === undefined) return '';
@@ -76,6 +81,7 @@ async function getExistingPayment(where: unknown) {
     populate: {
       learner: { populate: { tenant: { select: ['id'] } } },
       tenant: { select: ['id'] },
+      receivedPaymentProfile: { select: ['id', 'bankCode', 'bankName', 'accountNumber', 'accountHolder'] },
     },
   });
 }
@@ -85,10 +91,12 @@ async function getPaymentAllocationSum(paymentId: string | number, excludeId?: s
     where: excludeId
       ? {
           payment: { id: { $eq: paymentId } },
+          status: { $ne: 'reversed' },
           id: { $ne: excludeId },
         }
       : {
           payment: { id: { $eq: paymentId } },
+          status: { $ne: 'reversed' },
         },
     select: ['amount'],
   });
@@ -104,22 +112,22 @@ async function ensurePaymentValid(params: { data?: Record<string, unknown>; wher
   const tenantRef = extractRelationRef(data.tenant) || extractEntryRelationRef(existing?.tenant) || extractEntryRelationRef(existing?.learner?.tenant);
   const amount = toDecimal(data.amount ?? existing?.amount, NaN);
   const paymentDate = toDateTime(data.paymentDate ?? existing?.paymentDate);
+  const externalRefNormalized = normalizeExternalRef(data.externalRef ?? existing?.externalRef);
 
-  if (!learnerRef) throw new errors.ApplicationError('learner is required');
   if (!tenantRef) throw new errors.ApplicationError('tenant is required');
   if (!Number.isFinite(amount) || amount <= 0) throw new errors.ApplicationError('amount must be greater than 0');
   if (!paymentDate) throw new errors.ApplicationError('paymentDate is required');
 
-  const learner = await strapi.db.query(LEARNER_UID).findOne({
-    where: { id: learnerRef },
-    populate: { tenant: { select: ['id'] } },
-  });
-
-  if (!learner?.id) throw new errors.ApplicationError('learner is invalid');
-
-  const learnerTenantRef = extractEntryRelationRef(learner?.tenant);
-  if (String(learnerTenantRef || '') !== String(tenantRef)) {
-    throw new errors.ApplicationError('learner does not belong to the selected tenant');
+  if (learnerRef) {
+    const learner = await strapi.db.query(LEARNER_UID).findOne({
+      where: { id: learnerRef },
+      populate: { tenant: { select: ['id'] } },
+    });
+    if (!learner?.id) throw new errors.ApplicationError('learner is invalid');
+    const learnerTenantRef = extractEntryRelationRef(learner?.tenant);
+    if (String(learnerTenantRef || '') !== String(tenantRef)) {
+      throw new errors.ApplicationError('learner does not belong to the selected tenant');
+    }
   }
 
   const existingId = (existing as { id?: number | string } | null)?.id;
@@ -132,6 +140,30 @@ async function ensurePaymentValid(params: { data?: Record<string, unknown>; wher
 
   data.amount = amount;
   data.paymentDate = paymentDate;
+  data.externalRefNormalized = externalRefNormalized || null;
+  data.tenantIdSnapshot = Number(tenantRef) || null;
+  const hasReceivedProfileUpdate = Object.prototype.hasOwnProperty.call(data, 'receivedPaymentProfile');
+  const profileRef = hasReceivedProfileUpdate ? extractRelationRef(data.receivedPaymentProfile) : null;
+  if (hasReceivedProfileUpdate && profileRef) {
+    const profile = await strapi.db.query('api::payment-profile.payment-profile').findOne({
+      where: { id: profileRef, tenant: { id: { $eq: tenantRef } }, isActive: true },
+    });
+    if (!profile?.id) throw new errors.ApplicationError('receivedPaymentProfile is invalid');
+    data.receivedPaymentProfile = profile.id;
+    data.receivedBankCodeSnapshot = toText(profile.bankCode).toUpperCase() || null;
+    data.receivedBankNameSnapshot = toText(profile.bankName) || null;
+    data.receivedAccountNumberSnapshot = toText(profile.accountNumber) || null;
+    data.receivedAccountHolderSnapshot = toText(profile.accountHolder) || null;
+    data.receivedBankCodeNormalized = normalizeBankCode(profile.bankCode) || null;
+    data.receivedAccountNumberNormalized = normalizeAccountNumber(profile.accountNumber) || null;
+  } else if (hasReceivedProfileUpdate) {
+    data.receivedBankCodeSnapshot = null;
+    data.receivedBankNameSnapshot = null;
+    data.receivedAccountNumberSnapshot = null;
+    data.receivedAccountHolderSnapshot = null;
+    data.receivedBankCodeNormalized = null;
+    data.receivedAccountNumberNormalized = null;
+  }
   if (Object.prototype.hasOwnProperty.call(data, 'note')) data.note = toText(data.note) || null;
   if (Object.prototype.hasOwnProperty.call(data, 'method')) {
     const method = toText(data.method).toLowerCase();

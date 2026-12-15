@@ -17,6 +17,8 @@
     "migrate:learners": "node ./scripts/migrate-learners.js",
     "precheck:tenant-code-uniqueness": "node ./scripts/precheck-tenant-code-ci-uniqueness.js",
     "migrate:test-connection": "node ./scripts/migrate-test-connection.js",
+    "cleanup:fee-collection": "node ./scripts/cleanup-fee-collection.js",
+    "cleanup:tenant-classes": "node ./scripts/cleanup-tenant-classes.js",
     "mail:worker": "node ./src/workers/mail-worker.js",
     "seed:example": "node ./scripts/seed.js",
     "seed:modules": "node ./scripts/seed-modules.js",

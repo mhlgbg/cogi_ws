@@ -46,6 +46,7 @@ function normalizeClass(raw) {
     id: entity.id,
     documentId: toText(entity.documentId),
     name: toText(entity.name),
+    classCode: toText(entity.classCode),
     subjectCode: toText(entity.subjectCode),
     subject: toText(entity.subject),
     classStatus: readClassStatus(entity),

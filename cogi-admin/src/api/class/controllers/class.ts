@@ -749,7 +749,10 @@ export default factories.createCoreController(CLASS_UID, () => ({
 					}
 					return {
 						tenant: tenantId,
-						learnerStatus: 'active',
+						$or: [
+							{ learnerStatus: 'active' },
+							{ learnerStatus: { $null: true } },
+						],
 					}
 				})(),
 				populate: {
@@ -1975,6 +1978,7 @@ export default factories.createCoreController(CLASS_UID, () => ({
 		const tenantId = resolveCurrentTenantId(ctx);
 		const data = resolveRequestData(ctx);
 		const name = toText(data.name);
+		const classCode = toText(data.classCode);
 
 		if (!name) {
 			return ctx.badRequest('name is required');
@@ -1982,9 +1986,17 @@ export default factories.createCoreController(CLASS_UID, () => ({
 
 		try {
 			const teacher = await ensureMainTeacherInTenant(data.mainTeacher, tenantId);
+			if (classCode) {
+				const duplicateCode = await strapi.db.query(CLASS_UID).findOne({
+					where: mergeTenantWhere({ classCode: { $eqi: classCode } }, tenantId),
+					select: ['id'],
+				});
+				if (duplicateCode?.id) return ctx.badRequest('classCode already exists in tenant');
+			}
 			const created = await strapi.db.query(CLASS_UID).create({
 				data: {
 					name,
+					classCode: classCode || null,
 					subjectCode: toText(data.subjectCode) || null,
 					subject: toText(data.subject) || null,
 					classStatus: normalizeStatus(data.classStatus ?? data.status),
@@ -2022,16 +2034,25 @@ export default factories.createCoreController(CLASS_UID, () => ({
 
 		const data = resolveRequestData(ctx);
 		const name = toText(data.name);
+		const classCode = toText(data.classCode);
 		if (!name) {
 			return ctx.badRequest('name is required');
 		}
 
 		try {
 			const teacher = await ensureMainTeacherInTenant(data.mainTeacher ?? existing.mainTeacher, tenantId);
+			if (classCode) {
+				const duplicateCode = await strapi.db.query(CLASS_UID).findOne({
+					where: mergeTenantWhere({ classCode: { $eqi: classCode }, id: { $ne: existing.id } }, tenantId),
+					select: ['id'],
+				});
+				if (duplicateCode?.id) return ctx.badRequest('classCode already exists in tenant');
+			}
 			const updated = await strapi.db.query(CLASS_UID).update({
 				where: { id: existing.id },
 				data: {
 					name,
+					classCode: classCode || null,
 					subjectCode: toText(data.subjectCode) || null,
 					subject: toText(data.subject) || null,
 					classStatus: normalizeStatus(data.classStatus ?? data.status ?? readClassStatus(existing)),

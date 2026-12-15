@@ -16,6 +16,10 @@
       "type": "string",
       "required": true
     },
+    "classCode": {
+      "type": "string",
+      "index": true
+    },
     "subjectCode": {
       "type": "string"
     },
@@ -52,12 +56,6 @@
       "type": "relation",
       "relation": "oneToMany",
       "target": "api::class-session.class-session",
-      "mappedBy": "class"
-    },
-    "feeSheetClasses": {
-      "type": "relation",
-      "relation": "oneToMany",
-      "target": "api::fee-sheet-class.fee-sheet-class",
       "mappedBy": "class"
     },
     "tenant": {

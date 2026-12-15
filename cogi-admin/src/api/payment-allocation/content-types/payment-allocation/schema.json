@@ -30,6 +30,30 @@
       "type": "decimal",
       "required": true
     },
+    "allocatedAt": {
+      "type": "datetime"
+    },
+    "allocatedBy": {
+      "type": "string"
+    },
+    "status": {
+      "type": "enumeration",
+      "enum": [
+        "active",
+        "reversed"
+      ],
+      "default": "active"
+    },
+    "reversedAt": {
+      "type": "datetime"
+    },
+    "reversedBy": {
+      "type": "string",
+      "maxLength": 150
+    },
+    "reversalReason": {
+      "type": "text"
+    },
     "tenant": {
       "type": "relation",
       "relation": "manyToOne",

@@ -19,7 +19,7 @@ import {
   CTableHeaderCell,
   CTableRow,
 } from '@coreui/react'
-import { getFeeItemListing, getFeeSheetFormOptions, getFeeSheetPage } from '../services/feeSheetService'
+import { getFeeItemListing, getFeeSheetPage } from '../services/feeSheetService'
 
 function getApiMessage(error, fallback) {
   return error?.response?.data?.error?.message || error?.response?.data?.message || error?.message || fallback
@@ -61,14 +61,12 @@ export default function FeeItemManagementPage() {
   const [bootLoading, setBootLoading] = useState(true)
   const [error, setError] = useState('')
   const [feeSheets, setFeeSheets] = useState([])
-  const [classes, setClasses] = useState([])
   const [rows, setRows] = useState([])
   const [summary, setSummary] = useState({ totalAmount: 0, totalPaid: 0, totalRemaining: 0 })
   const [pagination, setPagination] = useState({ page: 1, pageSize: 20, total: 0 })
   const [filters, setFilters] = useState({
     feeSheetId: '',
     keyword: '',
-    classId: '',
     status: '',
   })
 
@@ -82,17 +80,12 @@ export default function FeeItemManagementPage() {
       setBootLoading(true)
       setError('')
       try {
-        const [feeSheetPage, formOptions] = await Promise.all([
-          getFeeSheetPage({ page: 1, pageSize: 200, q: '' }),
-          getFeeSheetFormOptions(),
-        ])
+        const feeSheetPage = await getFeeSheetPage({ page: 1, pageSize: 200, q: '' })
 
         if (!mounted) return
 
         const nextFeeSheets = Array.isArray(feeSheetPage?.rows) ? feeSheetPage.rows : []
-        const nextClasses = Array.isArray(formOptions?.classes) ? formOptions.classes : []
         setFeeSheets(nextFeeSheets)
-        setClasses(nextClasses)
         setFilters((current) => ({
           ...current,
           feeSheetId: current.feeSheetId || String(nextFeeSheets[0]?.id || ''),
@@ -127,7 +120,6 @@ export default function FeeItemManagementPage() {
         const result = await getFeeItemListing({
           feeSheetId: filters.feeSheetId,
           keyword: filters.keyword,
-          classId: filters.classId,
           status: filters.status,
           page: pagination.page,
           pageSize: pagination.pageSize,
@@ -157,7 +149,7 @@ export default function FeeItemManagementPage() {
     return () => {
       mounted = false
     }
-  }, [filters.feeSheetId, filters.keyword, filters.classId, filters.status, pagination.page, pagination.pageSize])
+  }, [filters.feeSheetId, filters.keyword, filters.status, pagination.page, pagination.pageSize])
 
   function updateFilter(key, value) {
     setPagination((current) => ({ ...current, page: 1 }))
@@ -198,18 +190,6 @@ export default function FeeItemManagementPage() {
                   value={filters.keyword}
                   onChange={(event) => updateFilter('keyword', event.target.value)}
                 />
-              </CCol>
-              <CCol md={3}>
-                <CFormSelect
-                  label='Class'
-                  value={filters.classId}
-                  onChange={(event) => updateFilter('classId', event.target.value)}
-                >
-                  <option value=''>Tất cả lớp</option>
-                  {classes.map((item) => (
-                    <option key={item.id} value={item.id}>{item.label || item.name}</option>
-                  ))}
-                </CFormSelect>
               </CCol>
               <CCol md={3}>
                 <CFormSelect
@@ -284,7 +264,6 @@ export default function FeeItemManagementPage() {
                   <CTableHead>
                     <CTableRow>
                       <CTableHeaderCell>Learner Name</CTableHeaderCell>
-                      <CTableHeaderCell>Class Name</CTableHeaderCell>
                       <CTableHeaderCell className='text-end'>Quantity</CTableHeaderCell>
                       <CTableHeaderCell className='text-end'>Unit Price</CTableHeaderCell>
                       <CTableHeaderCell className='text-end'>Amount</CTableHeaderCell>
@@ -299,7 +278,6 @@ export default function FeeItemManagementPage() {
                       return (
                         <CTableRow key={item.id}>
                           <CTableDataCell>{item.learner?.name || '-'}</CTableDataCell>
-                          <CTableDataCell>{item.class?.name || '-'}</CTableDataCell>
                           <CTableDataCell className='text-end'>{formatMoney(item.quantity)}</CTableDataCell>
                           <CTableDataCell className='text-end'>{formatMoney(item.unitPrice)}</CTableDataCell>
                           <CTableDataCell className='text-end'>{formatMoney(item.amount)}</CTableDataCell>
@@ -310,7 +288,7 @@ export default function FeeItemManagementPage() {
                       )
                     }) : (
                       <CTableRow>
-                        <CTableDataCell colSpan={8} className='text-center text-body-secondary'>Không có dữ liệu</CTableDataCell>
+                        <CTableDataCell colSpan={7} className='text-center text-body-secondary'>Không có dữ liệu</CTableDataCell>
                       </CTableRow>
                     )}
                   </CTableBody>

@@ -10,4 +10,14 @@ const publicApi = axios.create({
   },
 })
 
+publicApi.interceptors.request.use((config) => {
+  if (typeof window === 'undefined') return config
+  const tenantCode = String(window.localStorage.getItem('tenantCode') || '').trim()
+  if (tenantCode) {
+    config.headers = config.headers || {}
+    if (!config.headers['x-tenant-code']) config.headers['x-tenant-code'] = tenantCode
+  }
+  return config
+})
+
 export default publicApi

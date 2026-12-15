@@ -1,0 +1,104 @@
+{
+  "kind": "collectionType",
+  "collectionName": "bank_statement_batches",
+  "info": {
+    "singularName": "bank-statement-batch",
+    "pluralName": "bank-statement-batches",
+    "displayName": "Bank Statement Batch",
+    "description": "Tenant-scoped bank statement import batches."
+  },
+  "options": {
+    "draftAndPublish": false
+  },
+  "attributes": {
+    "code": {
+      "type": "string",
+      "required": true,
+      "index": true
+    },
+    "fileName": {
+      "type": "string",
+      "required": true
+    },
+    "fileHash": {
+      "type": "string",
+      "required": true,
+      "maxLength": 64,
+      "index": true
+    },
+    "originalFile": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::file-asset.file-asset"
+    },
+    "originalFileStored": {
+      "type": "boolean",
+      "default": false,
+      "required": true
+    },
+    "bankName": {
+      "type": "string"
+    },
+    "bankCode": {
+      "type": "string"
+    },
+    "accountNumberSnapshot": {
+      "type": "string",
+      "required": true
+    },
+    "accountNameSnapshot": {
+      "type": "string"
+    },
+    "statementFrom": {
+      "type": "datetime"
+    },
+    "statementTo": {
+      "type": "datetime"
+    },
+    "currency": {
+      "type": "string",
+      "default": "VND"
+    },
+    "status": {
+      "type": "enumeration",
+      "enum": [
+        "preview",
+        "saved",
+        "partially_processed",
+        "processed"
+      ],
+      "default": "preview",
+      "required": true
+    },
+    "summary": {
+      "type": "json"
+    },
+    "errorLog": {
+      "type": "json"
+    },
+    "importedBy": {
+      "type": "string",
+      "maxLength": 150
+    },
+    "importedAt": {
+      "type": "datetime"
+    },
+    "receivedPaymentProfile": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::payment-profile.payment-profile"
+    },
+    "transactions": {
+      "type": "relation",
+      "relation": "oneToMany",
+      "target": "api::bank-statement-transaction.bank-statement-transaction",
+      "mappedBy": "batch"
+    },
+    "tenant": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::tenant.tenant",
+      "required": true
+    }
+  }
+}

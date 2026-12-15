@@ -1,7 +1,7 @@
 import { errors } from '@strapi/utils';
 
 const FEE_SHEET_UID = 'api::fee-sheet.fee-sheet';
-const FEE_SHEET_CLASS_UID = 'api::fee-sheet-class.fee-sheet-class';
+const FEE_ITEM_UID = 'api::fee-item.fee-item';
 
 function toText(value: unknown) {
   if (value === null || value === undefined) return '';
@@ -70,14 +70,17 @@ async function ensureFeeSheetValid(params: { data?: Record<string, unknown>; whe
   const tenantRef = extractRelationRef(data.tenant) || extractRelationRef(existing?.tenant);
 
   if (!name) throw new errors.ApplicationError('name is required');
-  if (!fromDate) throw new errors.ApplicationError('fromDate is required');
-  if (!toDate) throw new errors.ApplicationError('toDate is required');
   if (!tenantRef) throw new errors.ApplicationError('tenant is required');
-  if (toDate < fromDate) throw new errors.ApplicationError('toDate must be greater than or equal to fromDate');
+  if (fromDate && toDate && toDate < fromDate) throw new errors.ApplicationError('toDate must be greater than or equal to fromDate');
 
   data.name = name;
   data.fromDate = fromDate;
   data.toDate = toDate;
+  if (Object.prototype.hasOwnProperty.call(data, 'isPubliclyPublished')) {
+    data.isPubliclyPublished = data.isPubliclyPublished === true;
+  } else if (!existing?.isPubliclyPublished) {
+    data.isPubliclyPublished = false;
+  }
   if (Object.prototype.hasOwnProperty.call(data, 'note')) data.note = toText(data.note) || null;
   if (Object.prototype.hasOwnProperty.call(data, 'feeSheetStatus') || Object.prototype.hasOwnProperty.call(data, 'status')) {
     const normalizedStatus = toText(data.feeSheetStatus ?? data.status).toLowerCase();
@@ -86,18 +89,14 @@ async function ensureFeeSheetValid(params: { data?: Record<string, unknown>; whe
 
   const nextStatus = toText(data.feeSheetStatus || data.status || existing?.feeSheetStatus || existing?.status).toLowerCase();
   if (nextStatus === 'approved' && existing?.id) {
-    const feeSheetClassCount = await strapi.db.query(FEE_SHEET_CLASS_UID).count({
+    const feeItemCount = await strapi.db.query(FEE_ITEM_UID).count({
       where: {
-        feeSheet: {
-          id: {
-            $eq: existing.id,
-          },
-        },
+        feeSheet: { id: { $eq: existing.id } },
       },
     });
 
-    if (feeSheetClassCount <= 0) {
-      throw new errors.ApplicationError('Cannot approve fee sheet without any fee sheet class');
+    if (feeItemCount <= 0) {
+      throw new errors.ApplicationError('Cannot approve fee sheet without any fee item');
     }
   }
 }

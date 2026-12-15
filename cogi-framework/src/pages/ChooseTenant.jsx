@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import api from '../api/axios'
 import { useAuth } from '../contexts/AuthContext'
@@ -6,9 +6,6 @@ import { useTenant } from '../contexts/TenantContext'
 import { resolveMediaUrl } from '../utils/mediaUrl'
 import { buildTenantUrl } from '../utils/tenantRouting'
 import { normalizeInternalRedirect } from '../utils/internalRedirect'
-
-let chooseTenantEffectRuns = 0
-let chooseTenantRequestRuns = 0
 
 function toAbsoluteUrl(url) {
   return resolveMediaUrl(url)
@@ -124,11 +121,26 @@ export default function ChooseTenant() {
   const [searchParams] = useSearchParams()
   const auth = useAuth()
   const tenantContext = useTenant()
+  const authStatus = auth?.status
+  const authIsChecking = auth?.isChecking
+  const authIsAuthenticated = auth?.isAuthenticated
+  const authToken = auth?.token
+  const authTenantContext = auth?.tenantContext
+  const authUser = auth?.user
+  const authLogout = auth?.logout
+  const tenantSelect = tenantContext?.selectTenant
+  const tenantClear = tenantContext?.clearTenant
+  const tenantMainDomain = tenantContext?.isMainDomain
+  const resolveProtectedRoutePath = tenantContext?.resolveProtectedRoutePath
 
   const [loading, setLoading] = useState(true)
+  const [selectingTenant, setSelectingTenant] = useState(false)
   const [error, setError] = useState('')
   const [tenants, setTenants] = useState([])
   const [resolvedUser, setResolvedUser] = useState(null)
+  const loadedSessionTokenRef = useRef('')
+  const loadingMembershipRef = useRef(false)
+  const processedSelectionRef = useRef('')
   const requestedTenantCode = useMemo(
     () => String(searchParams.get('tenantCode') || '').trim().toLowerCase(),
     [searchParams],
@@ -139,98 +151,80 @@ export default function ChooseTenant() {
   }, [searchParams])
   const resolvePostSelectionPath = useCallback((selectedTenant) => {
     if (redirectPath && !isPublicOrAuthPath(redirectPath)) return redirectPath
-    return tenantContext?.resolveProtectedRoutePath?.({
+    return resolveProtectedRoutePath?.({
       tenantCode: selectedTenant?.tenantCode,
-      isMainDomain: tenantContext?.isMainDomain,
+      isMainDomain: tenantMainDomain,
       forceTenantPath: true,
     }) || resolveTenantLandingPath(selectedTenant)
-  }, [redirectPath, tenantContext])
+  }, [
+    redirectPath,
+    tenantMainDomain,
+    resolveProtectedRoutePath,
+  ])
 
   useEffect(() => {
-    if (auth?.status === 'checking' || auth?.isChecking) {
+    if (authStatus === 'checking' || authIsChecking) {
       setLoading(true)
       return
     }
-    if (!auth?.isAuthenticated) {
+
+    if (!authIsAuthenticated) {
+      loadedSessionTokenRef.current = ''
+      loadingMembershipRef.current = false
+      processedSelectionRef.current = ''
+      setLoading(false)
+      setTenants([])
+      setResolvedUser(null)
+      return
+    }
+
+    const sessionToken = String(authToken || '').trim()
+    if (!sessionToken) {
       setLoading(false)
       return
     }
 
-    chooseTenantEffectRuns += 1
-    console.info('[ChooseTenant] effect-trigger', {
-      effectRuns: chooseTenantEffectRuns,
-      hasAuthToken: Boolean(auth?.token),
-      requestedTenantCode,
-      redirectPath,
-      hasResolvedTenant: Boolean(tenantContext?.resolvedTenant?.tenantCode),
-      hasCurrentTenant: Boolean(tenantContext?.currentTenant?.tenantCode),
-    })
-
-    const fetchTenantContext = async () => {
-      chooseTenantRequestRuns += 1
-      const requestLabel = `[ChooseTenant.my-tenant-context] #${chooseTenantRequestRuns}`
-
-      setLoading(true)
+    if (authTenantContext) {
+      loadedSessionTokenRef.current = sessionToken
+      loadingMembershipRef.current = false
+      const user = authTenantContext?.user || null
+      const tenantItems = Array.isArray(authTenantContext?.tenants) ? authTenantContext.tenants : []
+      setResolvedUser(user)
+      setTenants(tenantItems)
+      setLoading(false)
       setError('')
-      console.count('[ChooseTenant] my-tenant-context call-count')
-      console.time(requestLabel)
+      return
+    }
 
+    if (loadedSessionTokenRef.current === sessionToken || loadingMembershipRef.current) {
+      return
+    }
+
+    let cancelled = false
+    loadingMembershipRef.current = true
+    setLoading(true)
+    setError('')
+
+    async function fetchTenantContext() {
       try {
-        console.info('[ChooseTenant] request-start', {
-          requestRuns: chooseTenantRequestRuns,
-          url: '/auth/my-tenant-context',
-          requestedTenantCode,
-          redirectPath,
-        })
-        const response = auth?.tenantContext
-          ? { data: auth.tenantContext }
-          : await api.get('/auth/my-tenant-context')
+        const response = await api.get('/auth/my-tenant-context')
+        if (cancelled) return
 
-        const user = response?.data?.user || null
-        const tenantItems = Array.isArray(response?.data?.tenants) ? response.data.tenants : []
-        let responseBytes = -1
-        try {
-          responseBytes = new Blob([JSON.stringify(response?.data ?? null)]).size
-        } catch {
-          responseBytes = -1
-        }
+        const payload = response?.data || {}
+        const user = payload.user || null
+        const tenantItems = Array.isArray(payload.tenants) ? payload.tenants : []
 
-        console.info('[ChooseTenant] request-success', {
-          requestRuns: chooseTenantRequestRuns,
-          tenantCount: tenantItems.length,
-          responseBytes,
-        })
-
+        loadedSessionTokenRef.current = sessionToken
         setResolvedUser(user)
         setTenants(tenantItems)
-
-        const matchedTenantItem = requestedTenantCode
-          ? tenantItems.find((item) => String(item?.tenant?.code || '').trim().toLowerCase() === requestedTenantCode)
-          : null
-
-        if (matchedTenantItem) {
-          const selected = mapTenantForContext(matchedTenantItem)
-          tenantContext?.selectTenant?.(selected)
-          navigate(resolvePostSelectionPath(selected), { replace: true })
-          return
-        }
-
-        if (tenantItems.length === 1) {
-          const selected = mapTenantForContext(tenantItems[0])
-          tenantContext?.selectTenant?.(selected)
-          navigate(resolvePostSelectionPath(selected), { replace: true })
-        }
       } catch (requestError) {
-        console.info('[ChooseTenant] request-error', {
-          requestRuns: chooseTenantRequestRuns,
-          status: requestError?.response?.status || null,
-          message: requestError?.response?.data?.error?.message || requestError?.message || 'Unknown error',
-        })
+        if (cancelled) return
+
         if (requestError?.response?.status === 401) {
-          auth?.logout?.({ sessionExpired: true })
-          tenantContext?.clearTenant?.()
+          authLogout?.({ sessionExpired: true })
+          tenantClear?.()
           navigate(
-            buildLoginPath(requestedTenantCode, redirectPath, tenantContext?.isMainDomain),
+            buildLoginPath(requestedTenantCode, redirectPath, tenantMainDomain),
             { replace: true },
           )
           return
@@ -239,36 +233,87 @@ export default function ChooseTenant() {
         const apiMessage = requestError?.response?.data?.error?.message
         setError(apiMessage || 'Không thể tải danh sách tenant. Vui lòng thử lại.')
       } finally {
-        console.timeEnd(requestLabel)
-        setLoading(false)
+        if (!cancelled) {
+          loadingMembershipRef.current = false
+          setLoading(false)
+        }
       }
     }
 
     fetchTenantContext()
+
+    return () => {
+      cancelled = true
+    }
   }, [
-    auth,
-    auth?.tenantContext,
-    auth?.status,
-    auth?.token,
+    authIsAuthenticated,
+    authIsChecking,
+    authLogout,
+    authStatus,
+    authTenantContext,
+    authToken,
+    navigate,
+    redirectPath,
+    requestedTenantCode,
+    tenantClear,
+    tenantMainDomain,
+  ])
+
+  useEffect(() => {
+    if (loading || error || tenants.length === 0) return
+
+    const selectionKey = [
+      String(authToken || ''),
+      requestedTenantCode,
+      redirectPath,
+      tenants.map((item) => String(item?.tenant?.code || '').trim().toLowerCase()).join('|'),
+    ].join('::')
+
+    if (processedSelectionRef.current === selectionKey) return
+    processedSelectionRef.current = selectionKey
+
+    const matchedTenantItem = requestedTenantCode
+      ? tenants.find((item) => String(item?.tenant?.code || '').trim().toLowerCase() === requestedTenantCode)
+      : null
+
+    if (matchedTenantItem) {
+      const selected = mapTenantForContext(matchedTenantItem)
+      tenantSelect?.(selected)
+      navigate(resolvePostSelectionPath(selected), { replace: true })
+      return
+    }
+
+    if (tenants.length === 1) {
+      const selected = mapTenantForContext(tenants[0])
+      tenantSelect?.(selected)
+      navigate(resolvePostSelectionPath(selected), { replace: true })
+    }
+  }, [
+    authToken,
+    error,
+    loading,
     navigate,
     redirectPath,
     requestedTenantCode,
     resolvePostSelectionPath,
-    tenantContext,
+    tenants,
+    tenantSelect,
   ])
 
   const handleSelectTenant = (item) => {
+    if (selectingTenant) return
+    setSelectingTenant(true)
     const selected = mapTenantForContext(item)
-    tenantContext?.selectTenant?.(selected)
+    tenantSelect?.(selected)
     navigate(resolvePostSelectionPath(selected), { replace: true })
   }
 
-  const displayUserName = resolvedUser?.username || resolvedUser?.email || auth?.user?.username || auth?.user?.email || 'bạn'
-  const canOpenPlatform = auth?.user?.isPlatformAdmin === true
+  const displayUserName = resolvedUser?.username || resolvedUser?.email || authUser?.username || authUser?.email || 'bạn'
+  const canOpenPlatform = authUser?.isPlatformAdmin === true
 
   function handleUseAnotherAccount() {
-    auth?.logout?.()
-    tenantContext?.clearTenant?.()
+    authLogout?.()
+    tenantClear?.()
     navigate(buildLoginPath('', redirectPath, false), { replace: true })
   }
 
@@ -476,6 +521,7 @@ export default function ChooseTenant() {
                       type='button'
                       className='choose-tenant-name-button'
                       onClick={() => handleSelectTenant(item)}
+                      disabled={selectingTenant}
                       title={`Vào tenant ${tenantName}`}
                     >
                       {tenantName}

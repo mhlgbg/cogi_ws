@@ -20,6 +20,7 @@ type UploadedFileLike = {
   type?: string;
   size?: number;
   name?: string;
+  buffer?: Buffer;
 };
 
 type UploadLocalFileOptions = {
@@ -87,8 +88,16 @@ function getMimeType(file: UploadedFileLike): string {
 }
 
 function getFileSize(file: UploadedFileLike): number {
+  if (file.buffer && Buffer.isBuffer(file.buffer)) return file.buffer.length;
   const size = Number(file.size || 0);
   return Number.isFinite(size) && size >= 0 ? Math.floor(size) : 0;
+}
+
+async function readUploadedFileBuffer(file: UploadedFileLike) {
+  if (file.buffer && Buffer.isBuffer(file.buffer)) return file.buffer;
+  const sourcePath = getFileSourcePath(file);
+  if (!sourcePath) throw new Error('Uploaded file source path is missing');
+  return fs.readFile(sourcePath);
 }
 
 function getFileExtension(fileName: string, mimeType: string): string {
@@ -251,6 +260,24 @@ async function resolveDefaultTenantStorageConfig(tenant: { id?: number | string 
   });
 
   return Array.isArray(fallback) && fallback.length > 0 ? fallback[0] : null;
+}
+
+async function ensureTenantStorageQuota(storageConfig: any, fileSize: number) {
+  if (!storageConfig?.id) return;
+  const quotaGb = Number(storageConfig.quotaGB || 0);
+  if (!Number.isFinite(quotaGb) || quotaGb <= 0) return;
+  const activeFiles = await strapi.db.query(FILE_ASSET_UID).findMany({
+    where: {
+      tenant: { id: { $eq: storageConfig.tenant?.id || storageConfig.tenant } },
+      status: { $ne: 'DELETED' },
+    },
+    select: ['size'],
+  } as any);
+  const usedBytes = (activeFiles || []).reduce((sum: number, item: any) => sum + Number(item.size || 0), 0);
+  const quotaBytes = quotaGb * 1024 ** 3;
+  if (usedBytes + fileSize > quotaBytes) {
+    throw new Error('Tenant storage quota exceeded');
+  }
 }
 
 function buildS3ObjectRoot(basePath: string | null | undefined, tenantCode: string): string {
@@ -457,11 +484,6 @@ async function uploadS3File(options: UploadLocalFileOptions, storageConfig: any)
     throw new Error('file is required');
   }
 
-  const sourcePath = getFileSourcePath(file);
-  if (!sourcePath) {
-    throw new Error('Uploaded file source path is missing');
-  }
-
   const originalName = getOriginalFileName(file);
   const mimeType = getMimeType(file);
   const size = getFileSize(file);
@@ -486,7 +508,8 @@ async function uploadS3File(options: UploadLocalFileOptions, storageConfig: any)
   });
 
   const key = objectKey.replace(/\\/g, '/').replace(/^\/+/, '');
-  const payload = await fs.readFile(sourcePath);
+  const payload = await readUploadedFileBuffer(file);
+  const checksum = crypto.createHash('sha256').update(payload).digest('hex');
   const putCommand = new PutObjectCommand({
     Bucket: bucket,
     Key: key,
@@ -516,6 +539,7 @@ async function uploadS3File(options: UploadLocalFileOptions, storageConfig: any)
         extension: extension || null,
         mimeType,
         size: String(size),
+        checksum,
         provider: 's3',
         relativePath: key,
         url,
@@ -558,6 +582,7 @@ export async function uploadLocalFile(options: UploadLocalFileOptions) {
   const tenantCode = sanitizeSegment(options.tenant?.code, 'tenant');
   const storageConfig = await resolveDefaultTenantStorageConfig(options.tenant);
   const provider = toText(storageConfig?.provider || resolveStorageProvider()).toLowerCase() || 'local';
+  await ensureTenantStorageQuota(storageConfig, getFileSize(options.file));
 
   if (provider === 's3') {
     return uploadS3File(options, storageConfig);
@@ -578,11 +603,6 @@ export async function uploadLocalFile(options: UploadLocalFileOptions) {
   const file = options.file;
   if (!file || typeof file !== 'object') {
     throw new Error('file is required');
-  }
-
-  const sourcePath = getFileSourcePath(file);
-  if (!sourcePath) {
-    throw new Error('Uploaded file source path is missing');
   }
 
   const originalName = getOriginalFileName(file);
@@ -614,7 +634,9 @@ export async function uploadLocalFile(options: UploadLocalFileOptions) {
   }
 
   await fs.mkdir(absoluteDir, { recursive: true });
-  await fs.copyFile(sourcePath, absolutePath);
+  const payload = await readUploadedFileBuffer(file);
+  const checksum = crypto.createHash('sha256').update(payload).digest('hex');
+  await fs.writeFile(absolutePath, payload);
 
   const uploadedByRef = normalizeRelationRef(options.uploadedBy);
   const storageConfigRef = normalizeRelationRef(options.tenant?.storageDefaultConfigId);
@@ -632,6 +654,7 @@ export async function uploadLocalFile(options: UploadLocalFileOptions) {
         extension: extension || null,
         mimeType,
         size: String(size),
+        checksum,
         provider: 'local',
         relativePath,
         url,

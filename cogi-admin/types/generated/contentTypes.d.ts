@@ -509,6 +509,7 @@ export interface ApiActivationTokenActivationToken
   };
   attributes: {
     createdAt: Schema.Attribute.DateTime;
+    isPubliclyPublished: Schema.Attribute.Boolean & Schema.Attribute.DefaultTo<false>;
     createdBy: Schema.Attribute.Relation<'oneToOne', 'admin::user'> &
       Schema.Attribute.Private;
     expiresAt: Schema.Attribute.DateTime & Schema.Attribute.Required;
@@ -3377,6 +3378,7 @@ export interface ApiClassClass extends Struct.CollectionTypeSchema {
       'oneToMany',
       'api::class-session.class-session'
     >;
+    classCode: Schema.Attribute.String;
     classStatus: Schema.Attribute.Enumeration<['active', 'inactive']> &
       Schema.Attribute.DefaultTo<'active'>;
     createdAt: Schema.Attribute.DateTime;
@@ -3385,10 +3387,6 @@ export interface ApiClassClass extends Struct.CollectionTypeSchema {
     enrollments: Schema.Attribute.Relation<
       'oneToMany',
       'api::enrollment.enrollment'
-    >;
-    feeSheetClasses: Schema.Attribute.Relation<
-      'oneToMany',
-      'api::fee-sheet-class.fee-sheet-class'
     >;
     locale: Schema.Attribute.String & Schema.Attribute.Private;
     localizations: Schema.Attribute.Relation<'oneToMany', 'api::class.class'> &
@@ -6840,15 +6838,16 @@ export interface ApiFeeItemFeeItem extends Struct.CollectionTypeSchema {
       ['unpaid', 'partial', 'paid']
     > &
       Schema.Attribute.DefaultTo<'unpaid'>;
-    feeSheetClass: Schema.Attribute.Relation<
+    feeSheet: Schema.Attribute.Relation<
       'manyToOne',
-      'api::fee-sheet-class.fee-sheet-class'
+      'api::fee-sheet.fee-sheet'
     > &
       Schema.Attribute.Required;
     learner: Schema.Attribute.Relation<'manyToOne', 'api::learner.learner'> &
       Schema.Attribute.Required;
     learnerCodeSnapshot: Schema.Attribute.String;
     learnerNameSnapshot: Schema.Attribute.String;
+    itemName: Schema.Attribute.String;
     locale: Schema.Attribute.String & Schema.Attribute.Private;
     localizations: Schema.Attribute.Relation<
       'oneToMany',
@@ -6856,65 +6855,16 @@ export interface ApiFeeItemFeeItem extends Struct.CollectionTypeSchema {
     > &
       Schema.Attribute.Private;
     note: Schema.Attribute.Text;
-    paidAmount: Schema.Attribute.Decimal & Schema.Attribute.DefaultTo<0>;
+    grossAmount: Schema.Attribute.Decimal & Schema.Attribute.DefaultTo<0>;
     paymentAllocations: Schema.Attribute.Relation<
       'oneToMany',
       'api::payment-allocation.payment-allocation'
     >;
     publishedAt: Schema.Attribute.DateTime;
-    sessions: Schema.Attribute.Integer & Schema.Attribute.DefaultTo<0>;
+    quantity: Schema.Attribute.Integer & Schema.Attribute.DefaultTo<0>;
     tenant: Schema.Attribute.Relation<'manyToOne', 'api::tenant.tenant'> &
       Schema.Attribute.Required;
     unitPrice: Schema.Attribute.Decimal & Schema.Attribute.DefaultTo<0>;
-    updatedAt: Schema.Attribute.DateTime;
-    updatedBy: Schema.Attribute.Relation<'oneToOne', 'admin::user'> &
-      Schema.Attribute.Private;
-  };
-}
-
-export interface ApiFeeSheetClassFeeSheetClass
-  extends Struct.CollectionTypeSchema {
-  collectionName: 'fee_sheet_classes';
-  info: {
-    description: 'Class-level fee sheet row with class and teacher snapshots.';
-    displayName: 'Fee Sheet Class';
-    pluralName: 'fee-sheet-classes';
-    singularName: 'fee-sheet-class';
-  };
-  options: {
-    draftAndPublish: false;
-  };
-  attributes: {
-    class: Schema.Attribute.Relation<'manyToOne', 'api::class.class'> &
-      Schema.Attribute.Required;
-    classNameSnapshot: Schema.Attribute.String;
-    createdAt: Schema.Attribute.DateTime;
-    createdBy: Schema.Attribute.Relation<'oneToOne', 'admin::user'> &
-      Schema.Attribute.Private;
-    feeItems: Schema.Attribute.Relation<'oneToMany', 'api::fee-item.fee-item'>;
-    feeSheet: Schema.Attribute.Relation<
-      'manyToOne',
-      'api::fee-sheet.fee-sheet'
-    > &
-      Schema.Attribute.Required;
-    feeSheetClassStatus: Schema.Attribute.Enumeration<
-      ['draft', 'submitted', 'approved']
-    > &
-      Schema.Attribute.DefaultTo<'draft'>;
-    locale: Schema.Attribute.String & Schema.Attribute.Private;
-    localizations: Schema.Attribute.Relation<
-      'oneToMany',
-      'api::fee-sheet-class.fee-sheet-class'
-    > &
-      Schema.Attribute.Private;
-    publishedAt: Schema.Attribute.DateTime;
-    teacher: Schema.Attribute.Relation<
-      'manyToOne',
-      'plugin::users-permissions.user'
-    >;
-    teacherNameSnapshot: Schema.Attribute.String;
-    tenant: Schema.Attribute.Relation<'manyToOne', 'api::tenant.tenant'> &
-      Schema.Attribute.Required;
     updatedAt: Schema.Attribute.DateTime;
     updatedBy: Schema.Attribute.Relation<'oneToOne', 'admin::user'> &
       Schema.Attribute.Private;
@@ -6936,9 +6886,9 @@ export interface ApiFeeSheetFeeSheet extends Struct.CollectionTypeSchema {
     createdAt: Schema.Attribute.DateTime;
     createdBy: Schema.Attribute.Relation<'oneToOne', 'admin::user'> &
       Schema.Attribute.Private;
-    feeSheetClasses: Schema.Attribute.Relation<
+    feeItems: Schema.Attribute.Relation<
       'oneToMany',
-      'api::fee-sheet-class.fee-sheet-class'
+      'api::fee-item.fee-item'
     >;
     feeSheetStatus: Schema.Attribute.Enumeration<
       ['draft', 'open', 'closed', 'approved']
@@ -13606,7 +13556,6 @@ declare module '@strapi/strapi' {
       'api::feature-group.feature-group': ApiFeatureGroupFeatureGroup;
       'api::feature.feature': ApiFeatureFeature;
       'api::fee-item.fee-item': ApiFeeItemFeeItem;
-      'api::fee-sheet-class.fee-sheet-class': ApiFeeSheetClassFeeSheetClass;
       'api::fee-sheet.fee-sheet': ApiFeeSheetFeeSheet;
       'api::file-asset.file-asset': ApiFileAssetFileAsset;
       'api::fitness-challenge.fitness-challenge': ApiFitnessChallengeFitnessChallenge;

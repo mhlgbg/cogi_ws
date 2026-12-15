@@ -16,13 +16,26 @@
       "type": "string",
       "required": true
     },
+    "code": {
+      "type": "string"
+    },
+    "itemCode": {
+      "type": "string"
+    },
+    "itemName": {
+      "type": "string"
+    },
+    "sourceCode": {
+      "type": "string"
+    },
+    "period": {
+      "type": "string"
+    },
     "fromDate": {
-      "type": "date",
-      "required": true
+      "type": "date"
     },
     "toDate": {
-      "type": "date",
-      "required": true
+      "type": "date"
     },
     "feeSheetStatus": {
       "type": "enumeration",
@@ -34,6 +47,11 @@
       ],
       "default": "draft"
     },
+    "isPubliclyPublished": {
+      "type": "boolean",
+      "default": false,
+      "index": true
+    },
     "note": {
       "type": "text"
     },
@@ -43,10 +61,10 @@
       "target": "api::tenant.tenant",
       "required": true
     },
-    "feeSheetClasses": {
+    "feeItems": {
       "type": "relation",
       "relation": "oneToMany",
-      "target": "api::fee-sheet-class.fee-sheet-class",
+      "target": "api::fee-item.fee-item",
       "mappedBy": "feeSheet"
     }
   }

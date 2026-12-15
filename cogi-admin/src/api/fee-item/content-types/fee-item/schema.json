@@ -12,10 +12,10 @@
   },
   "pluginOptions": {},
   "attributes": {
-    "feeSheetClass": {
+    "feeSheet": {
       "type": "relation",
       "relation": "manyToOne",
-      "target": "api::fee-sheet-class.fee-sheet-class",
+      "target": "api::fee-sheet.fee-sheet",
       "inversedBy": "feeItems",
       "required": true
     },
@@ -32,7 +32,10 @@
     "learnerNameSnapshot": {
       "type": "string"
     },
-    "sessions": {
+    "itemName": {
+      "type": "string"
+    },
+    "quantity": {
       "type": "integer",
       "default": 0
     },
@@ -52,7 +55,7 @@
       "type": "decimal",
       "default": 0
     },
-    "paidAmount": {
+    "grossAmount": {
       "type": "decimal",
       "default": 0
     },

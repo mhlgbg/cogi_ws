@@ -64,7 +64,7 @@ export default function TenantRoute({ children, requireAuth = true }) {
   useEffect(() => {
     let cancelled = false
 
-    if (auth?.status !== 'authenticated') {
+    if (requireAuth && auth?.status !== 'authenticated') {
       return () => {
         cancelled = true
       }
@@ -83,13 +83,13 @@ export default function TenantRoute({ children, requireAuth = true }) {
     return () => {
       cancelled = true
     }
-  }, [auth?.status, location.pathname, location.search, location.hash, requestedTenantCode, resolveTenantAccess, tenant?.hasResolvedTenant, tenant?.hasTenant])
+  }, [auth?.status, requireAuth, location.pathname, location.search, location.hash, requestedTenantCode, resolveTenantAccess])
 
-  if (auth?.isChecking || auth?.status === 'checking') {
+  if (requireAuth && (auth?.isChecking || auth?.status === 'checking')) {
     return <div>Đang xác minh phiên đăng nhập...</div>
   }
 
-  if (auth?.status === 'error') {
+  if (requireAuth && auth?.status === 'error') {
     return (
       <div>
         <p>Không thể xác minh phiên đăng nhập do lỗi kết nối hoặc hệ thống.</p>

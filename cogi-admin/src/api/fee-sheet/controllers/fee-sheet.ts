@@ -6,10 +6,17 @@ import {
 	toText,
 	whereByParam,
 } from '../../../utils/tenant-scope';
+import {
+	inspectFeeSheetImport,
+	normalizeMapping,
+	previewFeeSheetImport,
+	confirmFeeSheetImport,
+	resolveUploadedFile,
+	text,
+	createFeeSheetImportTemplate,
+} from '../services/fee-sheet-import';
 
 const FEE_SHEET_UID = 'api::fee-sheet.fee-sheet';
-const FEE_SHEET_CLASS_UID = 'api::fee-sheet-class.fee-sheet-class';
-const CLASS_UID = 'api::class.class';
 
 type GenericRecord = Record<string, unknown>;
 
@@ -80,25 +87,51 @@ function toIsoDate(value: unknown) {
 function normalizeFeeSheet(raw: any) {
 	if (!raw) return null;
 	const feeSheetStatus = raw.feeSheetStatus || raw.status || 'draft';
+	const feeItems = Array.isArray(raw.feeItems) ? raw.feeItems : [];
 	return {
 		id: raw.id,
 		name: raw.name || '',
+		code: raw.code || '',
+		itemCode: raw.itemCode || '',
+		itemName: raw.itemName || '',
+		sourceCode: raw.sourceCode || '',
+		period: raw.period || '',
 		fromDate: raw.fromDate || null,
 		toDate: raw.toDate || null,
 		feeSheetStatus,
 		status: feeSheetStatus,
+		isPubliclyPublished: raw.isPubliclyPublished === true,
 		note: raw.note || '',
 		updatedAt: raw.updatedAt || null,
-		feeSheetClasses: Array.isArray(raw.feeSheetClasses)
-			? raw.feeSheetClasses.map((item: any) => ({
+		feeItems: feeItems.map((item: any) => {
+			const allocations = Array.isArray(item.paymentAllocations) ? item.paymentAllocations : [];
+			const paidAmount = allocations
+				.filter((allocation: any) => (allocation.status || 'active') !== 'reversed')
+				.reduce((sum: number, allocation: any) => sum + Number(allocation.amount || 0), 0);
+			const amount = Number(item.amount || 0);
+			const customItemName = String(item.itemName || '').trim();
+			const effectiveItemName = customItemName || String(raw.itemName || '').trim();
+			return {
 				id: item.id,
-				classNameSnapshot: item.classNameSnapshot || item.class?.name || '',
-				teacherNameSnapshot: item.teacherNameSnapshot || '',
-				feeSheetClassStatus: item.feeSheetClassStatus || item.status || 'draft',
-				status: item.feeSheetClassStatus || item.status || 'draft',
-				feeItemsCount: Array.isArray(item.feeItems) ? item.feeItems.length : 0,
-			}))
-			: [],
+				itemName: customItemName || null,
+				effectiveItemName,
+				learner: item.learner ? { id: item.learner.id, code: item.learner.code || '', name: item.learner.fullName || '' } : null,
+				learnerCodeSnapshot: item.learnerCodeSnapshot || item.learner?.code || '',
+				learnerNameSnapshot: item.learnerNameSnapshot || item.learner?.fullName || '',
+				quantity: Number(item.quantity || 0),
+				unitPrice: Number(item.unitPrice || 0),
+				discountPercent: Number(item.discountPercent || 0),
+				discountAmount: Number(item.discountAmount || 0),
+				grossAmount: Number(item.grossAmount || 0),
+				amount,
+				paidAmount,
+				remaining: Math.max(0, amount - paidAmount),
+				feeItemPaymentStatus: item.feeItemPaymentStatus || 'unpaid',
+				status: item.feeItemPaymentStatus || 'unpaid',
+				note: item.note || '',
+			};
+		}),
+		feeItemsCount: feeItems.length,
 	};
 }
 
@@ -106,11 +139,10 @@ async function findFeeSheetOrThrow(idParam: unknown, tenantId: number | string) 
 	const entity = await strapi.db.query(FEE_SHEET_UID).findOne({
 		where: mergeTenantWhere(whereByParam(idParam), tenantId),
 		populate: {
-			feeSheetClasses: {
+			feeItems: {
 				populate: {
-					class: { select: ['id', 'name'] },
-					teacher: { select: ['id', 'username', 'email', 'fullName'] },
-					feeItems: { select: ['id'] },
+					learner: { select: ['id', 'code', 'fullName'] },
+					paymentAllocations: { select: ['id', 'amount', 'status'] },
 				},
 			},
 		},
@@ -124,7 +156,7 @@ export default factories.createCoreController(FEE_SHEET_UID, () => ({
 	async find(ctx) {
 		if (!(await requireAuthenticatedUser(ctx))) return;
 
-		const tenantId = resolveCurrentTenantId(ctx);
+		const tenantId = Number(resolveCurrentTenantId(ctx));
 		const query = (ctx.query || {}) as Record<string, unknown>;
 		const page = toPositiveInt((query.pagination as Record<string, unknown> | undefined)?.page, 1);
 		const pageSize = Math.min(100, toPositiveInt((query.pagination as Record<string, unknown> | undefined)?.pageSize, 10));
@@ -141,11 +173,10 @@ export default factories.createCoreController(FEE_SHEET_UID, () => ({
 				limit: pageSize,
 				orderBy: [{ fromDate: 'desc' }, { id: 'desc' }],
 				populate: {
-					feeSheetClasses: {
+					feeItems: {
 						populate: {
-							class: { select: ['id', 'name'] },
-							teacher: { select: ['id', 'username', 'email', 'fullName'] },
-							feeItems: { select: ['id'] },
+							learner: { select: ['id', 'code', 'fullName'] },
+							paymentAllocations: { select: ['id', 'amount', 'status'] },
 						},
 					},
 				},
@@ -168,27 +199,11 @@ export default factories.createCoreController(FEE_SHEET_UID, () => ({
 
 	async formOptions(ctx) {
 		if (!(await requireAuthenticatedUser(ctx))) return;
-		const tenantId = resolveCurrentTenantId(ctx);
-
-		const classes = await strapi.db.query(CLASS_UID).findMany({
-			where: {
-				tenant: tenantId,
-				classStatus: 'active',
-			},
-			populate: {
-				mainTeacher: { select: ['id', 'username', 'email', 'fullName'] },
-			},
-			orderBy: [{ name: 'asc' }, { id: 'asc' }],
-		});
+		const tenantId = Number(resolveCurrentTenantId(ctx));
 
 		ctx.body = {
 			data: {
-				classes: (classes || []).map((item: any) => ({
-					id: item.id,
-					name: item.name || '',
-					subject: item.subject || '',
-					label: [item.name || '', item.subject || ''].filter(Boolean).join(' - ') || `Class #${item.id}`,
-				})),
+				classes: [],
 			},
 		};
 	},
@@ -214,10 +229,16 @@ export default factories.createCoreController(FEE_SHEET_UID, () => ({
 			const created = await strapi.db.query(FEE_SHEET_UID).create({
 				data: {
 					name: toText(data.name),
+					code: toText(data.code) || null,
+					itemCode: toText(data.itemCode) || null,
+					itemName: toText(data.itemName) || null,
+					sourceCode: toText(data.sourceCode) || null,
+					period: toText(data.period) || null,
 					fromDate: toIsoDate(data.fromDate),
 					toDate: toIsoDate(data.toDate),
 					note: toText(data.note) || null,
 					feeSheetStatus: toText(data.feeSheetStatus ?? data.status).toLowerCase() || 'draft',
+					isPubliclyPublished: data.isPubliclyPublished === true,
 					tenant: tenantId,
 				},
 			});
@@ -240,10 +261,18 @@ export default factories.createCoreController(FEE_SHEET_UID, () => ({
 				where: { id: feeSheet.id },
 				data: {
 					name: toText(data.name ?? feeSheet.name),
+					code: toText(data.code ?? feeSheet.code) || null,
+					itemCode: toText(data.itemCode ?? feeSheet.itemCode) || null,
+					itemName: toText(data.itemName ?? feeSheet.itemName) || null,
+					sourceCode: toText(data.sourceCode ?? feeSheet.sourceCode) || null,
+					period: toText(data.period ?? feeSheet.period) || null,
 					fromDate: toIsoDate(data.fromDate ?? feeSheet.fromDate),
 					toDate: toIsoDate(data.toDate ?? feeSheet.toDate),
 					note: toText(data.note ?? feeSheet.note) || null,
 					feeSheetStatus: toText(data.feeSheetStatus ?? data.status ?? feeSheet.feeSheetStatus ?? feeSheet.status).toLowerCase() || feeSheet.feeSheetStatus || feeSheet.status,
+					isPubliclyPublished: typeof data.isPubliclyPublished === 'boolean'
+						? data.isPubliclyPublished
+						: Boolean(feeSheet.isPubliclyPublished),
 					tenant: tenantId,
 				},
 			});
@@ -255,43 +284,81 @@ export default factories.createCoreController(FEE_SHEET_UID, () => ({
 		}
 	},
 
-	async generate(ctx) {
+	async downloadImportTemplate(ctx) {
 		if (!(await requireAuthenticatedUser(ctx))) return;
-		const tenantId = resolveCurrentTenantId(ctx);
-		const feeSheetService = strapi.service(FEE_SHEET_UID) as any;
-		const body = ctx.request?.body || {};
-		const classIds = Array.isArray(body.classIds)
-			? body.classIds.map((item: unknown) => Number(item)).filter((item: number) => Number.isInteger(item) && item > 0)
-			: [];
-		const regenerate = Boolean(body.regenerate);
-		const unitPrice = Number(body.unitPrice);
-
-		if (classIds.length === 0) {
-			return ctx.badRequest('classIds is required');
-		}
-
-		if (!Number.isFinite(unitPrice) || unitPrice < 0) {
-			return ctx.badRequest('unitPrice must be a non-negative number');
-		}
-
+		resolveCurrentTenantId(ctx);
+		const withIllustration = text(ctx.query?.mode).toLowerCase() === 'illustrated';
 		try {
-			const result = await feeSheetService.generateForClasses({
-				feeSheetId: Number(ctx.params?.id),
-				classIds,
-				regenerate,
-				unitPrice,
-				tenantId,
-			});
-
-			const feeSheet = await findFeeSheetOrThrow(ctx.params?.id, tenantId);
-			ctx.body = {
-				data: {
-					...result,
-					feeSheet: normalizeFeeSheet(feeSheet),
-				},
-			};
+			const template = createFeeSheetImportTemplate(withIllustration);
+			ctx.attachment(template.fileName);
+			ctx.type = template.contentType;
+			ctx.body = template.buffer;
 		} catch (error: any) {
-			return ctx.badRequest(error?.message || 'Failed to generate fee sheet');
+			return ctx.badRequest(error?.message || 'Không thể tải file mẫu');
 		}
 	},
+
+	async inspectImport(ctx) {
+		if (!(await requireAuthenticatedUser(ctx))) return;
+		resolveCurrentTenantId(ctx);
+		const file = resolveUploadedFile(ctx.request?.files);
+		if (!file) return ctx.badRequest('File Excel is required');
+		try {
+			ctx.body = { data: await inspectFeeSheetImport(file) };
+		} catch (error: any) {
+			return ctx.badRequest(error?.message || 'Không thể đọc file Excel');
+		}
+	},
+
+	async previewImport(ctx) {
+		if (!(await requireAuthenticatedUser(ctx))) return;
+		const authUser = ctx.state?.user;
+		const tenantId = Number(resolveCurrentTenantId(ctx));
+		const file = resolveUploadedFile(ctx.request?.files);
+		if (!file) return ctx.badRequest('File Excel is required');
+		const body = (ctx.request?.body?.data && typeof ctx.request.body.data === 'object')
+			? ctx.request.body.data
+			: (ctx.request?.body || {});
+		try {
+			const mapping = normalizeMapping(typeof body.mapping === 'string' ? JSON.parse(body.mapping) : body.mapping);
+			const metadata = typeof body.metadata === 'string' ? JSON.parse(body.metadata) : (body.metadata || {});
+			const preview = await previewFeeSheetImport({
+				tenantId,
+				feeSheetId: ctx.params?.id ? Number(ctx.params.id) : null,
+				metadata,
+				file,
+				sheetName: text(body.sheetName),
+				headerRow: Number(body.headerRow || 1),
+				mapping,
+				authUserId: Number(authUser?.id || 0),
+			});
+			ctx.body = { success: true, data: preview };
+		} catch (error: any) {
+			return ctx.badRequest(error?.message || 'Không thể xem trước import');
+		}
+	},
+
+	async confirmImport(ctx) {
+		if (!(await requireAuthenticatedUser(ctx))) return;
+		const authUser = ctx.state?.user;
+		const tenantId = Number(resolveCurrentTenantId(ctx));
+		const body = ctx.request?.body?.data && typeof ctx.request.body.data === 'object'
+			? ctx.request.body.data
+			: (ctx.request?.body || {});
+		try {
+			const result = await confirmFeeSheetImport({
+				tenantId,
+				previewToken: text(body.previewToken),
+				authUserId: Number(authUser?.id || 0),
+				selectedRowNumbers: Array.isArray(body.selectedRowNumbers)
+					? body.selectedRowNumbers.map((value: unknown) => Number(value)).filter((value: number) => Number.isInteger(value) && value > 0)
+					: [],
+			});
+			ctx.body = { success: true, data: result };
+		} catch (error: any) {
+			const message = error?.message || 'Không thể xác nhận import';
+			return ctx.conflict(message);
+		}
+	},
+
 }));

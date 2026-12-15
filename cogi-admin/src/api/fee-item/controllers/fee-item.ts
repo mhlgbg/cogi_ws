@@ -1,281 +1,278 @@
-import { resolveCurrentTenantId, toPositiveInt, toText } from '../../../utils/tenant-scope';
+import { mergeTenantWhere, resolveCurrentTenantId, toPositiveInt, toText, whereByParam } from '../../../utils/tenant-scope';
 
-type RelationMode = 'feeSheetClass' | 'direct';
-
-type ListingFilters = {
-	tenantId: number | string;
-	feeSheetId: number;
-	keyword: string;
-	classId: number | null;
-	feeItemPaymentStatus: string;
-};
-
-async function resolveUserFromJwt(ctx: any) {
-	try {
-		const authHeader = ctx.request?.headers?.authorization || ctx.request?.header?.authorization || '';
-		const token = typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
-			? authHeader.slice(7).trim()
-			: '';
-
-		if (!token) return null;
-
-		const jwtService = strapi.plugin('users-permissions')?.service('jwt');
-		if (!jwtService) return null;
-
-		const decoded = await jwtService.verify(token);
-		const userId = Number(decoded?.id);
-		if (!Number.isInteger(userId) || userId <= 0) return null;
-
-		return strapi.db.query('plugin::users-permissions.user').findOne({
-			where: { id: userId },
-			select: ['id', 'username', 'email', 'blocked'],
-		});
-	} catch {
-		return null;
-	}
-}
+const FEE_ITEM_UID = 'api::fee-item.fee-item';
+const FEE_SHEET_UID = 'api::fee-sheet.fee-sheet';
+const LEARNER_UID = 'api::learner.learner';
+const PAYMENT_ALLOCATION_UID = 'api::payment-allocation.payment-allocation';
 
 async function requireAuthenticatedUser(ctx: any) {
-	let authUser = ctx.state?.user;
-	if (!authUser?.id) {
-		authUser = await resolveUserFromJwt(ctx);
-		if (authUser?.id) ctx.state.user = authUser;
-	}
-
-	if (!authUser?.id) {
-		ctx.unauthorized('Unauthorized');
-		return null;
-	}
-
-	if (authUser?.blocked) {
-		ctx.unauthorized('Account is blocked');
-		return null;
-	}
-
-	return authUser;
+  let authUser = ctx.state?.user;
+  if (!authUser?.id) {
+    try {
+      const authHeader = ctx.request?.headers?.authorization || ctx.request?.header?.authorization || '';
+      const token = typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7).trim()
+        : '';
+      if (token) {
+        const jwtService = strapi.plugin('users-permissions')?.service('jwt');
+        const decoded = jwtService ? await jwtService.verify(token) : null;
+        const userId = Number(decoded?.id);
+        if (Number.isInteger(userId) && userId > 0) {
+          authUser = await strapi.db.query('plugin::users-permissions.user').findOne({
+            where: { id: userId },
+            select: ['id', 'username', 'email', 'blocked'],
+          });
+          if (authUser?.id) ctx.state.user = authUser;
+        }
+      }
+    } catch {}
+  }
+  if (!authUser?.id) {
+    ctx.unauthorized('Unauthorized');
+    return null;
+  }
+  if (authUser?.blocked) {
+    ctx.unauthorized('Account is blocked');
+    return null;
+  }
+  return authUser;
 }
 
-async function getTableColumns(tableName: string): Promise<Set<string>> {
-	const rows = await strapi.db.connection('information_schema.columns')
-		.select('column_name')
-		.where({ table_schema: 'public', table_name: tableName });
-
-	return new Set(rows.map((row: { column_name: string }) => row.column_name));
+function roundMoney(value: number) {
+  return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
-function hasRequiredColumns(columns: Set<string>, requiredColumns: string[]) {
-	return requiredColumns.every((columnName) => columns.has(columnName));
+function getEffectiveItemName(row: any) {
+  const customName = String(row?.itemName || '').trim();
+  if (customName) return customName;
+  return String(row?.feeSheet?.itemName || '').trim();
 }
 
-async function detectRelationMode(): Promise<RelationMode> {
-	const feeSheetClassLinkColumns = await getTableColumns('fee_items_fee_sheet_class_lnk');
-	if (hasRequiredColumns(feeSheetClassLinkColumns, ['fee_item_id', 'fee_sheet_class_id'])) {
-		return 'feeSheetClass';
-	}
-
-	const classLinkColumns = await getTableColumns('fee_items_class_lnk');
-	const feeSheetLinkColumns = await getTableColumns('fee_items_fee_sheet_lnk');
-	if (
-		hasRequiredColumns(classLinkColumns, ['fee_item_id', 'class_id'])
-		&& hasRequiredColumns(feeSheetLinkColumns, ['fee_item_id', 'fee_sheet_id'])
-	) {
-		return 'direct';
-	}
-
-	throw new Error('Fee item relation tables were not found');
+function parseNumeric(value: unknown, fallback = 0) {
+  let text = String(value ?? '').trim().replace(/\s/g, '');
+  if (!text) return fallback;
+  if (text.includes('.') && text.includes(',')) {
+    text = text.replace(/\./g, '').replace(/,/g, '.');
+  } else if (/^-?\d{1,3}(?:\.\d{3})+$/.test(text)) {
+    text = text.replace(/\./g, '');
+  } else if (/^-?\d{1,3}(?:,\d{3})+$/.test(text)) {
+    text = text.replace(/,/g, '');
+  } else {
+    text = text.replace(/,/g, '.');
+  }
+  const parsed = Number(text);
+  return Number.isFinite(parsed) ? parsed : fallback;
 }
 
-function toOptionalPositiveInt(value: unknown): number | null {
-	const parsed = Number(value);
-	return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+function validateFeeItemInput(body: any) {
+  const quantity = parseNumeric(body.quantity, 0);
+  const unitPrice = parseNumeric(body.unitPrice, 0);
+  const discountPercent = parseNumeric(body.discountPercent, 0);
+  const discountAmount = parseNumeric(body.discountAmount, 0);
+  const itemName = String(body.itemName ?? '').trim();
+
+  if (!Number.isInteger(quantity) || quantity < 0) throw new Error('Số lượng phải là số nguyên không âm');
+  if (unitPrice < 0) throw new Error('Đơn giá không được âm');
+  if (discountPercent < 0 || discountPercent > 100) throw new Error('Giảm giá phần trăm phải từ 0 đến 100');
+  if (discountAmount < 0) throw new Error('Giảm giá bằng tiền không được âm');
+
+  return {
+    quantity,
+    unitPrice: roundMoney(unitPrice),
+    discountPercent: roundMoney(discountPercent),
+    discountAmount: roundMoney(discountAmount),
+    itemName: itemName || null,
+  };
 }
 
-function toMoney(value: unknown) {
-	const parsed = Number(value);
-	return Number.isFinite(parsed) ? parsed : 0;
+async function getPaidAmount(feeItemId: number) {
+  const allocations = await strapi.db.query(PAYMENT_ALLOCATION_UID).findMany({
+    where: {
+      feeItem: { id: { $eq: feeItemId } },
+      status: { $ne: 'reversed' },
+    },
+    select: ['amount'],
+  });
+  return roundMoney((allocations || []).reduce((sum: number, row: any) => sum + (Number(row.amount) || 0), 0));
 }
 
-function buildJoinSql(relationMode: RelationMode) {
-	if (relationMode === 'feeSheetClass') {
-		return `
-			FROM fee_items fi
-			INNER JOIN fee_items_learner_lnk learner_link
-				ON learner_link.fee_item_id = fi.id
-			INNER JOIN learners learner
-				ON learner.id = learner_link.learner_id
-			INNER JOIN fee_items_tenant_lnk tenant_link
-				ON tenant_link.fee_item_id = fi.id
-			INNER JOIN fee_items_fee_sheet_class_lnk fee_sheet_class_link
-				ON fee_sheet_class_link.fee_item_id = fi.id
-			INNER JOIN fee_sheet_classes fee_sheet_class
-				ON fee_sheet_class.id = fee_sheet_class_link.fee_sheet_class_id
-			INNER JOIN fee_sheet_classes_class_lnk class_link
-				ON class_link.fee_sheet_class_id = fee_sheet_class.id
-			INNER JOIN classes class_entity
-				ON class_entity.id = class_link.class_id
-			INNER JOIN fee_sheet_classes_fee_sheet_lnk fee_sheet_link
-				ON fee_sheet_link.fee_sheet_class_id = fee_sheet_class.id
-			INNER JOIN fee_sheets fee_sheet
-				ON fee_sheet.id = fee_sheet_link.fee_sheet_id
-		`;
-	}
-
-	return `
-		FROM fee_items fi
-		INNER JOIN fee_items_learner_lnk learner_link
-			ON learner_link.fee_item_id = fi.id
-		INNER JOIN learners learner
-			ON learner.id = learner_link.learner_id
-		INNER JOIN fee_items_tenant_lnk tenant_link
-			ON tenant_link.fee_item_id = fi.id
-		INNER JOIN fee_items_class_lnk class_link
-			ON class_link.fee_item_id = fi.id
-		INNER JOIN classes class_entity
-			ON class_entity.id = class_link.class_id
-		INNER JOIN fee_items_fee_sheet_lnk fee_sheet_link
-			ON fee_sheet_link.fee_item_id = fi.id
-		INNER JOIN fee_sheets fee_sheet
-			ON fee_sheet.id = fee_sheet_link.fee_sheet_id
-	`;
-}
-
-function buildWhereClause(filters: ListingFilters) {
-	const clauses = ['tenant_link.tenant_id = ?', 'fee_sheet.id = ?'];
-	const params: Array<string | number> = [filters.tenantId, filters.feeSheetId];
-
-	if (filters.keyword) {
-		clauses.push(`LOWER(COALESCE(NULLIF(fi.learner_name_snapshot, ''), NULLIF(learner.full_name, ''), NULLIF(learner.code, ''))) LIKE ?`);
-		params.push(`%${filters.keyword.toLowerCase()}%`);
-	}
-
-	if (filters.classId) {
-		clauses.push('class_entity.id = ?');
-		params.push(filters.classId);
-	}
-
-	if (filters.feeItemPaymentStatus) {
-		clauses.push('LOWER(COALESCE(fi.fee_item_payment_status, ?)) = ?');
-		params.push('unpaid', filters.feeItemPaymentStatus.toLowerCase());
-	}
-
-	return {
-		whereSql: `WHERE ${clauses.join(' AND ')}`,
-		params,
-	};
-}
-
-function normalizeRow(row: any) {
-	const amount = toMoney(row?.amount);
-	const paidAmount = toMoney(row?.paid_amount);
-	const remaining = toMoney(row?.remaining);
-
-	return {
-		id: row?.id,
-		learner: {
-			id: row?.learner_id,
-			name: row?.learner_name || '',
-		},
-		class: {
-			id: row?.class_id,
-			name: row?.class_name || '',
-		},
-		quantity: Number(row?.quantity || 0),
-		unitPrice: toMoney(row?.unit_price),
-		amount,
-		paidAmount,
-		remaining,
-		feeItemPaymentStatus: row?.feeItemPaymentStatus || row?.status || 'unpaid',
-		status: row?.feeItemPaymentStatus || row?.status || 'unpaid',
-	};
+function normalizeFeeItem(row: any, paidAmount = 0) {
+  const amount = Number(row.amount || 0);
+  return {
+    id: row.id,
+    itemName: String(row.itemName || '').trim() || null,
+    effectiveItemName: getEffectiveItemName(row),
+    learner: row.learner ? { id: row.learner.id, code: row.learner.code || '', name: row.learner.fullName || '' } : null,
+    learnerCodeSnapshot: row.learnerCodeSnapshot || row.learner?.code || '',
+    learnerNameSnapshot: row.learnerNameSnapshot || row.learner?.fullName || '',
+    quantity: Number(row.quantity || 0),
+    unitPrice: Number(row.unitPrice || 0),
+    discountPercent: Number(row.discountPercent || 0),
+    discountAmount: Number(row.discountAmount || 0),
+    grossAmount: Number(row.grossAmount || 0),
+    amount,
+    paidAmount,
+    remaining: roundMoney(Math.max(0, amount - paidAmount)),
+    feeItemPaymentStatus: row.feeItemPaymentStatus || 'unpaid',
+    status: row.feeItemPaymentStatus || 'unpaid',
+    note: row.note || '',
+  };
 }
 
 export default {
-	async listing(ctx: any) {
-		if (!(await requireAuthenticatedUser(ctx))) return;
+  async listing(ctx: any) {
+    if (!(await requireAuthenticatedUser(ctx))) return;
+    const tenantId = resolveCurrentTenantId(ctx);
+    const feeSheetId = Number(ctx.query?.feeSheetId);
+    if (!Number.isInteger(feeSheetId) || feeSheetId <= 0) return ctx.badRequest('feeSheetId is required');
 
-		const tenantId = resolveCurrentTenantId(ctx);
-		const query = (ctx.query || {}) as Record<string, unknown>;
-		const feeSheetId = toOptionalPositiveInt(query.feeSheetId);
+    const feeSheet = await strapi.db.query(FEE_SHEET_UID).findOne({
+      where: mergeTenantWhere({ id: feeSheetId }, tenantId),
+      select: ['id'],
+    });
+    if (!feeSheet) return ctx.notFound('Fee sheet not found');
 
-		if (!feeSheetId) {
-			return ctx.badRequest('feeSheetId is required');
-		}
+    const page = toPositiveInt(ctx.query?.page, 1);
+    const pageSize = Math.min(100, toPositiveInt(ctx.query?.pageSize, 20));
+    const keyword = toText(ctx.query?.keyword).toLowerCase();
+    const status = toText(ctx.query?.feeItemPaymentStatus || ctx.query?.status).toLowerCase();
+    const where: Record<string, unknown> = mergeTenantWhere({
+      feeSheet: { id: { $eq: feeSheetId } },
+    }, tenantId);
+    if (status) where.$and = [...(where.$and as any[] || []), { feeItemPaymentStatus: status }];
 
-		const page = toPositiveInt(query.page, 1);
-		const pageSize = Math.min(100, toPositiveInt(query.pageSize, 20));
-		const offset = (page - 1) * pageSize;
-		const keyword = toText(query.keyword);
-		const classId = toOptionalPositiveInt(query.classId);
-		const feeItemPaymentStatus = toText(query.feeItemPaymentStatus || query.status).toLowerCase();
-		const allowedStatus = ['unpaid', 'partial', 'paid'];
+    const [rows, total] = await Promise.all([
+      strapi.db.query(FEE_ITEM_UID).findMany({
+        where,
+        populate: {
+          learner: { select: ['id', 'code', 'fullName'] },
+          feeSheet: { select: ['id', 'itemName'] },
+        },
+        offset: (page - 1) * pageSize,
+        limit: pageSize,
+        orderBy: [{ learnerCodeSnapshot: 'asc' }, { id: 'asc' }],
+      }),
+      strapi.db.query(FEE_ITEM_UID).count({ where }),
+    ]);
 
-		if (feeItemPaymentStatus && !allowedStatus.includes(feeItemPaymentStatus)) {
-			return ctx.badRequest('status must be one of: unpaid, partial, paid');
-		}
+    const filtered = keyword
+      ? (rows || []).filter((row: any) => `${row.learnerCodeSnapshot || ''} ${row.learnerNameSnapshot || ''} ${row.learner?.code || ''} ${row.learner?.fullName || ''}`.toLowerCase().includes(keyword))
+      : (rows || []);
+    const normalized = [];
+    let totalAmount = 0;
+    let totalPaid = 0;
+    for (const row of filtered) {
+      const paidAmount = await getPaidAmount(row.id);
+      const item = normalizeFeeItem(row, paidAmount);
+      normalized.push(item);
+      totalAmount += item.amount;
+      totalPaid += item.paidAmount;
+    }
 
-		try {
-			const relationMode = await detectRelationMode();
-			const joinSql = buildJoinSql(relationMode);
-			const { whereSql, params } = buildWhereClause({
-				tenantId,
-				feeSheetId,
-				keyword,
-				classId,
-				feeItemPaymentStatus,
-			});
+    ctx.body = {
+      data: normalized,
+      pagination: { page, pageSize, total: keyword ? normalized.length : total },
+      summary: {
+        totalAmount: roundMoney(totalAmount),
+        totalPaid: roundMoney(totalPaid),
+        totalRemaining: roundMoney(Math.max(0, totalAmount - totalPaid)),
+      },
+    };
+  },
 
-			const rowsSql = `
-				SELECT
-					fi.id,
-					learner.id AS learner_id,
-					COALESCE(NULLIF(fi.learner_name_snapshot, ''), NULLIF(learner.full_name, ''), NULLIF(learner.code, ''), 'Learner #' || learner.id::text) AS learner_name,
-					class_entity.id AS class_id,
-					COALESCE(NULLIF(class_entity.name, ''), 'Class #' || class_entity.id::text) AS class_name,
-					COALESCE(fi.sessions, 0) AS quantity,
-					COALESCE(fi.unit_price, 0) AS unit_price,
-					COALESCE(fi.amount, 0) AS amount,
-					COALESCE(fi.paid_amount, 0) AS paid_amount,
-					GREATEST(COALESCE(fi.amount, 0) - COALESCE(fi.paid_amount, 0), 0) AS remaining,
-					COALESCE(fi.fee_item_payment_status, 'unpaid') AS feeItemPaymentStatus
-				${joinSql}
-				${whereSql}
-				ORDER BY class_entity.name ASC, learner_name ASC, fi.id DESC
-				LIMIT ? OFFSET ?
-			`;
+  async createForFeeSheet(ctx: any) {
+    if (!(await requireAuthenticatedUser(ctx))) return;
+    const tenantId = resolveCurrentTenantId(ctx);
+    const feeSheetId = Number(ctx.params?.id);
+    const body = ctx.request?.body?.data || ctx.request?.body || {};
+    const learnerId = Number(body.learnerId || body.learner);
+    if (!Number.isInteger(learnerId) || learnerId <= 0) return ctx.badRequest('learnerId is required');
+    const feeSheet = await strapi.db.query(FEE_SHEET_UID).findOne({ where: mergeTenantWhere({ id: feeSheetId }, tenantId) });
+    if (!feeSheet) return ctx.notFound('Fee sheet not found');
+    const learner = await strapi.db.query(LEARNER_UID).findOne({ where: mergeTenantWhere({ id: learnerId }, tenantId) });
+    if (!learner) return ctx.notFound('Learner not found');
+    try {
+      const values = validateFeeItemInput(body);
+      const row = await strapi.db.query(FEE_ITEM_UID).create({
+        data: {
+          feeSheet: feeSheet.id,
+          learner: learner.id,
+          quantity: values.quantity,
+          unitPrice: values.unitPrice,
+          discountPercent: values.discountPercent,
+          discountAmount: values.discountAmount,
+          itemName: values.itemName,
+          note: toText(body.note) || null,
+          tenant: tenantId,
+        },
+        populate: {
+          learner: { select: ['id', 'code', 'fullName'] },
+          feeSheet: { select: ['id', 'itemName'] },
+        },
+      });
+      ctx.body = { data: normalizeFeeItem(row, await getPaidAmount(row.id)) };
+    } catch (error: any) {
+      return ctx.badRequest(error?.message || 'Failed to create fee item');
+    }
+  },
 
-			const summarySql = `
-				SELECT
-					COUNT(DISTINCT fi.id) AS total,
-					COALESCE(SUM(COALESCE(fi.amount, 0)), 0) AS total_amount,
-					COALESCE(SUM(COALESCE(fi.paid_amount, 0)), 0) AS total_paid,
-					COALESCE(SUM(GREATEST(COALESCE(fi.amount, 0) - COALESCE(fi.paid_amount, 0), 0)), 0) AS total_remaining
-				${joinSql}
-				${whereSql}
-			`;
+  async updateForFeeSheet(ctx: any) {
+    if (!(await requireAuthenticatedUser(ctx))) return;
+    const tenantId = resolveCurrentTenantId(ctx);
+    const feeSheetId = Number(ctx.params?.id);
+    const feeItemId = Number(ctx.params?.feeItemId);
+    const body = ctx.request?.body?.data || ctx.request?.body || {};
+    const row = await strapi.db.query(FEE_ITEM_UID).findOne({
+      where: mergeTenantWhere({ id: feeItemId, feeSheet: { id: { $eq: feeSheetId } } }, tenantId),
+      populate: {
+        learner: { select: ['id', 'code', 'fullName'] },
+        feeSheet: { select: ['id', 'itemName'] },
+      },
+    });
+    if (!row) return ctx.notFound('Fee item not found');
+    try {
+      const values = validateFeeItemInput({
+        quantity: body.quantity !== undefined ? body.quantity : row.quantity,
+        unitPrice: body.unitPrice !== undefined ? body.unitPrice : row.unitPrice,
+        discountPercent: body.discountPercent !== undefined ? body.discountPercent : row.discountPercent,
+        discountAmount: body.discountAmount !== undefined ? body.discountAmount : row.discountAmount,
+        itemName: Object.prototype.hasOwnProperty.call(body, 'itemName') ? body.itemName : row.itemName,
+      });
+      const updated = await strapi.db.query(FEE_ITEM_UID).update({
+        where: { id: row.id },
+        data: {
+          quantity: values.quantity,
+          unitPrice: values.unitPrice,
+          discountPercent: values.discountPercent,
+          discountAmount: values.discountAmount,
+          itemName: values.itemName,
+          note: Object.prototype.hasOwnProperty.call(body, 'note') ? toText(body.note) || null : row.note,
+        },
+        populate: {
+          learner: { select: ['id', 'code', 'fullName'] },
+          feeSheet: { select: ['id', 'itemName'] },
+        },
+      });
+      ctx.body = { data: normalizeFeeItem(updated, await getPaidAmount(updated.id)) };
+    } catch (error: any) {
+      return ctx.badRequest(error?.message || 'Failed to update fee item');
+    }
+  },
 
-			const [rowsResult, summaryResult] = await Promise.all([
-				strapi.db.connection.raw(rowsSql, [...params, pageSize, offset]),
-				strapi.db.connection.raw(summarySql, params),
-			]);
-
-			const rows = Array.isArray((rowsResult as any)?.rows) ? (rowsResult as any).rows : [];
-			const summaryRow = (summaryResult as any)?.rows?.[0] || {};
-
-			ctx.body = {
-				data: rows.map(normalizeRow),
-				pagination: {
-					page,
-					pageSize,
-					total: Number(summaryRow.total || 0),
-				},
-				summary: {
-					totalAmount: toMoney(summaryRow.total_amount),
-					totalPaid: toMoney(summaryRow.total_paid),
-					totalRemaining: toMoney(summaryRow.total_remaining),
-				},
-			};
-		} catch (error: any) {
-			return ctx.badRequest(error?.message || 'Failed to load fee items');
-		}
-	},
+  async deleteForFeeSheet(ctx: any) {
+    if (!(await requireAuthenticatedUser(ctx))) return;
+    const tenantId = resolveCurrentTenantId(ctx);
+    const feeSheetId = Number(ctx.params?.id);
+    const feeItemId = Number(ctx.params?.feeItemId);
+    const row = await strapi.db.query(FEE_ITEM_UID).findOne({
+      where: mergeTenantWhere({ id: feeItemId, feeSheet: { id: { $eq: feeSheetId } } }, tenantId),
+    });
+    if (!row) return ctx.notFound('Fee item not found');
+    const allocationCount = await strapi.db.query(PAYMENT_ALLOCATION_UID).count({
+      where: { feeItem: { id: { $eq: row.id } }, status: { $ne: 'reversed' } },
+    });
+    if (allocationCount > 0) return ctx.badRequest('Fee item has active payment allocations and cannot be deleted');
+    await strapi.db.query(FEE_ITEM_UID).delete({ where: { id: row.id } });
+    ctx.body = { data: { id: row.id } };
+  },
 };

@@ -1,4 +1,4 @@
-import { Navigate, Route, Routes } from 'react-router-dom'
+import { Navigate, Route, Routes, useSearchParams } from 'react-router-dom'
 import FeatureRoute from '../components/FeatureRoute'
 import ProtectedRoute from '../components/ProtectedRoute'
 import TenantRoute from '../components/TenantRoute'
@@ -42,6 +42,7 @@ import CategoryArchiveTreePage from '../pages/journal/CategoryArchiveTreePage'
 import JournalIssueCategoryPage from '../pages/journal/JournalIssueCategoryPage'
 import JournalIssueArchiveTreePage from '../pages/journal/JournalIssueArchiveTreePage'
 import JournalIssueDetailPage from '../pages/journal/JournalIssueDetailPage'
+import FeeLookupPublicPage from '../modules/fee-sheet-management/pages/FeeLookupPublicPage'
 import CommunityPage from '../modules/community/pages/CommunityPage'
 import AssessmentPublicLayout from '../features/public-assessment/components/AssessmentPublicLayout'
 import AssessmentPreliminaryResultPage from '../features/public-assessment/pages/AssessmentPreliminaryResultPage'
@@ -143,11 +144,20 @@ function renderAssessmentPublicRoutes() {
   )
 }
 
+function CustomDomainFeeLookupEntry() {
+ const [searchParams] = useSearchParams()
+ const classCode = String(searchParams.get('classCode') || '').trim()
+ if (!classCode) return <TenantEntryRedirect />
+ const accessToken = String(searchParams.get('accessToken') || searchParams.get('token') || '').trim()
+ const search = accessToken ? `?accessToken=${encodeURIComponent(accessToken)}` : ''
+ return <Navigate to={`/fee-lookup/${encodeURIComponent(classCode)}${search}`} replace />
+}
+
 export default function AppRouter() {
   return (
     <Routes>
       <Route element={<PublicAnalyticsBoundary />}>
-        <Route path="/" element={<TenantEntryRedirect />} />
+        <Route path="/" element={<CustomDomainFeeLookupEntry />} />
         <Route path="/login" element={<TenantRoute requireAuth={false}><Login /></TenantRoute>} />
         <Route path="/:tenantCode/login" element={<TenantRoute requireAuth={false}><Login /></TenantRoute>} />
         <Route path="/t/:tenantCode/login" element={<TenantRoute requireAuth={false}><Login /></TenantRoute>} />
@@ -183,6 +193,11 @@ export default function AppRouter() {
         <Route path="/community/groups" element={<TenantRoute requireAuth={false}><CommunityPage /></TenantRoute>} />
         <Route path="/community/group/:groupId" element={<TenantRoute requireAuth={false}><CommunityPage /></TenantRoute>} />
         <Route path="/community/my-posts" element={<TenantRoute requireAuth={false}><CommunityPage /></TenantRoute>} />
+
+        <Route path="/fee-lookup/:classCode" element={<TenantRoute requireAuth={false}><FeeLookupPublicPage /></TenantRoute>} />
+        <Route path="/fee-lookup/:classCode/learner/:learnerCode" element={<TenantRoute requireAuth={false}><FeeLookupPublicPage /></TenantRoute>} />
+        <Route path="/t/:tenantCode/fee-lookup/:classCode" element={<TenantRoute requireAuth={false}><FeeLookupPublicPage /></TenantRoute>} />
+        <Route path="/t/:tenantCode/fee-lookup/:classCode/learner/:learnerCode" element={<TenantRoute requireAuth={false}><FeeLookupPublicPage /></TenantRoute>} />
         <Route path="/t/:tenantCode/dang-ky-tuyen-sinh-v1/:campaignCode" element={<TenantRoute requireAuth={false}><AdmissionV1EntryPage /></TenantRoute>} />
         <Route path="/t/:tenantCode/dang-ky-tuyen-sinh-v1/:campaignCode/nguoi-khai" element={<TenantRoute requireAuth={false}><AdmissionV1DeclarantPage /></TenantRoute>} />
         <Route path="/t/:tenantCode/dang-ky-tuyen-sinh-v1/:campaignCode/ma-ho-so" element={<TenantRoute requireAuth={false}><AdmissionV1EmailVerifyPage /></TenantRoute>} />

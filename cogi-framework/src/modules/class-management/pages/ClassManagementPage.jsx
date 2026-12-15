@@ -68,6 +68,7 @@ function buildPages(currentPage, pageCount) {
 function emptyForm() {
   return {
     name: '',
+    classCode: '',
     subjectCode: '',
     subject: '',
     mainTeacher: '',
@@ -189,6 +190,7 @@ export default function ClassManagementPage() {
     setTeacherKeyword('')
     setFormData({
       name: item.name || '',
+      classCode: item.classCode || '',
       subjectCode: item.subjectCode || '',
       subject: item.subject || '',
       mainTeacher: String(item?.mainTeacher?.id || ''),
@@ -233,6 +235,7 @@ export default function ClassManagementPage() {
     try {
       const payload = {
         name: String(formData.name).trim(),
+        classCode: String(formData.classCode || '').trim() || null,
         subjectCode: String(formData.subjectCode || '').trim() || null,
         subject: String(formData.subject || '').trim() || null,
         mainTeacher: Number(formData.mainTeacher),
@@ -334,6 +337,7 @@ export default function ClassManagementPage() {
                     <CTableRow>
                       <CTableHeaderCell style={{ width: 70 }}>#</CTableHeaderCell>
                       <CTableHeaderCell style={{ minWidth: 220 }}>Tên lớp</CTableHeaderCell>
+                      <CTableHeaderCell style={{ width: 130 }}>Mã lớp</CTableHeaderCell>
                       <CTableHeaderCell style={{ width: 140 }}>Mã môn</CTableHeaderCell>
                       <CTableHeaderCell style={{ minWidth: 180 }}>Môn học</CTableHeaderCell>
                       <CTableHeaderCell style={{ minWidth: 180 }}>Giáo viên chính</CTableHeaderCell>
@@ -345,12 +349,13 @@ export default function ClassManagementPage() {
                   <CTableBody>
                     {rows.length === 0 ? (
                       <CTableRow>
-                        <CTableDataCell colSpan={8} className='text-center text-body-secondary'>Không có dữ liệu</CTableDataCell>
+                        <CTableDataCell colSpan={9} className='text-center text-body-secondary'>Không có dữ liệu</CTableDataCell>
                       </CTableRow>
                     ) : rows.map((item, index) => (
                       <CTableRow key={item.id}>
                         <CTableDataCell>{(page - 1) * pageSize + index + 1}</CTableDataCell>
                         <CTableDataCell>{item.name || '-'}</CTableDataCell>
+                        <CTableDataCell>{item.classCode || '-'}</CTableDataCell>
                         <CTableDataCell>{item.subjectCode || '-'}</CTableDataCell>
                         <CTableDataCell>{item.subject || '-'}</CTableDataCell>
                         <CTableDataCell>{formatTeacherDisplay(item?.mainTeacher)}</CTableDataCell>
@@ -405,6 +410,10 @@ export default function ClassManagementPage() {
                 <CCol md={6}>
                   <CFormLabel htmlFor='class-name'>Tên lớp <span className='text-danger'>*</span></CFormLabel>
                   <CFormInput id='class-name' value={formData.name} onChange={(event) => setFormData((prev) => ({ ...prev, name: event.target.value }))} disabled={formLoading} />
+                </CCol>
+                <CCol md={6}>
+                  <CFormLabel htmlFor='class-code'>Mã lớp</CFormLabel>
+                  <CFormInput id='class-code' value={formData.classCode} onChange={(event) => setFormData((prev) => ({ ...prev, classCode: event.target.value }))} disabled={formLoading} />
                 </CCol>
                 <CCol md={6}>
                   <CFormLabel htmlFor='class-main-teacher'>Giáo viên chính <span className='text-danger'>*</span></CFormLabel>

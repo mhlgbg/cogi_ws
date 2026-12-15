@@ -41,11 +41,62 @@ export default {
 			},
 		},
 		{
-			method: 'POST',
-			path: '/fee-sheets/:id/generate',
-			handler: 'fee-sheet.generate',
+			method: 'GET',
+			path: '/fee-sheets/import/template',
+			handler: 'fee-sheet.downloadImportTemplate',
 			config: {
 				auth: false,
+				policies: [
+					{
+						name: 'global::has-tenant-permission',
+						config: { key: 'fee-sheet.manage' },
+					},
+				],
+			},
+		},
+		{
+			method: 'POST',
+			path: '/fee-sheets/import/inspect',
+			handler: 'fee-sheet.inspectImport',
+			config: {
+				auth: false,
+				policies: [{ name: 'global::has-tenant-permission', config: { key: 'fee-sheet.manage' } }],
+			},
+		},
+		{
+			method: 'POST',
+			path: '/fee-sheets/import/preview',
+			handler: 'fee-sheet.previewImport',
+			config: {
+				auth: false,
+				policies: [{ name: 'global::has-tenant-permission', config: { key: 'fee-sheet.manage' } }],
+			},
+		},
+		{
+			method: 'POST',
+			path: '/fee-sheets/import/confirm',
+			handler: 'fee-sheet.confirmImport',
+			config: {
+				auth: false,
+				policies: [{ name: 'global::has-tenant-permission', config: { key: 'fee-sheet.manage' } }],
+			},
+		},
+		{
+			method: 'POST',
+			path: '/fee-sheets/:id/import/preview',
+			handler: 'fee-sheet.previewImport',
+			config: {
+				auth: false,
+				policies: [{ name: 'global::has-tenant-permission', config: { key: 'fee-sheet.manage' } }],
+			},
+		},
+		{
+			method: 'POST',
+			path: '/fee-sheets/:id/import/confirm',
+			handler: 'fee-sheet.confirmImport',
+			config: {
+				auth: false,
+				policies: [{ name: 'global::has-tenant-permission', config: { key: 'fee-sheet.manage' } }],
 			},
 		},
 	],

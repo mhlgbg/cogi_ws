@@ -12,12 +12,69 @@
   },
   "pluginOptions": {},
   "attributes": {
+    "code": {
+      "type": "string"
+    },
+    "externalRef": {
+      "type": "string"
+    },
+    "externalRefNormalized": {
+      "type": "string",
+      "maxLength": 255,
+      "index": true
+    },
+    "receivedPaymentProfile": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::payment-profile.payment-profile"
+    },
+    "receivedBankCodeSnapshot": {
+      "type": "string",
+      "maxLength": 20
+    },
+    "receivedBankNameSnapshot": {
+      "type": "string",
+      "maxLength": 150
+    },
+    "receivedAccountNumberSnapshot": {
+      "type": "string",
+      "maxLength": 100
+    },
+    "receivedAccountHolderSnapshot": {
+      "type": "string",
+      "maxLength": 150
+    },
+    "receivedBankCodeNormalized": {
+      "type": "string",
+      "maxLength": 20
+    },
+    "receivedAccountNumberNormalized": {
+      "type": "string",
+      "maxLength": 100
+    },
+    "idempotencyKey": {
+      "type": "string",
+      "maxLength": 100,
+      "index": true
+    },
+    "idempotencyFingerprint": {
+      "type": "string",
+      "maxLength": 64
+    },
+    "replacementForPayment": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::payment.payment"
+    },
+    "tenantIdSnapshot": {
+      "type": "integer",
+      "index": true
+    },
     "learner": {
       "type": "relation",
       "relation": "manyToOne",
       "target": "api::learner.learner",
-      "inversedBy": "payments",
-      "required": true
+      "inversedBy": "payments"
     },
     "amount": {
       "type": "decimal",
@@ -38,6 +95,52 @@
     },
     "note": {
       "type": "text"
+    },
+    "transferContent": {
+      "type": "text"
+    },
+    "source": {
+      "type": "enumeration",
+      "enum": [
+        "manual",
+        "bank_statement",
+        "other"
+      ],
+      "default": "manual"
+    },
+    "processingStatus": {
+      "type": "enumeration",
+      "enum": [
+        "received",
+        "identified",
+        "allocated",
+        "unallocated",
+        "cancelled"
+      ],
+      "default": "received"
+    },
+    "recordedBy": {
+      "type": "string",
+      "maxLength": 150
+    },
+    "recordedAt": {
+      "type": "datetime"
+    },
+    "cancelledAt": {
+      "type": "datetime"
+    },
+    "cancelledBy": {
+      "type": "string",
+      "maxLength": 150
+    },
+    "cancellationReason": {
+      "type": "text"
+    },
+    "editHistory": {
+      "type": "json"
+    },
+    "externalRefAliases": {
+      "type": "json"
     },
     "tenant": {
       "type": "relation",

@@ -28,6 +28,17 @@ async function getPaymentAllocationSum(paymentId: number) {
   return (allocations || []).reduce((sum: number, item: any) => sum + toDecimal(item?.amount, 0), 0);
 }
 
+async function getFeeItemAllocationSum(feeItemId: number) {
+  const allocations = await strapi.db.query(PAYMENT_ALLOCATION_UID).findMany({
+    where: {
+      feeItem: { id: { $eq: feeItemId } },
+      status: { $ne: 'reversed' },
+    },
+    select: ['amount'],
+  });
+  return (allocations || []).reduce((sum: number, item: any) => sum + toDecimal(item?.amount, 0), 0);
+}
+
 export default factories.createCoreService(PAYMENT_UID, () => ({
   async autoAllocatePayment(paymentId: number) {
     const numericPaymentId = Number(paymentId);
@@ -62,21 +73,19 @@ export default factories.createCoreService(PAYMENT_UID, () => ({
       where: {
         learner: { id: { $eq: payment.learner.id } },
         tenant: payment.tenant?.id,
-        status: { $in: ['unpaid', 'partial'] },
-      },
-      populate: {
-        feeSheetClass: {
-          populate: {
-            feeSheet: { select: ['id', 'fromDate'] },
-          },
+        feeItemPaymentStatus: { $in: ['unpaid', 'partial'] },
+        feeSheet: {
+          feeSheetStatus: { $ne: 'draft' },
+          isPubliclyPublished: true,
         },
       },
+      populate: { feeSheet: { select: ['id', 'fromDate', 'period'] } },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     });
 
     const sortedItems = (feeItems || []).sort((left: any, right: any) => {
-      const leftTime = toTime(left?.feeSheetClass?.feeSheet?.fromDate || left?.createdAt);
-      const rightTime = toTime(right?.feeSheetClass?.feeSheet?.fromDate || right?.createdAt);
+      const leftTime = toTime(left?.feeSheet?.period || left?.feeSheet?.fromDate || left?.createdAt);
+      const rightTime = toTime(right?.feeSheet?.period || right?.feeSheet?.fromDate || right?.createdAt);
       if (leftTime !== rightTime) return leftTime - rightTime;
       return Number(left?.id || 0) - Number(right?.id || 0);
     });
@@ -86,7 +95,7 @@ export default factories.createCoreService(PAYMENT_UID, () => ({
       if (remainingAmount <= 0) break;
 
       const itemAmount = toDecimal(feeItem?.amount, 0);
-      const itemPaidAmount = toDecimal(feeItem?.paidAmount, 0);
+      const itemPaidAmount = await getFeeItemAllocationSum(feeItem.id);
       const itemRemaining = roundMoney(Math.max(0, itemAmount - itemPaidAmount));
       if (itemRemaining <= 0) continue;
 

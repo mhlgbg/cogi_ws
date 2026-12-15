@@ -53,6 +53,8 @@ sqlite/
 *.db
 *.sqlite
 *.sqlite3
+*.dump
+backups/
 
 # upload runtime files if you do not want to store them
 public/uploads/

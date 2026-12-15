@@ -223,7 +223,7 @@ export default function ClassDetailPage() {
     // If backend returned no learners (e.g. filtered by active only), fallback to /learners endpoint
     if ((!Array.isArray(resolvedLearners) || resolvedLearners.length === 0)) {
       try {
-        const page = await getLearnerPage({ page: 1, pageSize: 200, q: '', status: includeInactiveLearners ? '' : 'active' })
+        const page = await getLearnerPage({ page: 1, pageSize: 200, q: '', status: '' })
         resolvedLearners = (Array.isArray(page.rows) ? page.rows : []).map((row) => ({
           id: row.id,
           code: row.code || '',
@@ -246,7 +246,7 @@ export default function ClassDetailPage() {
   async function loadLearnerOptions(input) {
     const q = String(input || '').trim()
     try {
-      const page = await getLearnerPage({ page: 1, pageSize: 20, q, status: includeInactiveLearners ? '' : 'active' })
+      const page = await getLearnerPage({ page: 1, pageSize: 20, q, status: '' })
       const rows = Array.isArray(page.rows) ? page.rows : []
       return rows.map((r) => ({
         value: r.id,
@@ -527,6 +527,21 @@ export default function ClassDetailPage() {
             </div>
         </div>
         <div className='d-flex gap-2'>
+          {detail?.classCode ? (
+            <CButton
+              color='secondary'
+              variant='outline'
+              onClick={() => {
+                const customDomain = String(window.location.hostname || '').includes('localhost') ? '' : ''
+                const path = customDomain
+                  ? `${window.location.origin}/fee-lookup/${encodeURIComponent(detail.classCode)}`
+                  : `${window.location.origin}/t/${encodeURIComponent(detail.tenantCode || localStorage.getItem('tenantCode') || '')}/fee-lookup/${encodeURIComponent(detail.classCode)}`
+                navigator.clipboard?.writeText(path)
+              }}
+            >
+              Sao chép tra cứu
+            </CButton>
+          ) : null}
           <CButton color='light' onClick={() => navigate('/classes')}>Quay lại</CButton>
         </div>
       </div>
@@ -557,6 +572,7 @@ export default function ClassDetailPage() {
                 <CCardHeader><strong>Thông tin hiện hành</strong></CCardHeader>
                 <CCardBody>
                   <div className='mb-3'><strong>Tên lớp:</strong> {detail?.name || '-'}</div>
+                  <div className='mb-3'><strong>Mã lớp:</strong> {detail?.classCode || '-'}</div>
                   <div className='mb-3'><strong>Mã môn:</strong> {detail?.subjectCode || '-'}</div>
                   <div className='mb-3'><strong>Môn học:</strong> {detail?.subject || '-'}</div>
                   <div className='mb-3'>

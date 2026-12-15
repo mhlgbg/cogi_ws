@@ -1,11 +1,10 @@
 import FeeSheetListPage from '../pages/FeeSheetListPage'
 import FeeSheetDetailPage from '../pages/FeeSheetDetailPage'
-import FeeSheetClassDetailPage from '../pages/FeeSheetClassDetailPage'
 import FeeItemManagementPage from '../pages/FeeItemManagementPage'
 import PaymentTrackingPage from '../pages/PaymentTrackingPage'
 import PaymentTrackingDetailPage from '../pages/PaymentTrackingDetailPage'
-import MyFeeSheetClassListPage from '../pages/MyFeeSheetClassListPage'
-import MyFeeSheetClassDetailPage from '../pages/MyFeeSheetClassDetailPage'
+import FeeCollectionConfigPage from '../pages/FeeCollectionConfigPage'
+import BankStatementReconciliationPage from '../pages/BankStatementReconciliationPage'
 
 const feeSheetManagementRoutes = [
   {
@@ -27,14 +26,8 @@ const feeSheetManagementRoutes = [
     component: FeeItemManagementPage,
   },
   {
-    path: '/fee-sheet-classes/:id',
-    title: 'Chi tiết lớp thu phí',
-    featureKey: 'fee-sheet.manage',
-    component: FeeSheetClassDetailPage,
-  },
-  {
     path: '/payment-tracking',
-    title: 'Theo dõi thanh toán',
+    title: 'Quản lý thu tiền',
     featureKey: 'fee-sheet.payment-tracking',
     component: PaymentTrackingPage,
   },
@@ -45,16 +38,16 @@ const feeSheetManagementRoutes = [
     component: PaymentTrackingDetailPage,
   },
   {
-    path: '/my-fee-sheet-classes',
-    title: 'Lớp phí của tôi',
-    featureKey: 'fee-sheet.teacher-manage',
-    component: MyFeeSheetClassListPage,
+    path: '/fee-collection-config',
+    title: 'Cấu hình khoản thu',
+    featureKey: 'fee-sheet.config',
+    component: FeeCollectionConfigPage,
   },
   {
-    path: '/my-fee-sheet-classes/:id',
-    title: 'Chi tiết lớp phí của tôi',
-    featureKey: 'fee-sheet.teacher-manage',
-    component: MyFeeSheetClassDetailPage,
+    path: '/bank-statement-reconciliation',
+    title: 'Đối soát ngân hàng',
+    featureKey: 'fee-sheet.bank-reconciliation',
+    component: BankStatementReconciliationPage,
   },
 ]
 
