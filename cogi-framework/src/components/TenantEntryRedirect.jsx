@@ -22,17 +22,19 @@ function buildChooseTenantFallbackPath(tenantCode) {
 export default function TenantEntryRedirect() {
   const auth = useAuth()
   const tenant = useTenant()
+  const resolveTenantAccess = tenant?.resolveTenantAccess
   const location = useLocation()
   const params = useParams()
 
   const requestedTenantCode = String(params?.tenantCode || tenant?.resolvedTenant?.tenantCode || tenant?.currentTenant?.tenantCode || '').trim()
   const nextIsMainDomain = Boolean(tenant?.isMainDomain)
+  const loginIsMainDomain = Boolean(params?.tenantCode) || nextIsMainDomain
 
   useEffect(() => {
     if (!tenant?.hasResolvedTenant && !tenant?.isResolvingTenant) {
-      tenant?.resolveTenantAccess?.(requestedTenantCode ? { tenantCode: requestedTenantCode } : {})
+      resolveTenantAccess?.(requestedTenantCode ? { tenantCode: requestedTenantCode } : {})
     }
-  }, [requestedTenantCode, tenant?.hasResolvedTenant, tenant?.isResolvingTenant])
+  }, [requestedTenantCode, resolveTenantAccess, tenant?.hasResolvedTenant, tenant?.isResolvingTenant])
 
   if (tenant?.isResolvingTenant) {
     return <div>Đang xác định tenant...</div>
@@ -43,17 +45,17 @@ export default function TenantEntryRedirect() {
       return <Navigate to={buildChooseTenantFallbackPath(requestedTenantCode)} replace />
     }
 
-    return <Navigate to={buildLoginFallbackPath(requestedTenantCode, nextIsMainDomain)} replace />
+    return <Navigate to={buildLoginFallbackPath(requestedTenantCode, loginIsMainDomain)} replace />
   }
 
   const targetPath = tenant?.resolvePublicRoutePath?.({
     tenantCode: requestedTenantCode,
-    isMainDomain: nextIsMainDomain,
+    isMainDomain: loginIsMainDomain,
     fallbackToLogin: true,
   })
 
   if (!targetPath || targetPath === location.pathname) {
-    return <Navigate to={buildLoginFallbackPath(requestedTenantCode, nextIsMainDomain)} replace />
+    return <Navigate to={buildLoginFallbackPath(requestedTenantCode, loginIsMainDomain)} replace />
   }
 
   return <Navigate to={targetPath} replace />

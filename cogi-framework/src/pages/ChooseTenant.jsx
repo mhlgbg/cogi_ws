@@ -149,15 +149,21 @@ export default function ChooseTenant() {
     const rawRedirect = String(searchParams.get('redirect') || '').trim()
     return normalizeInternalRedirect(rawRedirect)
   }, [searchParams])
+  const preserveTenantPath = useMemo(
+    () => searchParams.get('preserveTenantPath') === '1',
+    [searchParams],
+  )
   const resolvePostSelectionPath = useCallback((selectedTenant) => {
     if (redirectPath && !isPublicOrAuthPath(redirectPath)) return redirectPath
     return resolveProtectedRoutePath?.({
       tenantCode: selectedTenant?.tenantCode,
       isMainDomain: tenantMainDomain,
       forceTenantPath: true,
+      forceExplicitTenantPath: preserveTenantPath,
     }) || resolveTenantLandingPath(selectedTenant)
   }, [
     redirectPath,
+    preserveTenantPath,
     tenantMainDomain,
     resolveProtectedRoutePath,
   ])

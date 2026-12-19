@@ -10,9 +10,32 @@ import {
   getPublicFeeLookupClass,
   getPublicFeeLookupDetail,
 } from '../services/feeLookupPublicService'
+import {
+  buildFeeLookupDetailPath,
+  filterFeeLookupLearners,
+  readFeeLookupViewMode,
+  saveFeeLookupViewMode,
+} from '../utils/feeLookupViewMode'
+import './FeeLookupPublicPage.css'
 
 function money(value) {
   return new Intl.NumberFormat('vi-VN').format(Number(value || 0))
+}
+
+function ViewModeIcon({ mode }) {
+  if (mode === 'list') {
+    return (
+      <svg className='fee-lookup-view-icon' viewBox='0 0 20 20' aria-hidden='true'>
+        <path d='M3 4h2v2H3V4Zm4 0h10v2H7V4ZM3 9h2v2H3V9Zm4 0h10v2H7V9ZM3 14h2v2H3v-2Zm4 0h10v2H7v-2Z' />
+      </svg>
+    )
+  }
+
+  return (
+    <svg className='fee-lookup-view-icon' viewBox='0 0 20 20' aria-hidden='true'>
+      <path d='M3 3h6v6H3V3Zm8 0h6v6h-6V3ZM3 11h6v6H3v-6Zm8 0h6v6h-6v-6Z' />
+    </svg>
+  )
 }
 
 export default function FeeLookupPublicPage() {
@@ -29,6 +52,13 @@ export default function FeeLookupPublicPage() {
   const [classData, setClassData] = useState(null)
   const [detail, setDetail] = useState(null)
   const [keyword, setKeyword] = useState('')
+  const [viewMode, setViewMode] = useState(() => {
+    try {
+      return readFeeLookupViewMode(window.localStorage)
+    } catch {
+      return 'grid'
+    }
+  })
 
   useEffect(() => {
     let robots = document.querySelector('meta[name="robots"]')
@@ -71,15 +101,29 @@ export default function FeeLookupPublicPage() {
   }, [tenantCode, classCode, learnerCode, accessToken])
 
   const filteredLearners = useMemo(() => {
-    const rows = Array.isArray(classData?.learners) ? classData.learners : []
-    const key = keyword.trim().toLowerCase()
-    if (!key) return rows
-    return rows.filter((row) => `${row.code} ${row.fullName}`.toLowerCase().includes(key))
+    return filterFeeLookupLearners(classData?.learners, keyword)
   }, [classData, keyword])
 
   async function copyText(value) {
     if (!value) return
-    try { await navigator.clipboard?.writeText(value) } catch {}
+    try {
+      await navigator.clipboard?.writeText(value)
+    } catch {
+      // Clipboard access can be blocked by browser policy.
+    }
+  }
+
+  function selectViewMode(nextMode) {
+    setViewMode(nextMode)
+    try {
+      saveFeeLookupViewMode(window.localStorage, nextMode)
+    } catch {
+      // Keep the in-memory selection when browser storage is unavailable.
+    }
+  }
+
+  function openLearnerDetail(learner) {
+    navigate(buildFeeLookupDetailPath(learner.code, accessToken))
   }
 
   if (loading) return <div className='p-4 text-center'><CSpinner /></div>
@@ -87,7 +131,7 @@ export default function FeeLookupPublicPage() {
 
   if (detail) {
     return (
-      <div className='p-3 p-md-4' style={{ maxWidth: 980, margin: '0 auto' }}>
+      <div className='fee-lookup-page p-3 p-md-4'>
         <CButton color='secondary' variant='outline' className='mb-3' onClick={() => navigate(-1)}>Quay lại danh sách lớp</CButton>
         <CCard className='mb-3'>
           <CCardBody>
@@ -186,7 +230,7 @@ export default function FeeLookupPublicPage() {
   }
 
   return (
-    <div className='p-3 p-md-4' style={{ maxWidth: 980, margin: '0 auto' }}>
+    <div className={`fee-lookup-page p-3 p-md-4 ${viewMode === 'grid' ? 'fee-lookup-page-wide' : ''}`}>
       <h2 className='mb-1'>Báo phí lớp {classData?.class?.code || classCode}</h2>
       <div className='text-body-secondary mb-1'>{config?.unitName || config?.tenantName || 'Đơn vị'}</div>
       <div className='text-body-secondary mb-3'>
@@ -212,31 +256,102 @@ export default function FeeLookupPublicPage() {
           </CCard>
         </CCol>
       </CRow>
-      <CFormInput className='mb-3' placeholder='Tìm theo mã học sinh hoặc họ tên' value={keyword} onChange={(event) => setKeyword(event.target.value)} />
-      <CCard>
-        <CCardBody>
-          {filteredLearners.length ? (
-            filteredLearners.map((learner) => (
-              <div key={learner.code} className='d-flex justify-content-between align-items-center gap-3 border-bottom py-3'>
-                <div>
-                  <div className='fw-semibold'>{learner.fullName}</div>
-                  <div className='small text-body-secondary'>{learner.code}</div>
+      <div className='fee-lookup-toolbar mb-3'>
+        <CFormInput
+          className='fee-lookup-search'
+          placeholder='Tìm theo mã học sinh hoặc họ tên'
+          value={keyword}
+          onChange={(event) => setKeyword(event.target.value)}
+        />
+        <div className='fee-lookup-view-switch' role='group' aria-label='Chế độ hiển thị báo phí'>
+          <CButton
+            color='secondary'
+            variant={viewMode === 'grid' ? undefined : 'outline'}
+            className={viewMode === 'grid' ? 'fee-lookup-view-button active' : 'fee-lookup-view-button'}
+            aria-label='Hiển thị dạng lưới'
+            title='Dạng lưới'
+            aria-pressed={viewMode === 'grid'}
+            onClick={() => selectViewMode('grid')}
+          >
+            <ViewModeIcon mode='grid' />
+          </CButton>
+          <CButton
+            color='secondary'
+            variant={viewMode === 'list' ? undefined : 'outline'}
+            className={viewMode === 'list' ? 'fee-lookup-view-button active' : 'fee-lookup-view-button'}
+            aria-label='Hiển thị dạng danh sách'
+            title='Dạng danh sách'
+            aria-pressed={viewMode === 'list'}
+            onClick={() => selectViewMode('list')}
+          >
+            <ViewModeIcon mode='list' />
+          </CButton>
+        </div>
+      </div>
+      {viewMode === 'grid' ? (
+        filteredLearners.length ? (
+          <div className='fee-lookup-grid'>
+            {filteredLearners.map((learner) => (
+              <CCard key={learner.code} className='fee-lookup-card h-100'>
+                <CCardBody className='fee-lookup-card-body'>
+                  <div>
+                    <div className='fw-semibold fee-lookup-card-name'>{learner.fullName}</div>
+                    <div className='small text-body-secondary'>Mã học sinh: {learner.code}</div>
+                  </div>
+                  <div className='fee-lookup-card-amount'>
+                    <div className='small text-body-secondary'>Số tiền báo phí</div>
+                    <div className='fw-semibold text-danger'>{money(learner.remaining)} đ</div>
+                  </div>
+                  <CButton
+                    size='sm'
+                    color='secondary'
+                    variant='outline'
+                    className='align-self-start'
+                    onClick={() => openLearnerDetail(learner)}
+                  >
+                    Xem chi tiết
+                  </CButton>
+                </CCardBody>
+              </CCard>
+            ))}
+          </div>
+        ) : (
+          <CCard>
+            <CCardBody>
+              <CAlert color='info' className='mb-0'>
+                {Number(classData?.statistics?.totalLearners || 0) === 0
+                  ? 'Lớp chưa có học sinh.'
+                  : 'Chưa có học sinh nào trong báo phí cần thanh toán.'}
+              </CAlert>
+            </CCardBody>
+          </CCard>
+        )
+      ) : (
+        <CCard>
+          <CCardBody>
+            {filteredLearners.length ? (
+              filteredLearners.map((learner) => (
+                <div key={learner.code} className='d-flex justify-content-between align-items-center gap-3 border-bottom py-3'>
+                  <div>
+                    <div className='fw-semibold'>{learner.fullName}</div>
+                    <div className='small text-body-secondary'>{learner.code}</div>
+                  </div>
+                  <div className='text-end'>
+                    <div className='fw-semibold text-danger'>{money(learner.remaining)} đ</div>
+                    <CButton size='sm' color='primary' variant='outline' onClick={() => openLearnerDetail(learner)}>Xem chi tiết</CButton>
+                  </div>
                 </div>
-                <div className='text-end'>
-                  <div className='fw-semibold text-danger'>{money(learner.remaining)} đ</div>
-                  <CButton size='sm' color='primary' variant='outline' onClick={() => navigate(`learner/${encodeURIComponent(learner.code)}${accessToken ? `?accessToken=${encodeURIComponent(accessToken)}` : ''}`)}>Xem chi tiết</CButton>
-                </div>
-              </div>
-            ))
-          ) : (
-            <CAlert color='info' className='mb-0'>
-              {Number(classData?.statistics?.totalLearners || 0) === 0
-                ? 'Lớp chưa có học sinh.'
-                : 'Chưa có học sinh nào trong báo phí cần thanh toán.'}
-            </CAlert>
-          )}
-        </CCardBody>
-      </CCard>
+              ))
+            ) : (
+              <CAlert color='info' className='mb-0'>
+                {Number(classData?.statistics?.totalLearners || 0) === 0
+                  ? 'Lớp chưa có học sinh.'
+                  : 'Chưa có học sinh nào trong báo phí cần thanh toán.'}
+              </CAlert>
+            )}
+          </CCardBody>
+        </CCard>
+      )}
     </div>
   )
 }

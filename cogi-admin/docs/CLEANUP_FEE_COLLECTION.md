@@ -8,7 +8,7 @@ Script mặc định là `dry-run`. Script không được gọi bởi bootstrap
 
 ## 1. Phạm vi
 
-Script mặc định xét tenant `cogi` và `vtf`, có thể truyền scope khác bằng `--tenant`.
+Script xử lý đúng **một tenant mỗi lần chạy**.
 
 Script xóa dữ liệu theo tenant:
 
@@ -52,7 +52,7 @@ Không hard-code mật khẩu trong script.
 Chạy tại thư mục `cogi-admin`:
 
 ```powershell
-npm.cmd run cleanup:fee-collection -- --dry-run --target-env=local --tenant=cogi,vtf
+npm.cmd run cleanup:fee-collection -- --dry-run --target-env=local --tenant=cogi
 ```
 
 Lệnh chỉ đọc database và hiển thị:
@@ -75,7 +75,7 @@ Trước execute:
 4. Chỉ execute khi scope đã xác nhận.
 
 ```powershell
-npm.cmd run cleanup:fee-collection -- --execute --target-env=local --tenant=cogi,vtf --confirm-database=cogi_fw5 --confirm-scope=cogi,vtf --backup-dir="E:\backups\cogi"
+npm.cmd run cleanup:fee-collection -- --execute --target-env=local --tenant=cogi --confirm-database=cogi_fw5 --confirm-scope=cogi --confirm-backup-verified --backup-dir="E:\backups\cogi"
 ```
 
 Script sẽ:
@@ -101,9 +101,10 @@ npm run cleanup:fee-collection -- \
   --execute \
   --target-env=production \
   --allow-production \
-  --tenant=cogi,vtf \
+  --tenant=cogi \
   --confirm-database=<TEN_DATABASE_NAME> \
-  --confirm-scope=cogi,vtf \
+  --confirm-scope=cogi \
+  --confirm-backup-verified \
   --backup-dir=/srv/cogi/backups/fee-cleanup
 ```
 
@@ -117,13 +118,13 @@ Production cần xác nhận thêm:
 
 - `--allow-production`
 - `--confirm-database=<database-name>`
-- `--confirm-scope=cogi,vtf`
+- `--confirm-scope=<tenant-code>`
 
 ## 6. Thứ tự triển khai production
 
 1. Dừng hoặc bảo trì backend.
 2. Xác nhận đây là đúng database PostgreSQL production.
-3. Chạy dry-run.
+3. Chạy dry-run (hoặc chạy tương tác để script tự hỏi tenant).
 4. Kiểm tra tenant ngoài scope không bị ảnh hưởng.
 5. Kiểm tra không có cross-tenant allocation.
 6. Tạo backup ngoài máy chủ database nếu chính sách vận hành yêu cầu.

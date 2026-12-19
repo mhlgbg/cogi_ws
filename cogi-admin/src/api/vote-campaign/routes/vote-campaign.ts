@@ -1,0 +1,35 @@
+const TENANT_PERMISSION = (key: string) => ({
+  name: 'global::has-tenant-permission',
+  config: { key },
+});
+
+export default {
+  routes: [
+    { method: 'GET', path: '/vote/my-campaigns', handler: 'vote-campaign.myCampaigns', config: { auth: false } },
+    { method: 'GET', path: '/vote/campaigns/:id/participant-view', handler: 'vote-campaign.participantView', config: { auth: false } },
+    { method: 'GET', path: '/vote/campaigns', handler: 'vote-campaign.list', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'POST', path: '/vote/campaigns', handler: 'vote-campaign.create', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'GET', path: '/vote/campaigns/:id', handler: 'vote-campaign.detail', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'GET', path: '/vote/campaigns/:id/preview', handler: 'vote-campaign.preview', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'GET', path: '/vote/campaigns/:id/tenant-users', handler: 'vote-campaign.tenantUsers', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'PUT', path: '/vote/campaigns/:id', handler: 'vote-campaign.update', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'POST', path: '/vote/campaigns/:id/open', handler: 'vote-campaign.open', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'POST', path: '/vote/campaigns/:id/close', handler: 'vote-campaign.close', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'POST', path: '/vote/campaigns/:id/options', handler: 'vote-campaign.addOption', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'PUT', path: '/vote/campaigns/:campaignId/options/:optionId', handler: 'vote-campaign.updateOption', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'DELETE', path: '/vote/campaigns/:campaignId/options/:optionId', handler: 'vote-campaign.deleteOption', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'POST', path: '/vote/campaigns/:id/participants', handler: 'vote-campaign.addParticipant', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'DELETE', path: '/vote/campaigns/:id/participants/:participantId', handler: 'vote-campaign.removeParticipant', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'POST', path: '/vote/campaigns/:id/managers', handler: 'vote-campaign.addManager', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'DELETE', path: '/vote/campaigns/:id/managers/:managerUserId', handler: 'vote-campaign.removeManager', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'GET', path: '/vote/campaigns/:id/ballots', handler: 'vote-campaign.ballots', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'POST', path: '/vote/campaigns/:campaignId/ballots/:ballotId/invalidate', handler: 'vote-campaign.invalidate', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'POST', path: '/vote/campaigns/:id/retry-grants', handler: 'vote-campaign.grantRetry', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'POST', path: '/vote/campaigns/:id/retry-grants/:grantId/revoke', handler: 'vote-campaign.revokeRetry', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'GET', path: '/vote/campaigns/:id/results', handler: 'vote-campaign.results', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'GET', path: '/vote/campaigns/:id/audit-logs', handler: 'vote-campaign.auditLogs', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'GET', path: '/vote/campaigns/:id/export', handler: 'vote-campaign.export', config: { auth: false, policies: [TENANT_PERMISSION('vote.campaign.manage')] } },
+    { method: 'GET', path: '/vote/campaigns/:id/submit-context', handler: 'vote-campaign.submitContext', config: { auth: false } },
+    { method: 'POST', path: '/vote/campaigns/:id/submit', handler: 'vote-campaign.submit', config: { auth: false } },
+  ],
+};

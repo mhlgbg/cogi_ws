@@ -62,5 +62,15 @@ module.exports = {
       icon: 'cilChartLine',
       showInMenu: true,
     },
+    {
+      name: 'Survey Analysis DHCD Major Dictionary Management',
+      key: 'survey.analysis.dhcd.major-dictionary.manage',
+      order: 7,
+      description: 'Manage the DHCD survey major dictionary in tenant scope',
+      path: '/survey-analysis/dhcd',
+      icon: 'cilSettings',
+      showInMenu: false,
+      autoGrant: false,
+    },
   ],
 };

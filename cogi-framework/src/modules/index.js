@@ -45,6 +45,7 @@ import * as assessmentCampaigns from './assessment-campaigns'
 import * as examManagement from './exam-management'
 import * as examConfigurations from './exam-configurations'
 import * as assessments from './assessments'
+import * as vote from './vote'
 // import * as inventory from "./inventory";
 
 export const allModules = [
@@ -83,6 +84,7 @@ export const allModules = [
   assessments,
   luckyWheel,
   mailMonitor,
+  vote,
   // inventory,
 ];
 

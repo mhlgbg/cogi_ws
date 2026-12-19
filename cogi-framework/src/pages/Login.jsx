@@ -43,10 +43,11 @@ function isPublicOrAuthPath(path) {
   return normalizedPath === '/dang-ky-tuyen-sinh' || normalizedPath.startsWith('/dang-ky-tuyen-sinh/')
 }
 
-function buildChooseTenantPath(tenantCode, redirectPath) {
+function buildChooseTenantPath(tenantCode, redirectPath, preserveTenantPath = false) {
   const nextSearchParams = new URLSearchParams()
   const nextTenantCode = String(tenantCode || '').trim()
   if (nextTenantCode) nextSearchParams.set('tenantCode', nextTenantCode)
+  if (preserveTenantPath) nextSearchParams.set('preserveTenantPath', '1')
   if (redirectPath && !isPublicOrAuthPath(redirectPath)) nextSearchParams.set('redirect', redirectPath)
 
   return nextSearchParams.toString()
@@ -113,12 +114,13 @@ export default function Login() {
           tenantCode: resolvedTenantCode,
           isMainDomain: tenant?.isMainDomain,
           forceTenantPath: true,
+          forceExplicitTenantPath: Boolean(tenantCode),
         }) || '/dashboard'
 
       return <Navigate to={authenticatedTarget} replace />
     }
 
-    return <Navigate to={buildChooseTenantPath(resolvedTenantCode, redirectPath)} replace />
+    return <Navigate to={buildChooseTenantPath(resolvedTenantCode, redirectPath, Boolean(tenantCode))} replace />
   }
 
   const handleSubmit = async (event) => {
@@ -153,7 +155,7 @@ export default function Login() {
         localStorage.setItem('authUser', JSON.stringify(user))
       }
 
-      const nextChooseTenantPath = buildChooseTenantPath(resolvedTenantCode, redirectPath)
+      const nextChooseTenantPath = buildChooseTenantPath(resolvedTenantCode, redirectPath, Boolean(tenantCode))
 
       navigate(nextChooseTenantPath)
     } catch (requestError) {

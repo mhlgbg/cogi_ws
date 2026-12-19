@@ -117,7 +117,7 @@ async function tableExists(client, tableName) {
 }
 
 async function resolveTenants(client, tenantCodes) {
-  if (tenantCodes.length === 0) throw new Error('Tenant scope is required. Use --tenant=cogi,vtf.');
+  if (tenantCodes.length === 0) throw new Error('Tenant scope is required. Use --tenant=<tenant-code>.');
   const result = await client.query(
     `SELECT id, code, name FROM tenants WHERE LOWER(code) = ANY($1::text[]) ORDER BY id`,
     [tenantCodes],
@@ -159,7 +159,12 @@ async function countTenantRows(client, tenantIds) {
 
 async function countLegacyRows(client, tenantIds) {
   const result = {};
-  if (await tableExists(client, 'fee_sheet_classes')) {
+  const hasLegacyTable = await tableExists(client, 'fee_sheet_classes');
+  const hasLegacyTenantLink = await tableExists(client, 'fee_sheet_classes_tenant_lnk');
+  if (hasLegacyTable && !hasLegacyTenantLink) {
+    throw new Error('Unsupported schema: fee_sheet_classes exists but fee_sheet_classes_tenant_lnk is missing.');
+  }
+  if (hasLegacyTable) {
     const count = await client.query(
       `SELECT COUNT(DISTINCT fsc.id)::int AS count
        FROM fee_sheet_classes fsc
@@ -227,6 +232,76 @@ async function findCrossTenantLinks(client, tenantIds) {
       count: Number(allocationTenantMismatch.rows?.[0]?.count || 0),
     });
   }
+  if (
+    await tableExists(client, 'fee_sheet_classes_fee_sheet_lnk')
+    && await tableExists(client, 'fee_sheet_classes_tenant_lnk')
+    && await tableExists(client, 'fee_sheets_tenant_lnk')
+  ) {
+    const feeSheetClassCrossTenant = await client.query(
+      `SELECT COUNT(*)::int AS count
+       FROM fee_sheet_classes_fee_sheet_lnk legacy
+       INNER JOIN fee_sheet_classes_tenant_lnk class_tenant ON class_tenant.fee_sheet_class_id = legacy.fee_sheet_class_id
+       INNER JOIN fee_sheets_tenant_lnk fee_sheet_tenant ON fee_sheet_tenant.fee_sheet_id = legacy.fee_sheet_id
+       WHERE (
+           class_tenant.tenant_id = ANY($1::int[])
+           OR fee_sheet_tenant.tenant_id = ANY($1::int[])
+         )
+         AND class_tenant.tenant_id IS DISTINCT FROM fee_sheet_tenant.tenant_id`,
+      [tenantIds],
+    );
+    issues.push({
+      type: 'legacy_fee_sheet_class_fee_sheet_cross_tenant',
+      count: Number(feeSheetClassCrossTenant.rows?.[0]?.count || 0),
+    });
+  }
+  if (
+    await tableExists(client, 'fee_items_fee_sheet_class_lnk')
+    && await tableExists(client, 'fee_items_tenant_lnk')
+    && await tableExists(client, 'fee_sheet_classes_tenant_lnk')
+  ) {
+    const feeItemCrossTenant = await client.query(
+      `SELECT COUNT(*)::int AS count
+       FROM fee_items_fee_sheet_class_lnk legacy
+       INNER JOIN fee_items_tenant_lnk fee_item_tenant ON fee_item_tenant.fee_item_id = legacy.fee_item_id
+       INNER JOIN fee_sheet_classes_tenant_lnk class_tenant ON class_tenant.fee_sheet_class_id = legacy.fee_sheet_class_id
+       WHERE (
+           fee_item_tenant.tenant_id = ANY($1::int[])
+           OR class_tenant.tenant_id = ANY($1::int[])
+         )
+         AND fee_item_tenant.tenant_id IS DISTINCT FROM class_tenant.tenant_id`,
+      [tenantIds],
+    );
+    issues.push({
+      type: 'legacy_fee_item_fee_sheet_class_cross_tenant',
+      count: Number(feeItemCrossTenant.rows?.[0]?.count || 0),
+    });
+  }
+  if (await tableExists(client, 'fee_sheet_classes_fee_sheet_lnk')) {
+    const legacyFeeSheetOrphans = await client.query(
+      `SELECT COUNT(*)::int AS count
+       FROM fee_sheet_classes_fee_sheet_lnk legacy
+       LEFT JOIN fee_sheet_classes fsc ON fsc.id = legacy.fee_sheet_class_id
+       LEFT JOIN fee_sheets fs ON fs.id = legacy.fee_sheet_id
+       WHERE fsc.id IS NULL OR fs.id IS NULL`,
+    );
+    issues.push({
+      type: 'legacy_fee_sheet_class_fee_sheet_orphans',
+      count: Number(legacyFeeSheetOrphans.rows?.[0]?.count || 0),
+    });
+  }
+  if (await tableExists(client, 'fee_items_fee_sheet_class_lnk')) {
+    const legacyFeeItemOrphans = await client.query(
+      `SELECT COUNT(*)::int AS count
+       FROM fee_items_fee_sheet_class_lnk legacy
+       LEFT JOIN fee_items fi ON fi.id = legacy.fee_item_id
+       LEFT JOIN fee_sheet_classes fsc ON fsc.id = legacy.fee_sheet_class_id
+       WHERE fi.id IS NULL OR fsc.id IS NULL`,
+    );
+    issues.push({
+      type: 'legacy_fee_item_fee_sheet_class_orphans',
+      count: Number(legacyFeeItemOrphans.rows?.[0]?.count || 0),
+    });
+  }
   return issues;
 }
 
@@ -241,6 +316,10 @@ async function findKnownDependencies(client) {
     'payment_allocations_fee_item_lnk',
     'payment_allocations_payment_lnk',
     'payment_allocations_tenant_lnk',
+    'fee_sheet_classes_fee_sheet_lnk',
+    'fee_sheet_classes_class_lnk',
+    'fee_sheet_classes_tenant_lnk',
+    'fee_items_fee_sheet_class_lnk',
   ]);
   const unknown = [];
   for (const baseTable of ['fee_sheets', 'fee_items', 'payments', 'payment_allocations']) {
@@ -268,6 +347,7 @@ async function collectLinkTableNames(client) {
     'fee_sheet_classes_fee_sheet_lnk',
     'fee_sheet_classes_class_lnk',
     'fee_sheet_classes_tenant_lnk',
+    'fee_items_fee_sheet_class_lnk',
   ];
   const existing = [];
   for (const tableName of candidates) {
@@ -348,12 +428,10 @@ async function deleteTenantScope(client, tenantIds) {
   await client.query('BEGIN');
   await client.query(`SELECT pg_advisory_xact_lock(hashtext('cogi-fee-cleanup'))`);
 
-  await client.query(`
-    CREATE TEMP TABLE target_fee_sheets (id int PRIMARY KEY) ON COMMIT DROP;
-    CREATE TEMP TABLE target_fee_items (id int PRIMARY KEY) ON COMMIT DROP;
-    CREATE TEMP TABLE target_payments (id int PRIMARY KEY) ON COMMIT DROP;
-    CREATE TEMP TABLE target_allocations (id int PRIMARY KEY) ON COMMIT DROP;
-  `);
+  await client.query(`CREATE TEMP TABLE target_fee_sheets (id int PRIMARY KEY) ON COMMIT DROP`);
+  await client.query(`CREATE TEMP TABLE target_fee_items (id int PRIMARY KEY) ON COMMIT DROP`);
+  await client.query(`CREATE TEMP TABLE target_payments (id int PRIMARY KEY) ON COMMIT DROP`);
+  await client.query(`CREATE TEMP TABLE target_allocations (id int PRIMARY KEY) ON COMMIT DROP`);
 
   await client.query(`
     INSERT INTO target_fee_sheets (id)
@@ -432,14 +510,24 @@ async function deleteTenantScope(client, tenantIds) {
 
   let legacyDeleted = 0;
   if (await tableExists(client, 'fee_sheet_classes')) {
+    if (!(await tableExists(client, 'fee_sheet_classes_tenant_lnk'))) {
+      throw new Error('Unsupported schema: fee_sheet_classes exists but fee_sheet_classes_tenant_lnk is missing.');
+    }
+    await client.query(`CREATE TEMP TABLE target_legacy_fee_sheet_classes (id int PRIMARY KEY) ON COMMIT DROP`);
     await client.query(`
-      CREATE TEMP TABLE target_legacy_fee_sheet_classes (id int PRIMARY KEY) ON COMMIT DROP;
       INSERT INTO target_legacy_fee_sheet_classes (id)
       SELECT DISTINCT fsc.id
       FROM fee_sheet_classes fsc
       INNER JOIN fee_sheet_classes_tenant_lnk l ON l.fee_sheet_class_id = fsc.id
       WHERE l.tenant_id = ANY($1::int[])
     `, [tenantIds]);
+    if (await tableExists(client, 'fee_items_fee_sheet_class_lnk')) {
+      await client.query(`
+        DELETE FROM fee_items_fee_sheet_class_lnk l
+        USING target_legacy_fee_sheet_classes t
+        WHERE l.fee_sheet_class_id = t.id
+      `);
+    }
     await deleteLinksByTarget('fee_sheet_classes_fee_sheet_lnk', 'fee_sheet_class_id', 'target_legacy_fee_sheet_classes');
     await deleteLinksByTarget('fee_sheet_classes_class_lnk', 'fee_sheet_class_id', 'target_legacy_fee_sheet_classes');
     await deleteLinksByTarget('fee_sheet_classes_tenant_lnk', 'fee_sheet_class_id', 'target_legacy_fee_sheet_classes');
@@ -602,4 +690,8 @@ module.exports = {
   parseArgs,
   resolveConfig,
   parseDotEnv,
+  findKnownDependencies,
+  collectLinkTableNames,
+  findCrossTenantLinks,
+  deleteTenantScope,
 };

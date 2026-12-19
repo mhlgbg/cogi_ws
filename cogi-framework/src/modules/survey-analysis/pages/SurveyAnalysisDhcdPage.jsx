@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   CAlert,
   CBadge,
@@ -7,7 +7,14 @@ import {
   CCardBody,
   CCardHeader,
   CCol,
+  CForm,
   CFormInput,
+  CFormLabel,
+  CModal,
+  CModalBody,
+  CModalFooter,
+  CModalHeader,
+  CModalTitle,
   CRow,
   CSpinner,
   CTable,
@@ -18,12 +25,24 @@ import {
   CTableRow,
 } from '@coreui/react'
 import { useTenant } from '../../../contexts/TenantContext'
+import { useFeature } from '../../../contexts/FeatureContext'
 import {
   analyzeDhcdSurveyExcelFile,
   exportDhcdStudentsByMajor,
   exportDhcdSurveyMajorProgressReport,
   exportDhcdSurveyAnalysisReport,
+  remapDhcdSurveyAnalysisResult,
 } from '../services/surveyAnalysisExcelService'
+import {
+  getDhcdMajorDictionary,
+  updateDhcdMajorDictionary,
+} from '../services/dhcdMajorDictionaryService'
+import {
+  normalizeMajorCode,
+  normalizeMajorName,
+  validateMajorCode,
+  validateMajorName,
+} from '../utils/dhcdMajorDictionary'
 
 function formatPercent(value) {
   return `${(Number(value || 0) * 100).toFixed(2)}%`
@@ -42,18 +61,164 @@ function SummaryCard({ label, value, color = 'secondary' }) {
 
 export default function SurveyAnalysisDhcdPage() {
   const tenant = useTenant()
+  const feature = useFeature()
   const currentTenant = tenant?.currentTenant || null
+  const canManageDictionary = Boolean(feature?.hasFeature?.('survey.analysis.dhcd.major-dictionary.manage'))
 
   const [file, setFile] = useState(null)
   const [isAnalyzing, setIsAnalyzing] = useState(false)
   const [error, setError] = useState('')
   const [result, setResult] = useState(null)
+  const [dictionary, setDictionary] = useState(null)
+  const [dictionaryLoading, setDictionaryLoading] = useState(false)
+  const [dictionaryError, setDictionaryError] = useState('')
+  const [showDictionaryModal, setShowDictionaryModal] = useState(false)
+  const [dictionarySearch, setDictionarySearch] = useState('')
+  const [dictionaryForm, setDictionaryForm] = useState({ code: '', name: '' })
+  const [editingCode, setEditingCode] = useState(null)
+  const [dictionarySaving, setDictionarySaving] = useState(false)
+  const [deleteCode, setDeleteCode] = useState(null)
 
   const tenantLabel = useMemo(() => {
     const code = String(currentTenant?.tenantCode || '').trim()
     const name = String(currentTenant?.tenantName || '').trim()
     return [name, code ? `(${code})` : ''].filter(Boolean).join(' ')
   }, [currentTenant?.tenantCode, currentTenant?.tenantName])
+
+  async function loadDictionary() {
+    setDictionaryLoading(true)
+    setDictionaryError('')
+    try {
+      const payload = await getDhcdMajorDictionary()
+      setDictionary(payload)
+      return payload
+    } catch (loadError) {
+      setDictionary(null)
+      setDictionaryError(loadError?.response?.data?.error?.message || loadError?.response?.data?.message || loadError?.message || 'Không tải được từ điển ngành.')
+      return null
+    } finally {
+      setDictionaryLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    loadDictionary()
+  }, [])
+
+  const majors = useMemo(
+    () => (Array.isArray(dictionary?.majors) ? dictionary.majors : []),
+    [dictionary],
+  )
+
+  const filteredMajors = useMemo(() => {
+    const keyword = dictionarySearch.trim().toLowerCase()
+    if (!keyword) return majors.slice().sort((left, right) => left.code.localeCompare(right.code))
+    return majors
+      .filter((item) => item.code.toLowerCase().includes(keyword) || item.name.toLowerCase().includes(keyword))
+      .slice()
+      .sort((left, right) => left.code.localeCompare(right.code))
+  }, [majors, dictionarySearch])
+
+  const undefinedMajors = useMemo(() => {
+    if (!result) return []
+    const counts = new Map()
+    for (const row of result.validRows || []) {
+      if (!majors.some((item) => item.code === row.majorCode)) {
+        counts.set(row.majorCode, (counts.get(row.majorCode) || 0) + 1)
+      }
+    }
+    return Array.from(counts.entries())
+      .map(([code, studentCount]) => ({ code, studentCount }))
+      .sort((left, right) => left.code.localeCompare(right.code))
+  }, [result, majors])
+
+  function openCreateDictionaryItem(code = '') {
+    setEditingCode(null)
+    setDictionaryForm({ code: normalizeMajorCode(code), name: '' })
+  }
+
+  function openEditDictionaryItem(item) {
+    setEditingCode(item.code)
+    setDictionaryForm({ code: item.code, name: item.name })
+  }
+
+  async function saveDictionaryItem(event) {
+    event.preventDefault()
+    const codeError = validateMajorCode(dictionaryForm.code)
+    const nameError = validateMajorName(dictionaryForm.name)
+    if (codeError || nameError) {
+      setDictionaryError(codeError || nameError)
+      return
+    }
+
+    const code = normalizeMajorCode(dictionaryForm.code)
+    const name = normalizeMajorName(dictionaryForm.name)
+    if (!majors.some((item) => item.code === code) && editingCode === null) {
+      // Add
+    } else if (editingCode !== null && editingCode !== code) {
+      if (majors.some((item) => item.code === code)) {
+        setDictionaryError(`Mã ngành ${code} đã tồn tại.`)
+        return
+      }
+    } else if (editingCode === null && majors.some((item) => item.code === code)) {
+      setDictionaryError(`Mã ngành ${code} đã tồn tại.`)
+      return
+    }
+
+    const nextMajors = majors
+      .filter((item) => item.code !== editingCode)
+      .concat({ code, name })
+      .sort((left, right) => left.code.localeCompare(right.code))
+
+    setDictionarySaving(true)
+    setDictionaryError('')
+    try {
+      const saved = await updateDhcdMajorDictionary({
+        revision: dictionary.revision,
+        majors: nextMajors,
+      })
+      setDictionary(saved)
+      setResult((current) => remapDhcdSurveyAnalysisResult(current, saved.majors))
+      setEditingCode(null)
+      setDictionaryForm({ code: '', name: '' })
+    } catch (saveError) {
+      const status = saveError?.response?.status
+      if (status === 409) {
+        setDictionaryError('Từ điển đã được người khác thay đổi. Dữ liệu mới nhất đang được tải lại.')
+        await loadDictionary()
+      } else {
+        setDictionaryError(saveError?.response?.data?.error?.message || saveError?.response?.data?.message || saveError?.message || 'Không thể lưu từ điển ngành.')
+      }
+    } finally {
+      setDictionarySaving(false)
+    }
+  }
+
+  async function deleteDictionaryItem() {
+    const code = deleteCode
+    if (!code) return
+    setDictionarySaving(true)
+    setDictionaryError('')
+    try {
+      const nextMajors = majors.filter((item) => item.code !== code)
+      const saved = await updateDhcdMajorDictionary({
+        revision: dictionary.revision,
+        majors: nextMajors,
+      })
+      setDictionary(saved)
+      setResult((current) => remapDhcdSurveyAnalysisResult(current, saved.majors))
+      setDeleteCode(null)
+    } catch (deleteError) {
+      if (deleteError?.response?.status === 409) {
+        setDictionaryError('Từ điển đã được người khác thay đổi. Dữ liệu mới nhất đang được tải lại.')
+        await loadDictionary()
+      } else {
+        setDictionaryError(deleteError?.response?.data?.error?.message || deleteError?.response?.data?.message || deleteError?.message || 'Không thể xóa mã ngành.')
+      }
+    } finally {
+      setDictionarySaving(false)
+    }
+  }
 
   async function handleAnalyze() {
     if (!file) return
@@ -62,7 +227,10 @@ export default function SurveyAnalysisDhcdPage() {
     setError('')
 
     try {
-      const analysis = await analyzeDhcdSurveyExcelFile(file)
+      if (!dictionary) {
+        throw new Error(dictionaryError || 'Từ điển ngành chưa sẵn sàng.')
+      }
+      const analysis = await analyzeDhcdSurveyExcelFile(file, dictionary.majors)
       setResult(analysis)
     } catch (analysisError) {
       setResult(null)
@@ -133,6 +301,18 @@ export default function SurveyAnalysisDhcdPage() {
                 </CButton>
                 <CButton color='info' variant='outline' onClick={handleExportStudentsByMajor} disabled={!result || isAnalyzing}>
                   Tách sinh viên theo ngành
+                </CButton>
+                <CButton
+                  color='dark'
+                  variant='outline'
+                  onClick={() => {
+                    setShowDictionaryModal(true)
+                    if (!dictionary) loadDictionary()
+                  }}
+                  disabled={dictionaryLoading}
+                >
+                  Từ điển ngành
+                  {undefinedMajors.length > 0 ? ` (${undefinedMajors.length})` : ''}
                 </CButton>
               </CCol>
             </CRow>
@@ -260,6 +440,150 @@ export default function SurveyAnalysisDhcdPage() {
           </CCol>
         </>
       ) : null}
+
+      <CModal visible={showDictionaryModal} onClose={() => setShowDictionaryModal(false)} size='lg'>
+        <CModalHeader closeButton>
+          <CModalTitle>Từ điển ngành DHCD</CModalTitle>
+        </CModalHeader>
+        <CModalBody>
+          {dictionaryError ? <CAlert color='danger'>{dictionaryError}</CAlert> : null}
+          {dictionaryLoading ? (
+            <div className='d-flex align-items-center gap-2'>
+              <CSpinner size='sm' />
+              <span>Đang tải từ điển...</span>
+            </div>
+          ) : null}
+
+          {canManageDictionary && undefinedMajors.length > 0 ? (
+            <CCard className='mb-3'>
+              <CCardHeader><strong>Mã ngành chưa được định nghĩa</strong></CCardHeader>
+              <CCardBody>
+                {undefinedMajors.map((item) => (
+                  <div key={item.code} className='d-flex justify-content-between align-items-center gap-2 border-bottom py-2'>
+                    <span><strong>{item.code}</strong> ({item.studentCount} sinh viên)</span>
+                    <CButton
+                      size='sm'
+                      color='primary'
+                      variant='outline'
+                      onClick={() => openCreateDictionaryItem(item.code)}
+                      disabled={dictionarySaving}
+                    >
+                      Bổ sung nhanh
+                    </CButton>
+                  </div>
+                ))}
+              </CCardBody>
+            </CCard>
+          ) : null}
+
+          <CFormInput
+            className='mb-3'
+            placeholder='Tìm theo mã ngành hoặc tên ngành'
+            value={dictionarySearch}
+            onChange={(event) => setDictionarySearch(event.target.value)}
+          />
+
+          {canManageDictionary ? (
+          <CForm onSubmit={saveDictionaryItem} className='border rounded p-3 mb-3'>
+            <CRow className='g-2'>
+              <CCol md={3}>
+                <CFormLabel>Mã ngành</CFormLabel>
+                <CFormInput
+                  value={dictionaryForm.code}
+                  maxLength={3}
+                  inputMode='numeric'
+                  onChange={(event) => setDictionaryForm((current) => ({
+                    ...current,
+                    code: normalizeMajorCode(event.target.value),
+                  }))}
+                  disabled={dictionarySaving}
+                />
+              </CCol>
+              <CCol md={7}>
+                <CFormLabel>Tên ngành</CFormLabel>
+                <CFormInput
+                  value={dictionaryForm.name}
+                  onChange={(event) => setDictionaryForm((current) => ({
+                    ...current,
+                    name: normalizeMajorName(event.target.value),
+                  }))}
+                  disabled={dictionarySaving}
+                />
+              </CCol>
+              <CCol md={2} className='d-flex align-items-end'>
+                <CButton type='submit' color='primary' disabled={dictionarySaving}>
+                  {editingCode ? 'Cập nhật' : 'Thêm mới'}
+                </CButton>
+              </CCol>
+            </CRow>
+          </CForm>
+          ) : null}
+
+          {dictionary ? (
+            <CTable hover responsive>
+              <CTableHead>
+                <CTableRow>
+                  <CTableHeaderCell>STT</CTableHeaderCell>
+                  <CTableHeaderCell>Mã ngành</CTableHeaderCell>
+                  <CTableHeaderCell>Tên ngành</CTableHeaderCell>
+                  <CTableHeaderCell>Thao tác</CTableHeaderCell>
+                </CTableRow>
+              </CTableHead>
+              <CTableBody>
+                {filteredMajors.length === 0 ? (
+                  <CTableRow>
+                    <CTableDataCell colSpan={4} className='text-center text-body-secondary'>
+                      Không có ngành phù hợp.
+                    </CTableDataCell>
+                  </CTableRow>
+                ) : filteredMajors.map((item, index) => (
+                  <CTableRow key={item.code}>
+                    <CTableDataCell>{index + 1}</CTableDataCell>
+                    <CTableDataCell>{item.code}</CTableDataCell>
+                    <CTableDataCell>{item.name}</CTableDataCell>
+                    <CTableDataCell>
+                      {canManageDictionary ? (
+                      <div className='d-flex gap-2'>
+                        <CButton size='sm' color='warning' variant='outline' onClick={() => openEditDictionaryItem(item)}>
+                          Sửa
+                        </CButton>
+                        <CButton size='sm' color='danger' variant='outline' onClick={() => setDeleteCode(item.code)}>
+                          Xóa
+                        </CButton>
+                      </div>
+                      ) : (
+                        <span className='text-body-secondary'>Chỉ xem</span>
+                      )}
+                    </CTableDataCell>
+                  </CTableRow>
+                ))}
+              </CTableBody>
+            </CTable>
+          ) : null}
+        </CModalBody>
+        <CModalFooter>
+          <CButton color='secondary' variant='outline' onClick={() => setShowDictionaryModal(false)}>
+            Đóng
+          </CButton>
+        </CModalFooter>
+      </CModal>
+
+      <CModal visible={Boolean(deleteCode)} onClose={() => setDeleteCode(null)}>
+        <CModalHeader closeButton>
+          <CModalTitle>Xác nhận xóa mã ngành</CModalTitle>
+        </CModalHeader>
+        <CModalBody>
+          Bạn có chắc muốn xóa mã ngành <strong>{deleteCode}</strong> khỏi từ điển DHCD?
+        </CModalBody>
+        <CModalFooter>
+          <CButton color='secondary' variant='outline' onClick={() => setDeleteCode(null)}>
+            Hủy
+          </CButton>
+          <CButton color='danger' onClick={deleteDictionaryItem} disabled={dictionarySaving}>
+            Xóa
+          </CButton>
+        </CModalFooter>
+      </CModal>
     </CRow>
   )
 }

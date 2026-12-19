@@ -9,6 +9,7 @@ import { startStravaWebhookRunner, stopStravaWebhookRunner } from './bootstrap/s
 import { startStravaSyncRunner, stopStravaSyncRunner } from './bootstrap/strava-sync-runner';
 import { ensureLearningCurriculumDatabaseIndexes } from './bootstrap/ensure-learning-curriculum-indexes';
 import { ensureExamDistributionDatabaseIndexes } from './bootstrap/ensure-exam-distribution-indexes';
+import { ensureFeePaymentIntegrityIndexes } from './bootstrap/ensure-fee-payment-integrity-indexes';
 
 const WINDOWS_TEMP_UNLINK_EPERM =
   process.platform === 'win32'
@@ -98,6 +99,7 @@ export default {
     await ensureGameDatabaseIndexes(strapi);
     await ensureLearningCurriculumDatabaseIndexes(strapi);
     await ensureExamDistributionDatabaseIndexes(strapi);
+    await ensureFeePaymentIntegrityIndexes(strapi);
     await seedSurvey(strapi);
 
     if (stravaService.shouldCheckStravaWebhookOnBoot()) {

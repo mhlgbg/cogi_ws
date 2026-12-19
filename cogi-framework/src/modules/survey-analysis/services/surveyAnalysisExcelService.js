@@ -1,5 +1,6 @@
 import * as XLSX from 'xlsx'
 import { parseDhcdStudentCode } from './dhcdStudentCodeParser'
+import { buildMajorNameMap } from '../utils/dhcdMajorDictionary'
 
 const REQUIRED_FIELDS = ['studentCode', 'requiredCount', 'notStartedCount']
 
@@ -112,7 +113,7 @@ function aggregateValidRows(validRows) {
   const grouped = new Map()
 
   for (const row of validRows) {
-    const key = [row.cohort, row.admissionYear, row.majorCode, row.majorName].join('|')
+    const key = [row.cohort, row.admissionYear, row.majorCode].join('|')
     const current = grouped.get(key) || {
       cohort: row.cohort,
       admissionYear: row.admissionYear,
@@ -149,7 +150,7 @@ function groupValidRowsByMajor(validRows) {
   const grouped = new Map()
 
   for (const row of validRows) {
-    const key = [row.majorCode, row.majorName].join('|')
+    const key = String(row.majorCode)
     const current = grouped.get(key) || {
       majorCode: row.majorCode,
       majorName: row.majorName,
@@ -210,6 +211,7 @@ export async function analyzeSurveyExcelFile(file, config = DHCD_SURVEY_ANALYSIS
   const warnings = []
   const validRows = []
   const studentCodeParser = typeof config?.parser === 'function' ? config.parser : parseDhcdStudentCode
+  const majorNameMap = buildMajorNameMap(config?.majors || [])
 
   const columns = resolveColumnsFromRow(rows[0] || {}, config?.headerAliases || HEADER_ALIASES)
   const missingColumns = REQUIRED_FIELDS.filter((field) => !columns[field])
@@ -298,12 +300,13 @@ export async function analyzeSurveyExcelFile(file, config = DHCD_SURVEY_ANALYSIS
         return
       }
 
-      if (parsedStudent.majorName === 'Không xác định') {
+      const majorName = majorNameMap.get(parsedStudent.majorCode) || parsedStudent.majorCode
+      if (!majorNameMap.has(parsedStudent.majorCode)) {
         warnings.push(createWarning({
           rowNumber,
           studentCode: parsedStudent.studentCode,
           type: 'unknown_major_code',
-          message: 'Không tìm thấy mã ngành trong mapping',
+          message: 'Không tìm thấy mã ngành trong từ điển',
           detail: parsedStudent.majorCode,
         }))
       }
@@ -318,7 +321,7 @@ export async function analyzeSurveyExcelFile(file, config = DHCD_SURVEY_ANALYSIS
         educationLevelCode: parsedStudent.educationLevelCode,
         educationLevelName: parsedStudent.educationLevelName,
         majorCode: parsedStudent.majorCode,
-        majorName: parsedStudent.majorName,
+        majorName,
         studentOrdinal: parsedStudent.studentOrdinal,
         requiredCount,
         doingCount: computedDoingCount,
@@ -358,8 +361,45 @@ export async function analyzeSurveyExcelFile(file, config = DHCD_SURVEY_ANALYSIS
   }
 }
 
-export async function analyzeDhcdSurveyExcelFile(file) {
-  return analyzeSurveyExcelFile(file, DHCD_SURVEY_ANALYSIS_CONFIG)
+export async function analyzeDhcdSurveyExcelFile(file, majors = []) {
+  return analyzeSurveyExcelFile(file, {
+    ...DHCD_SURVEY_ANALYSIS_CONFIG,
+    majors,
+  })
+}
+
+export function remapDhcdSurveyAnalysisResult(result, majors = []) {
+  if (!result) return result
+
+  const majorNameMap = buildMajorNameMap(majors)
+  const remappedValidRows = (result.validRows || []).map((row) => ({
+    ...row,
+    majorName: majorNameMap.get(row.majorCode) || row.majorCode,
+  }))
+  const unknownWarnings = remappedValidRows
+    .filter((row) => !majorNameMap.has(row.majorCode))
+    .map((row) => createWarning({
+      rowNumber: row.rowNumber,
+      studentCode: row.studentCode,
+      type: 'unknown_major_code',
+      message: 'Không tìm thấy mã ngành trong từ điển',
+      detail: row.majorCode,
+    }))
+
+  const warnings = (result.warnings || [])
+    .filter((warning) => warning.type !== 'unknown_major_code')
+    .concat(unknownWarnings)
+
+  return {
+    ...result,
+    validRows: remappedValidRows,
+    groupedRows: aggregateValidRows(remappedValidRows),
+    warnings,
+    summary: {
+      ...result.summary,
+      warningCount: warnings.length,
+    },
+  }
 }
 
 export function exportDhcdSurveyAnalysisReport(result) {

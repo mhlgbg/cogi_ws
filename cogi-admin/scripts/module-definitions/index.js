@@ -33,6 +33,7 @@ const exam = require('./exam');
 const sports = require('./sports');
 const community = require('./community');
 const game = require('./game');
+const vote = require('./vote');
 // const inventory = require('./inventory');
 
 module.exports = [
@@ -61,5 +62,6 @@ module.exports = [
   sports,
   community,
   game,
+  vote,
   // inventory,
 ];

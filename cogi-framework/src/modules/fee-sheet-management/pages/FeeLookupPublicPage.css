@@ -1,0 +1,97 @@
+.fee-lookup-page {
+  max-width: 980px;
+  margin: 0 auto;
+  transition: max-width 160ms ease;
+}
+
+.fee-lookup-page-wide {
+  max-width: 1440px;
+}
+
+.fee-lookup-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.fee-lookup-search {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.fee-lookup-view-switch {
+  display: inline-flex;
+  flex: 0 0 auto;
+  gap: 6px;
+}
+
+.fee-lookup-view-button {
+  display: inline-flex;
+  width: 40px;
+  height: 40px;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border-radius: 9px;
+}
+
+.fee-lookup-view-button.active {
+  color: #fff;
+  background: #5c667a;
+  border-color: #5c667a;
+}
+
+.fee-lookup-view-icon {
+  width: 20px;
+  height: 20px;
+  fill: currentColor;
+}
+
+.fee-lookup-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 16px;
+}
+
+.fee-lookup-card {
+  border: 1px solid #e5e7eb;
+  border-radius: 14px;
+  background: #fff;
+  box-shadow: 0 3px 12px rgba(15, 23, 42, 0.05);
+}
+
+.fee-lookup-card-body {
+  display: flex;
+  min-height: 190px;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.fee-lookup-card-name {
+  overflow-wrap: anywhere;
+}
+
+.fee-lookup-card-amount {
+  margin-top: auto;
+}
+
+@media (max-width: 575.98px) {
+  .fee-lookup-toolbar {
+    align-items: stretch;
+  }
+
+  .fee-lookup-grid {
+    grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+    gap: 12px;
+  }
+}
+
+@media (max-width: 389.98px) {
+  .fee-lookup-toolbar {
+    flex-wrap: wrap;
+  }
+
+  .fee-lookup-view-switch {
+    margin-left: auto;
+  }
+}

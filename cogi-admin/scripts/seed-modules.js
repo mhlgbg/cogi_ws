@@ -180,12 +180,20 @@ async function seedModule(moduleDef, role, tenants) {
 
     const featureRecord = await ensureFeature(feature, groupRecord.id);
 
-    // 3. RoleFeature
-    await ensureRoleFeature(role, featureRecord);
+    // 3. RoleFeature (unless explicitly opt out)
+    if (feature.autoGrant !== false) {
+      await ensureRoleFeature(role, featureRecord);
+    } else {
+      console.log(`  Skip auto-grant RoleFeature: ${feature.key}`);
+    }
 
-    // 4. TenantFeature for every tenant
+    // 4. TenantFeature for every tenant (unless explicitly opt out)
     for (const tenant of tenants) {
-      await ensureTenantFeature(tenant, featureRecord);
+      if (feature.autoGrant !== false) {
+        await ensureTenantFeature(tenant, featureRecord);
+      } else {
+        console.log(`  Skip auto-enable TenantFeature: ${tenant.code || tenant.id} -> ${feature.key}`);
+      }
     }
   }
 }

@@ -113,6 +113,39 @@ async function tableExists(client, tableName) {
   return Boolean(result.rows?.[0]?.exists);
 }
 
+async function getTableColumns(client, tableName) {
+  const result = await client.query(
+    `SELECT column_name
+     FROM information_schema.columns
+     WHERE table_schema = 'public' AND table_name = $1`,
+    [tableName],
+  );
+  return new Set((result.rows || []).map((row) => row.column_name));
+}
+
+async function ensureRequiredColumns(client, tableName, requiredColumns) {
+  if (!(await tableExists(client, tableName))) {
+    throw new Error(`Unsupported schema: required table "${tableName}" was not found.`);
+  }
+  const existingColumns = await getTableColumns(client, tableName);
+  const missingColumns = requiredColumns.filter((columnName) => !existingColumns.has(columnName));
+  if (missingColumns.length) {
+    throw new Error(
+      `Unsupported schema: table "${tableName}" is missing required column(s): ${missingColumns.join(', ')}`,
+    );
+  }
+  return existingColumns;
+}
+
+async function ensureSupportedSchema(client) {
+  await ensureRequiredColumns(client, 'classes', ['id', 'name']);
+  await ensureRequiredColumns(client, 'classes_tenant_lnk', ['class_id', 'tenant_id']);
+  await ensureRequiredColumns(client, 'enrollments_class_lnk', ['enrollment_id', 'class_id']);
+  await ensureRequiredColumns(client, 'class_sessions_class_lnk', ['class_session_id', 'class_id']);
+  await ensureRequiredColumns(client, 'class_teacher_assignments_class_lnk', ['class_teacher_assignment_id', 'class_id']);
+  await ensureRequiredColumns(client, 'class_session_attendances_class_session_lnk', ['class_session_attendance_id', 'class_session_id']);
+}
+
 async function countWhere(client, table, clauses, params = []) {
   if (!(await tableExists(client, table))) return 0;
   const result = await client.query(
@@ -123,8 +156,18 @@ async function countWhere(client, table, clauses, params = []) {
 }
 
 async function listTenantClassIds(client, tenantId) {
+  const classColumns = await ensureRequiredColumns(client, 'classes', ['id', 'name']);
+  const optionalColumns = [
+    { column: 'class_code', alias: 'class_code' },
+    { column: 'class_status', alias: 'class_status' },
+    { column: 'subject_code', alias: 'subject_code' },
+    { column: 'subject', alias: 'subject' },
+  ].filter((item) => classColumns.has(item.column));
+  const projection = ['c.id', 'c.name'].concat(
+    optionalColumns.map((item) => `c.${quoteIdentifier(item.column)} AS ${quoteIdentifier(item.alias)}`),
+  ).join(', ');
   const result = await client.query(`
-    SELECT DISTINCT c.id, c.name, c.class_code, c.class_status
+    SELECT DISTINCT ${projection}
     FROM classes c
     INNER JOIN classes_tenant_lnk l ON l.class_id = c.id
     WHERE l.tenant_id = $1
@@ -276,6 +319,7 @@ async function findInboundDependencies(client, tables) {
 }
 
 async function buildPlan(client, tenantId) {
+  await ensureSupportedSchema(client);
   const tenant = await client.query('SELECT id, code, name FROM tenants WHERE id = $1', [tenantId]);
   const classes = await listTenantClassIds(client, tenantId);
   const classIds = classes.map((row) => Number(row.id));
@@ -354,11 +398,12 @@ async function deleteIds(client, table, idColumn, ids) {
   return result.rowCount || 0;
 }
 
-async function deleteTenantClasses(client, plan) {
+async function deleteTenantClasses(client, plan, options = {}) {
+  const buildPlanFn = typeof options.buildPlanFn === 'function' ? options.buildPlanFn : buildPlan;
   await client.query('BEGIN');
   try {
     await client.query(`SELECT pg_advisory_xact_lock(hashtext('cogi-tenant-class-cleanup'), $1)`, [Number(plan.tenant.id)]);
-    const refreshed = await buildPlan(client, Number(plan.tenant.id));
+    const refreshed = await buildPlanFn(client, Number(plan.tenant.id));
     if (refreshed.blockers.length) {
       throw new Error(`Cleanup blocked: ${JSON.stringify(refreshed.blockers)}`);
     }
@@ -461,4 +506,7 @@ module.exports = {
   buildPlan,
   deleteTenantClasses,
   hasInteractiveTerminal,
+  ensureSupportedSchema,
+  listTenantClassIds,
+  getTableColumns,
 };
