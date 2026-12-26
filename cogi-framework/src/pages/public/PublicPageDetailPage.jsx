@@ -37,11 +37,11 @@ function buildShortcodeSections(contentHtml) {
   }
 }
 
-export default function PublicPageDetailPage() {
+export default function PublicPageDetailPage({ preloadedPage = null, disableInitialFetch = false }) {
   const tenant = useTenant()
   const params = useParams()
   const [loading, setLoading] = useState(false)
-  const [page, setPage] = useState(null)
+  const [page, setPage] = useState(preloadedPage || null)
   const [errorMessage, setErrorMessage] = useState('')
 
   const slug = String(params?.slug || '').trim()
@@ -50,6 +50,13 @@ export default function PublicPageDetailPage() {
   useTenantPageTitle(page?.seoTitle || page?.title || '')
 
   useEffect(() => {
+    if (disableInitialFetch && preloadedPage) {
+      setPage(preloadedPage)
+      setErrorMessage('')
+      setLoading(false)
+      return () => {}
+    }
+
     let cancelled = false
 
     async function loadPage() {
@@ -97,7 +104,7 @@ export default function PublicPageDetailPage() {
     return () => {
       cancelled = true
     }
-  }, [slug, tenantCode])
+  }, [slug, tenantCode, disableInitialFetch, preloadedPage])
 
   const formFields = useMemo(
     () => extractTemplateFields(page?.leadCampaign?.formTemplate?.schema),

@@ -1,0 +1,68 @@
+{
+  "kind": "collectionType",
+  "collectionName": "resources",
+  "info": {
+    "singularName": "resource",
+    "pluralName": "resources",
+    "displayName": "Resource",
+    "description": "Tenant-scoped resources"
+  },
+  "options": {
+    "draftAndPublish": true
+  },
+  "pluginOptions": {},
+  "attributes": {
+    "tenant": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::tenant.tenant",
+      "required": true,
+      "index": true
+    },
+    "title": {
+      "type": "string",
+      "required": true
+    },
+    "code": {
+      "type": "string"
+    },
+    "slug": {
+      "type": "string"
+    },
+    "description": {
+      "type": "richtext"
+    },
+    "category": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::resource-category.resource-category"
+    },
+    "files": {
+      "type": "relation",
+      "relation": "manyToMany",
+      "target": "api::file-asset.file-asset"
+    },
+    "documentNumber": {
+      "type": "string"
+    },
+    "issuingAuthority": {
+      "type": "string"
+    },
+    "issuedDate": {
+      "type": "date"
+    },
+    "publicAt": {
+      "type": "datetime"
+    },
+    "sourceUrl": {
+      "type": "string"
+    },
+    "externalUrl": {
+      "type": "string"
+    },
+    "sortOrder": {
+      "type": "integer",
+      "default": 0
+    }
+  }
+}

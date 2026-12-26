@@ -1,0 +1,95 @@
+{
+  "kind": "collectionType",
+  "collectionName": "page_builder_pages",
+  "info": {
+    "singularName": "page-builder-page",
+    "pluralName": "page-builder-pages",
+    "displayName": "Page Builder Page",
+    "description": "Tenant-scoped pages for COGI Page Builder."
+  },
+  "options": {
+    "draftAndPublish": false
+  },
+  "pluginOptions": {},
+  "attributes": {
+    "tenant": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::tenant.tenant",
+      "required": true,
+      "index": true
+    },
+    "title": {
+      "type": "string",
+      "required": true
+    },
+    "slug": {
+      "type": "string",
+      "required": true
+    },
+    "summary": {
+      "type": "text"
+    },
+    "status": {
+      "type": "enumeration",
+      "enum": [
+        "draft",
+        "published",
+        "archived"
+      ],
+      "required": true,
+      "default": "draft"
+    },
+    "isHome": {
+      "type": "boolean",
+      "default": false
+    },
+    "isTemplate": {
+      "type": "boolean",
+      "default": false
+    },
+    "templateName": {
+      "type": "string"
+    },
+    "layout": {
+      "type": "json"
+    },
+    "seoTitle": {
+      "type": "string"
+    },
+    "seoDescription": {
+      "type": "text"
+    },
+    "seoKeywords": {
+      "type": "text"
+    },
+    "seoImage": {
+      "type": "media",
+      "multiple": false,
+      "required": false,
+      "allowedTypes": [
+        "images",
+        "files",
+        "videos"
+      ]
+    },
+    "publishedAt": {
+      "type": "datetime"
+    },
+    "isDeleted": {
+      "type": "boolean",
+      "default": false
+    },
+    "deletedAt": {
+      "type": "datetime"
+    },
+    "deletedBy": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "plugin::users-permissions.user"
+    },
+    "deleteReason": {
+      "type": "text"
+    }
+  }
+}

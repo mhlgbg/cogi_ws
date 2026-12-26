@@ -2,9 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import mime from 'mime-types';
-import { S3Client, GetObjectCommand, PutObjectCommand, HeadBucketCommand, HeadObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
+import { GetObjectCommand, PutObjectCommand, HeadBucketCommand, HeadObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { extractRelationRef, toText } from '../utils/tenant-scope';
+import { getSharedS3Client } from './storage-s3-client-manager';
+import { runWithStorageScheduler } from './storage-s3-scheduler';
+import { writePendingFile } from './storage-pending';
+import { enqueueStorageSyncJob } from './storage-sync-queue';
 
 const FILE_ASSET_UID = 'api::file-asset.file-asset';
 const TENANT_STORAGE_UID = 'api::tenant-storage.tenant-storage';
@@ -160,7 +164,14 @@ function isAllowedCredentialRef(ref: string): boolean {
   return getAllowedCredentialRefs().has(ref.toUpperCase());
 }
 
-function resolveCredentialFromAlias(alias: string): { accessKeyId: string; secretAccessKey: string } {
+function resolveStorageMode(storageConfig: any, provider: string): 'LOCAL' | 'S3_SYNC' | 'S3_WRITE_BACK' {
+  const explicit = toText(storageConfig?.storageMode || storageConfig?.storage_mode).toUpperCase();
+  if (explicit === 'LOCAL' || explicit === 'S3_SYNC' || explicit === 'S3_WRITE_BACK') return explicit as any;
+  if (provider === 'local') return 'LOCAL';
+  return 'S3_SYNC';
+}
+
+export function resolveCredentialFromAlias(alias: string): { accessKeyId: string; secretAccessKey: string } {
   const normalizedAlias = toText(alias).trim();
   if (!normalizedAlias) {
     throw new Error('S3 credentialRef is required');
@@ -333,16 +344,39 @@ function buildS3ClientFromSettings(settings: { endpoint: string; region: string;
   const credentials = resolveCredentialFromAlias(settings.credentialRef || 'VIETTEL_OBJECT_STORAGE');
 
   return {
-    client: new S3Client({
-      endpoint,
-      region,
-      forcePathStyle: settings.forcePathStyle,
+    client: getSharedS3Client({
+      identity: {
+        endpoint,
+        region,
+        forcePathStyle: settings.forcePathStyle,
+        credentialRef: settings.credentialRef,
+      },
       credentials,
     }),
     bucket,
     endpoint,
     region,
   };
+}
+
+async function sendS3Command<T>(input: {
+  operation: 'GET' | 'HEAD' | 'PUT' | 'DELETE' | 'LIST' | 'UNKNOWN';
+  queue: 'foreground' | 'background';
+  tenantCode?: string | null;
+  sourceModule?: string | null;
+  correlationId?: string | null;
+  requestOrigin?: string | null;
+  run: () => Promise<T>;
+}) {
+  return runWithStorageScheduler({
+    operation: input.operation,
+    queue: input.queue,
+    tenantCode: input.tenantCode,
+    sourceModule: input.sourceModule,
+    correlationId: input.correlationId,
+    requestOrigin: input.requestOrigin,
+    run: async () => input.run(),
+  });
 }
 
 export function resolveS3ClientForStorageConfig(storageConfig: any, overrideBucket?: string) {
@@ -382,7 +416,12 @@ export async function testS3StorageConnection(storageConfig: any) {
   };
 
   try {
-    await client.send(new HeadBucketCommand({ Bucket: bucket }));
+    await sendS3Command({
+      operation: 'HEAD',
+      queue: 'foreground',
+      sourceModule: 'storage-connection-test',
+      run: () => client.send(new HeadBucketCommand({ Bucket: bucket })),
+    });
     steps.bucketAccess = { status: 'PASS', message: `Bucket ${bucket} is reachable` };
   } catch (error: any) {
     const message = String(error?.message || 'HeadBucket failed');
@@ -390,12 +429,17 @@ export async function testS3StorageConnection(storageConfig: any) {
   }
 
   try {
-    await client.send(new PutObjectCommand({
-      Bucket: bucket,
-      Key: testObjectKey,
-      Body: payload,
-      ContentType: 'text/plain; charset=utf-8',
-    }));
+    await sendS3Command({
+      operation: 'PUT',
+      queue: 'foreground',
+      sourceModule: 'storage-connection-test',
+      run: () => client.send(new PutObjectCommand({
+        Bucket: bucket,
+        Key: testObjectKey,
+        Body: payload,
+        ContentType: 'text/plain; charset=utf-8',
+      })),
+    });
     steps.upload = { status: 'PASS', message: `Uploaded to ${testObjectKey}` };
   } catch (error: any) {
     const message = String(error?.message || 'Upload failed');
@@ -404,10 +448,15 @@ export async function testS3StorageConnection(storageConfig: any) {
 
   if (steps.upload.status === 'PASS') {
     try {
-      const response = await client.send(new GetObjectCommand({
-        Bucket: bucket,
-        Key: testObjectKey,
-      }));
+      const response = await sendS3Command({
+        operation: 'GET',
+        queue: 'foreground',
+        sourceModule: 'storage-connection-test',
+        run: () => client.send(new GetObjectCommand({
+          Bucket: bucket,
+          Key: testObjectKey,
+        })),
+      });
       const body = response.Body as any;
       const output = body && typeof body.transformToByteArray === 'function'
         ? Buffer.from(await body.transformToByteArray())
@@ -432,10 +481,15 @@ export async function testS3StorageConnection(storageConfig: any) {
 
   if (steps.upload.status === 'PASS') {
     try {
-      await client.send(new DeleteObjectCommand({
-        Bucket: bucket,
-        Key: testObjectKey,
-      }));
+      await sendS3Command({
+        operation: 'DELETE',
+        queue: 'foreground',
+        sourceModule: 'storage-connection-test',
+        run: () => client.send(new DeleteObjectCommand({
+          Bucket: bucket,
+          Key: testObjectKey,
+        })),
+      });
       steps.delete = { status: 'PASS', message: `Deleted ${testObjectKey}` };
     } catch (error: any) {
       const message = String(error?.message || 'Delete failed');
@@ -517,7 +571,94 @@ async function uploadS3File(options: UploadLocalFileOptions, storageConfig: any)
     ContentType: mimeType,
   });
 
-  await client.send(putCommand);
+  const storageMode = resolveStorageMode(storageConfig, 's3');
+  if (storageMode === 'S3_WRITE_BACK') {
+    const pending = await writePendingFile({
+      tenantCode,
+      objectKey: key,
+      checksum,
+      buffer: payload,
+    });
+
+    const uploadedByRef = normalizeRelationRef(options.uploadedBy);
+    const storageConfigRef = normalizeRelationRef(options.tenant?.storageDefaultConfigId);
+    const basePublicUrl = toText(s3Settings.publicBaseUrl || storageConfig?.publicBaseUrl || '').trim();
+    const url = basePublicUrl
+      ? `${basePublicUrl.replace(/\/+$/, '')}/${key.replace(/^\/+/, '')}`
+      : `s3://${bucket}/${key}`;
+
+    const created = await strapi.db.connection.transaction(async (trx: any) => {
+      const fileAsset = await strapi.db.query(FILE_ASSET_UID).create({
+        data: {
+          tenant: tenantId,
+          storageConfig: storageConfigRef || null,
+          moduleKey,
+          entityType: toText(options.entityType) || null,
+          entityId: toText(options.entityId) || null,
+          originalName,
+          fileName,
+          extension: extension || null,
+          mimeType,
+          size: String(size),
+          checksum,
+          provider: 's3',
+          relativePath: key,
+          url,
+          uploadedBy: uploadedByRef || null,
+          isPublic: options.isPublic !== false,
+          status: 'ACTIVE',
+          storageSyncStatus: 'PENDING',
+          pendingRelativePath: pending.pendingRelativePath,
+          storageSyncUpdatedAt: new Date().toISOString(),
+          metadata: {
+            provider: 's3',
+            bucket,
+            objectKey: key,
+            endpoint,
+            region,
+            forcePathStyle: s3Settings.forcePathStyle,
+            credentialRef: s3Settings.credentialRef,
+            storageConfigId: storageConfigRef || null,
+            tenantCode,
+            moduleKey: safeModuleKey,
+            storageMode,
+            acceptedDurableAt: new Date().toISOString(),
+          },
+        },
+        populate: {
+          tenant: { select: ['id', 'code', 'name'] },
+          storageConfig: { select: ['id', 'name', 'provider'] },
+          uploadedBy: { select: ['id', 'username', 'email'] },
+        },
+        transacting: trx,
+      } as any);
+
+      await enqueueStorageSyncJob({
+        trx,
+        tenantId: Number(tenantId),
+        fileAssetId: Number(fileAsset.id),
+        storageConfigId: storageConfigRef ? Number(storageConfigRef) : null,
+        storageConfigMode: storageMode,
+        objectKey: key,
+        pendingRelativePath: pending.pendingRelativePath,
+        checksum,
+        fileSize: pending.size,
+        operation: 'UPLOAD',
+        priority: 100,
+      });
+
+      return fileAsset;
+    });
+    return created;
+  }
+
+  await sendS3Command({
+    operation: 'PUT',
+    queue: 'foreground',
+    tenantCode,
+    sourceModule: moduleKey,
+    run: () => client.send(putCommand),
+  });
 
   const uploadedByRef = normalizeRelationRef(options.uploadedBy);
   const storageConfigRef = normalizeRelationRef(options.tenant?.storageDefaultConfigId);
@@ -557,6 +698,7 @@ async function uploadS3File(options: UploadLocalFileOptions, storageConfig: any)
           storageConfigId: storageConfigRef || null,
           tenantCode,
           moduleKey: safeModuleKey,
+          storageMode,
         },
       },
       populate: {
@@ -569,7 +711,13 @@ async function uploadS3File(options: UploadLocalFileOptions, storageConfig: any)
     return created;
   } catch (error) {
     try {
-      await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+      await sendS3Command({
+        operation: 'DELETE',
+        queue: 'foreground',
+        tenantCode,
+        sourceModule: moduleKey,
+        run: () => client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key })),
+      });
     } catch {
       // ignore cleanup errors
     }
@@ -582,13 +730,20 @@ export async function uploadLocalFile(options: UploadLocalFileOptions) {
   const tenantCode = sanitizeSegment(options.tenant?.code, 'tenant');
   const storageConfig = await resolveDefaultTenantStorageConfig(options.tenant);
   const provider = toText(storageConfig?.provider || resolveStorageProvider()).toLowerCase() || 'local';
+  const storageMode = resolveStorageMode(storageConfig, provider);
+   const payload = await readUploadedFileBuffer(options.file);
+   const checksum = crypto.createHash('sha256').update(payload).digest('hex');
+   const existing = await findFileAssetByTenantChecksum(tenantId, checksum);
+   if (existing?.id) {
+     return existing;
+   }
   await ensureTenantStorageQuota(storageConfig, getFileSize(options.file));
 
-  if (provider === 's3') {
+  if (provider === 's3' && storageMode !== 'LOCAL') {
     return uploadS3File(options, storageConfig);
   }
 
-  if (provider !== 'local') {
+  if (provider !== 'local' && storageMode !== 'LOCAL') {
     throw new Error(`Unsupported storage provider: ${provider}`);
   }
   if (!tenantId) {
@@ -634,8 +789,6 @@ export async function uploadLocalFile(options: UploadLocalFileOptions) {
   }
 
   await fs.mkdir(absoluteDir, { recursive: true });
-  const payload = await readUploadedFileBuffer(file);
-  const checksum = crypto.createHash('sha256').update(payload).digest('hex');
   await fs.writeFile(absolutePath, payload);
 
   const uploadedByRef = normalizeRelationRef(options.uploadedBy);
@@ -661,6 +814,10 @@ export async function uploadLocalFile(options: UploadLocalFileOptions) {
         uploadedBy: uploadedByRef || null,
         isPublic: options.isPublic !== false,
         status: 'ACTIVE',
+        storageSyncStatus: 'SYNCED',
+        pendingRelativePath: null,
+        storageSyncErrorCode: null,
+        storageSyncUpdatedAt: new Date().toISOString(),
         metadata: options.metadata ?? null,
       },
       populate: {
@@ -688,8 +845,374 @@ export async function uploadLocalFiles(optionsList: UploadLocalFileOptions[]) {
   return results
 }
 
+export async function findFileAssetByTenantChecksum(tenantId: number | string, checksum: string) {
+  if (!tenantId || !toText(checksum)) return null;
+
+  return strapi.db.query(FILE_ASSET_UID).findOne({
+    where: {
+      tenant: tenantId,
+      checksum: toText(checksum),
+      status: {
+        $ne: 'DELETED',
+      },
+    },
+    populate: {
+      tenant: { select: ['id', 'code', 'name'] },
+      storageConfig: { select: ['id', 'name', 'provider'] },
+    },
+  });
+}
+
+export async function findFileAssetByTenantObjectKey(tenantId: number | string, objectKey: string) {
+  if (!tenantId || !toText(objectKey)) return null;
+
+  return strapi.db.query(FILE_ASSET_UID).findOne({
+    where: {
+      tenant: tenantId,
+      relativePath: toText(objectKey),
+      status: {
+        $ne: 'DELETED',
+      },
+    },
+  });
+}
+
+export async function headS3ObjectAtKey(tenant: { id?: number | string | null; code?: string | null; storageDefaultConfigId?: number | string | null }, objectKey: string) {
+  const tenantId = normalizeRelationRef(tenant?.id);
+  const key = toText(objectKey).replace(/^\/+/, '');
+  if (!tenantId || !key) {
+    throw new Error('tenant and objectKey are required');
+  }
+
+  const storageConfig = await resolveDefaultTenantStorageConfig(tenant);
+  if (!storageConfig || toText(storageConfig.provider).toLowerCase() !== 's3') {
+    return { status: 'NOT_S3', exists: false };
+  }
+
+  const settings = readS3ConfigFromStorage(storageConfig);
+  const { client, bucket } = buildS3ClientFromSettings({
+    endpoint: settings.endpoint,
+    region: settings.region,
+    bucket: settings.bucket,
+    forcePathStyle: settings.forcePathStyle,
+    credentialRef: settings.credentialRef,
+  });
+
+  try {
+    const result = await sendS3Command({
+      operation: 'HEAD',
+      queue: 'background',
+      tenantCode: toText(tenant?.code) || null,
+      sourceModule: 'storage-head',
+      run: () => client.send(new HeadObjectCommand({ Bucket: bucket, Key: key })),
+    });
+    return {
+      status: 'SUCCESS',
+      exists: true,
+      size: Number(result?.ContentLength || 0),
+      mimeType: toText(result?.ContentType) || 'application/octet-stream',
+      bucket,
+      objectKey: key,
+      metadata: result?.Metadata || {},
+    };
+  } catch (error: any) {
+    const name = toText(error?.name);
+    const status = Number(error?.$metadata?.httpStatusCode || 0);
+    if (name === 'NotFound' || status === 404) {
+      return {
+        status: 'NOT_FOUND',
+        exists: false,
+        bucket,
+        objectKey: key,
+      };
+    }
+    return {
+      status: 'ERROR',
+      exists: false,
+      error: error,
+      bucket,
+      objectKey: key,
+    };
+  }
+}
+
+export async function registerExistingS3Object(options: {
+  tenant: { id?: number | string | null; code?: string | null; storageDefaultConfigId?: number | string | null };
+  objectKey: string;
+  originalName: string;
+  mimeType?: string;
+  size?: number;
+  moduleKey: string;
+  uploadedBy?: unknown;
+  isPublic?: boolean;
+  metadata?: unknown;
+}) {
+  const tenantId = normalizeRelationRef(options.tenant?.id);
+  const tenantCode = sanitizeSegment(options.tenant?.code, 'tenant');
+  const objectKey = toText(options.objectKey).replace(/^\/+/, '');
+  if (!tenantId || !objectKey) throw new Error('tenant and objectKey are required');
+
+  const storageConfig = await resolveDefaultTenantStorageConfig(options.tenant);
+  const settings = readS3ConfigFromStorage(storageConfig);
+  const basePublicUrl = toText(settings.publicBaseUrl).replace(/\/+$/, '');
+  const url = basePublicUrl
+    ? `${basePublicUrl}/${objectKey}`
+    : `s3://${settings.bucket}/${objectKey}`;
+  const existing = await findFileAssetByTenantObjectKey(tenantId, objectKey);
+  if (existing?.id) return existing;
+
+  const originalName = getOriginalFileName({ originalFilename: options.originalName });
+  const fileName = path.posix.basename(objectKey) || originalName;
+  const extension = getFileExtension(fileName, toText(options.mimeType));
+
+  return strapi.db.query(FILE_ASSET_UID).create({
+    data: {
+      tenant: tenantId,
+      storageConfig: normalizeRelationRef(storageConfig?.id) || null,
+      moduleKey: validateModuleKey(options.moduleKey),
+      entityType: null,
+      entityId: null,
+      originalName,
+      fileName,
+      extension: extension ? extension.replace(/^\./, '') : null,
+      mimeType: toText(options.mimeType) || 'application/octet-stream',
+      size: String(Math.max(0, Number(options.size || 0))),
+      provider: 's3',
+      relativePath: objectKey,
+      url,
+      uploadedBy: normalizeRelationRef(options.uploadedBy) || null,
+      isPublic: options.isPublic !== false,
+      status: 'ACTIVE',
+      storageSyncStatus: 'SYNCED',
+      pendingRelativePath: null,
+      storageSyncErrorCode: null,
+      storageSyncUpdatedAt: new Date().toISOString(),
+      metadata: options.metadata ?? {
+        provider: 's3',
+        bucket: settings.bucket,
+        objectKey,
+        tenantCode,
+      },
+    },
+  });
+}
+
+export async function uploadBufferAtObjectKey(options: {
+  tenant: { id?: number | string | null; code?: string | null; storageDefaultConfigId?: number | string | null };
+  objectKey: string;
+  buffer: Buffer;
+  originalName: string;
+  mimeType: string;
+  moduleKey: string;
+  uploadedBy?: unknown;
+  isPublic?: boolean;
+  metadata?: unknown;
+  forceObjectKey?: boolean;
+}) {
+  const tenantId = normalizeRelationRef(options.tenant?.id);
+  const tenantCode = sanitizeSegment(options.tenant?.code, 'tenant');
+  const objectKey = toText(options.objectKey).replace(/^\/+/, '');
+  if (!tenantId || !objectKey) throw new Error('tenant and objectKey are required');
+  if (!Buffer.isBuffer(options.buffer)) throw new Error('buffer is required');
+
+  const storageConfig = await resolveDefaultTenantStorageConfig(options.tenant);
+  const provider = toText(storageConfig?.provider || resolveStorageProvider()).toLowerCase() || 'local';
+  const payload = options.buffer;
+  const checksum = crypto.createHash('sha256').update(payload).digest('hex');
+  if (!options.forceObjectKey) {
+    const existing = await findFileAssetByTenantChecksum(tenantId, checksum);
+    if (existing?.id) return existing;
+  }
+
+  if (provider === 's3') {
+    const settings = readS3ConfigFromStorage(storageConfig);
+    const storageMode = resolveStorageMode(storageConfig, 's3');
+    const { client, bucket, endpoint, region } = buildS3ClientFromSettings({
+      endpoint: settings.endpoint,
+      region: settings.region,
+      bucket: settings.bucket,
+      forcePathStyle: settings.forcePathStyle,
+      credentialRef: settings.credentialRef,
+    });
+
+    if (storageMode === 'S3_WRITE_BACK') {
+      const pending = await writePendingFile({
+        tenantCode,
+        objectKey,
+        checksum,
+        buffer: payload,
+      });
+
+      const basePublicUrl = toText(settings.publicBaseUrl).replace(/\/+$/, '');
+      const url = basePublicUrl
+        ? `${basePublicUrl}/${objectKey}`
+        : `s3://${bucket}/${objectKey}`;
+      const fileName = path.posix.basename(objectKey) || getOriginalFileName({ originalFilename: options.originalName });
+      const extension = getFileExtension(fileName, options.mimeType);
+
+      return strapi.db.connection.transaction(async (trx: any) => {
+        const created = await strapi.db.query(FILE_ASSET_UID).create({
+          data: {
+            tenant: tenantId,
+            storageConfig: normalizeRelationRef(storageConfig?.id) || null,
+            moduleKey: validateModuleKey(options.moduleKey),
+            originalName: getOriginalFileName({ originalFilename: options.originalName }),
+            fileName,
+            extension: extension ? extension.replace(/^\./, '') : null,
+            mimeType: options.mimeType,
+            size: String(payload.length),
+            checksum,
+            provider: 's3',
+            relativePath: objectKey,
+            url,
+            uploadedBy: normalizeRelationRef(options.uploadedBy) || null,
+            isPublic: options.isPublic !== false,
+            status: 'ACTIVE',
+            storageSyncStatus: 'PENDING',
+            pendingRelativePath: pending.pendingRelativePath,
+            storageSyncUpdatedAt: new Date().toISOString(),
+            metadata: {
+              provider: 's3',
+              bucket,
+              objectKey,
+              endpoint,
+              region,
+              tenantCode,
+              credentialRef: settings.credentialRef,
+              forcePathStyle: settings.forcePathStyle,
+              storageMode,
+              ...normalizePlainObject(options.metadata),
+            },
+          },
+          transacting: trx,
+        } as any);
+
+        await enqueueStorageSyncJob({
+          trx,
+          tenantId: Number(tenantId),
+          fileAssetId: Number(created.id),
+          storageConfigId: normalizeRelationRef(storageConfig?.id) ? Number(normalizeRelationRef(storageConfig?.id)) : null,
+          storageConfigMode: storageMode,
+          objectKey,
+          pendingRelativePath: pending.pendingRelativePath,
+          checksum,
+          fileSize: pending.size,
+          operation: 'UPLOAD',
+          priority: 100,
+        });
+        return created;
+      });
+    }
+
+    await sendS3Command({
+      operation: 'PUT',
+      queue: 'background',
+      tenantCode,
+      sourceModule: toText(options.moduleKey) || 'storage',
+      run: () => client.send(new PutObjectCommand({
+        Bucket: bucket,
+        Key: objectKey,
+        Body: payload,
+        ContentType: options.mimeType,
+      })),
+    });
+
+    const basePublicUrl = toText(settings.publicBaseUrl).replace(/\/+$/, '');
+    const url = basePublicUrl
+      ? `${basePublicUrl}/${objectKey}`
+      : `s3://${bucket}/${objectKey}`;
+    const fileName = path.posix.basename(objectKey) || getOriginalFileName({ originalFilename: options.originalName });
+    const extension = getFileExtension(fileName, options.mimeType);
+
+    return strapi.db.query(FILE_ASSET_UID).create({
+      data: {
+        tenant: tenantId,
+        storageConfig: normalizeRelationRef(storageConfig?.id) || null,
+        moduleKey: validateModuleKey(options.moduleKey),
+        originalName: getOriginalFileName({ originalFilename: options.originalName }),
+        fileName,
+        extension: extension ? extension.replace(/^\./, '') : null,
+        mimeType: options.mimeType,
+        size: String(payload.length),
+        checksum,
+        provider: 's3',
+        relativePath: objectKey,
+        url,
+        uploadedBy: normalizeRelationRef(options.uploadedBy) || null,
+        isPublic: options.isPublic !== false,
+        status: 'ACTIVE',
+        storageSyncStatus: 'SYNCED',
+        pendingRelativePath: null,
+        storageSyncErrorCode: null,
+        storageSyncUpdatedAt: new Date().toISOString(),
+        metadata: {
+          provider: 's3',
+          bucket,
+          objectKey,
+          endpoint,
+          region,
+          tenantCode,
+          credentialRef: settings.credentialRef,
+          forcePathStyle: settings.forcePathStyle,
+          storageMode,
+          ...normalizePlainObject(options.metadata),
+        },
+      },
+    });
+  }
+
+  if (provider !== 'local') {
+    throw new Error(`Unsupported storage provider: ${provider}`);
+  }
+
+  const relativePath = objectKey || path.posix.join('tenants', tenantCode, 'article-import', path.posix.basename(options.originalName));
+  const storageRoot = resolveStorageRoot();
+  const absolutePath = path.join(storageRoot, ...relativePath.split('/'));
+  await fs.mkdir(path.dirname(absolutePath), { recursive: true });
+  await fs.writeFile(absolutePath, payload);
+
+  const fileName = path.posix.basename(relativePath);
+  const extension = getFileExtension(fileName, options.mimeType);
+  const url = `/storage/${relativePath.replace(/\\/g, '/')}`;
+
+  try {
+    return await strapi.db.query(FILE_ASSET_UID).create({
+      data: {
+        tenant: tenantId,
+        storageConfig: normalizeRelationRef(options.tenant?.storageDefaultConfigId) || null,
+        moduleKey: validateModuleKey(options.moduleKey),
+        originalName: getOriginalFileName({ originalFilename: options.originalName }),
+        fileName,
+        extension: extension ? extension.replace(/^\./, '') : null,
+        mimeType: options.mimeType,
+        size: String(payload.length),
+        checksum,
+        provider: 'local',
+        relativePath,
+        url,
+        uploadedBy: normalizeRelationRef(options.uploadedBy) || null,
+        isPublic: options.isPublic !== false,
+        status: 'ACTIVE',
+        storageSyncStatus: 'SYNCED',
+        pendingRelativePath: null,
+        storageSyncErrorCode: null,
+        storageSyncUpdatedAt: new Date().toISOString(),
+        metadata: options.metadata ?? null,
+      },
+    });
+  } catch (error) {
+    await removeFileIfExists(absolutePath);
+    throw error;
+  }
+}
+
 export default {
   uploadLocalFile,
   uploadLocalFiles,
   testS3StorageConnection,
+  findFileAssetByTenantChecksum,
+  findFileAssetByTenantObjectKey,
+  headS3ObjectAtKey,
+  registerExistingS3Object,
+  uploadBufferAtObjectKey,
 };

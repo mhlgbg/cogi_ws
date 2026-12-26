@@ -9,6 +9,7 @@ import {
 	toPositiveInt,
 	whereByParam,
 } from '../../../utils/tenant-scope';
+import { bridgeTenantFileAssetToUploadFile, bridgeExternalImageUrlToUploadFile } from '../../../utils/file-asset-upload-bridge';
 
 const ARTICLE_UID = 'api::article.article';
 const CATEGORY_UID = 'api::category.category';
@@ -71,6 +72,32 @@ async function validateAuthorTenant(data: GenericRecord, tenantId: number | stri
 	assertEntityTenantMatch(author, tenantId, 'Selected author does not belong to current tenant', ctx);
 }
 
+function normalizeSourceUrl(value: unknown): string {
+	return toText(value).replace(/^https?:\/\/+/i, (match) => match.toLowerCase()).replace(/#.*$/, '').replace(/\/+$/, '');
+}
+
+async function validateSourceUrlUnique(data: GenericRecord, tenantId: number | string, existingDocumentId?: unknown) {
+	const sourceUrl = normalizeSourceUrl(data.sourceUrl);
+	if (!sourceUrl) return;
+
+	const matches = await strapi.db.query(ARTICLE_UID).findMany({
+		where: {
+			sourceUrl,
+			tenant: tenantId,
+		},
+		select: ['id', 'documentId'],
+	});
+
+	const duplicate = (matches || []).find((item: any) => (
+		String(item?.documentId || '') !== String(existingDocumentId || '')
+		&& String(item?.id || '') !== String(existingDocumentId || '')
+	));
+	if (duplicate) {
+		throw new Error('Article from this source URL already exists');
+	}
+	data.sourceUrl = sourceUrl;
+}
+
 function resolveArticlePopulate(ctx: any) {
 	const requestedPopulate = normalizePopulateInput(ctx.query?.populate);
 	const basePopulate: Record<string, unknown> = {
@@ -97,17 +124,115 @@ function resolveArticlePopulate(ctx: any) {
 
 	if (requestedPopulate === true) return basePopulate;
 	if (Array.isArray(requestedPopulate) && requestedPopulate.length > 0) {
-		const mergedPopulate = { ...basePopulate };
-		for (const key of requestedPopulate) {
-			if (!Object.prototype.hasOwnProperty.call(mergedPopulate, key)) {
-				mergedPopulate[key] = true;
+		const selectedPopulate: Record<string, unknown> = {};
+		for (const keyValue of requestedPopulate) {
+			const key = toText(keyValue);
+			if (Object.prototype.hasOwnProperty.call(basePopulate, key)) {
+				selectedPopulate[key] = basePopulate[key];
 			}
 		}
 
-		return mergedPopulate;
+		return Object.keys(selectedPopulate).length > 0 ? selectedPopulate : {};
 	}
 
 	return basePopulate;
+}
+
+async function normalizeMediaRelationRef(value: unknown, tenantId: number | string) {
+	if (value && typeof value === 'object' && !Array.isArray(value) && (value as GenericRecord).kind === 'external') {
+	  const externalUploadId = await bridgeExternalImageUrlToUploadFile(value, tenantId);
+	  if (externalUploadId) return externalUploadId;
+	}
+	const bridgedUploadId = await bridgeTenantFileAssetToUploadFile(value, tenantId);
+	if (bridgedUploadId) return bridgedUploadId;
+	return value;
+}
+
+async function normalizeArticleMediaRelations(data: GenericRecord, tenantId: number | string) {
+	if (Object.prototype.hasOwnProperty.call(data, 'cover')) {
+		data.cover = await normalizeMediaRelationRef(data.cover, tenantId);
+	}
+
+	if (Object.prototype.hasOwnProperty.call(data, 'seoImage')) {
+		data.seoImage = await normalizeMediaRelationRef(data.seoImage, tenantId);
+	}
+
+	if (!Array.isArray(data.blocks)) return;
+
+	const nextBlocks = [];
+	for (const block of data.blocks as GenericRecord[]) {
+		if (!block || typeof block !== 'object') {
+			nextBlocks.push(block);
+			continue;
+		}
+
+		const component = toText((block as GenericRecord).__component);
+		if (component === 'shared.media' && Object.prototype.hasOwnProperty.call(block, 'file')) {
+			nextBlocks.push({
+				...block,
+				file: await normalizeMediaRelationRef((block as GenericRecord).file, tenantId),
+			});
+			continue;
+		}
+
+		if (component === 'shared.slider' && Array.isArray((block as GenericRecord).files)) {
+			const normalizedFiles = [];
+			for (const fileRef of (block as GenericRecord).files as unknown[]) {
+				normalizedFiles.push(await normalizeMediaRelationRef(fileRef, tenantId));
+			}
+			nextBlocks.push({
+				...block,
+				files: normalizedFiles,
+			});
+			continue;
+		}
+
+		nextBlocks.push(block);
+	}
+
+	data.blocks = nextBlocks as unknown as GenericRecord[keyof GenericRecord];
+}
+
+async function resolveBatchFileAssetId(value: unknown): Promise<number | null> {
+	if (!value || typeof value !== 'object') return null;
+	const media = value as GenericRecord;
+	const directId = Number(media.fileAssetId || 0);
+	if (directId > 0) return directId;
+	const providerMetadata = media.provider_metadata || media.providerMetadata;
+	if (providerMetadata && typeof providerMetadata === 'object') {
+		const bridgedId = Number((providerMetadata as GenericRecord).bridgedFromFileAssetId || 0);
+		if (bridgedId > 0) return bridgedId;
+	}
+	return null;
+}
+
+async function resolveBatchRichTextImageRef(src: unknown, tenantId: number | string): Promise<number | null> {
+	const url = toText(src);
+	if (!url) return null;
+	let pathValue = url;
+	try {
+		if (/^https?:\/\//i.test(url)) pathValue = new URL(url).pathname;
+	} catch {
+		return null;
+	}
+	const downloadMatch = pathValue.match(/\/api\/storage\/files\/(\d+)\/download(?:$|[/?])/i);
+	if (downloadMatch) {
+		const fileAssetId = Number(downloadMatch[1]);
+		const fileAsset = await strapi.db.query('api::file-asset.file-asset').findOne({
+			where: mergeTenantWhere({ id: fileAssetId }, tenantId),
+			select: ['id'],
+		});
+		return fileAsset?.id ? Number(fileAsset.id) : null;
+	}
+	if (pathValue.startsWith('/storage/')) {
+		const relativePath = pathValue.slice('/storage/'.length).replace(/\\/g, '/');
+		const fileAsset = await strapi.db.query('api::file-asset.file-asset').findOne({
+			where: mergeTenantWhere({ relativePath: { $eq: relativePath } }, tenantId),
+			select: ['id'],
+		});
+		return fileAsset?.id ? Number(fileAsset.id) : null;
+	}
+	return null;
 }
 
 export default factories.createCoreController(ARTICLE_UID, () => ({
@@ -169,8 +294,14 @@ export default factories.createCoreController(ARTICLE_UID, () => ({
 	async create(ctx) {
 		const tenantId = resolveCurrentTenantId(ctx);
 		const data = resolveRequestData(ctx);
+		try {
+			await normalizeArticleMediaRelations(data, tenantId);
+		} catch (error: any) {
+			return ctx.badRequest(String(error?.message || 'Invalid article media reference'));
+		}
 		await validateCategoryTenant(data, tenantId, ctx);
 		await validateAuthorTenant(data, tenantId, ctx);
+		await validateSourceUrlUnique(data, tenantId);
 		data.tenant = tenantId;
 		delete data.publishedAt;
 
@@ -192,8 +323,14 @@ export default factories.createCoreController(ARTICLE_UID, () => ({
 		}
 
 		const data = resolveRequestData(ctx);
+		try {
+			await normalizeArticleMediaRelations(data, tenantId);
+		} catch (error: any) {
+			return ctx.badRequest(String(error?.message || 'Invalid article media reference'));
+		}
 		await validateCategoryTenant(data, tenantId, ctx);
 		await validateAuthorTenant(data, tenantId, ctx);
+		await validateSourceUrlUnique(data, tenantId, existing.documentId);
 		data.tenant = tenantId;
 		delete data.publishedAt;
 
@@ -205,6 +342,99 @@ export default factories.createCoreController(ARTICLE_UID, () => ({
 		});
 
 		return this.transformResponse(updated);
+	},
+
+	async addMissingCovers(ctx: any) {
+		const tenantId = resolveCurrentTenantId(ctx);
+		const body = ctx.request?.body?.data ?? ctx.request?.body ?? {};
+		const rawIds = Array.isArray(body.documentIds) ? body.documentIds : (Array.isArray(body.ids) ? body.ids : []);
+		const documentIds = Array.from(new Set(rawIds.map((item: unknown) => toText(item)).filter(Boolean))).slice(0, 50);
+		const report = {
+			selected: documentIds.length,
+			added: 0,
+			alreadyHasCover: 0,
+			notFoundImage: 0,
+			errors: 0,
+		};
+
+		for (const documentId of documentIds) {
+			try {
+				const existing = await strapi.db.query(ARTICLE_UID).findOne({
+					where: mergeTenantWhere({ documentId: { $eq: documentId } }, tenantId),
+					select: ['id', 'documentId'],
+				});
+				if (!existing?.documentId) {
+					report.errors += 1;
+					continue;
+				}
+
+				const draft = await strapi.documents(ARTICLE_UID).findOne({
+					documentId: existing.documentId,
+					status: 'draft',
+					populate: resolveArticlePopulate(ctx) as any,
+				});
+				const published = await strapi.documents(ARTICLE_UID).findOne({
+					documentId: existing.documentId,
+					status: 'published',
+					populate: resolveArticlePopulate(ctx) as any,
+				});
+				const target = draft || published;
+				if (!target) {
+					report.errors += 1;
+					continue;
+				}
+				const targetRecord = target as unknown as GenericRecord;
+				if (targetRecord.cover) {
+					report.alreadyHasCover += 1;
+					continue;
+				}
+
+				let fileAssetId: number | null = null;
+				for (const block of (Array.isArray(targetRecord.blocks) ? targetRecord.blocks : []) as GenericRecord[]) {
+					const component = toText(block.__component);
+					if (component === 'shared.media') {
+						fileAssetId = await resolveBatchFileAssetId(block.file);
+					} else if (component === 'shared.slider') {
+						for (const file of (Array.isArray(block.files) ? block.files : []) as unknown[]) {
+							fileAssetId = await resolveBatchFileAssetId(file);
+							if (fileAssetId) break;
+						}
+					} else if (component === 'shared.rich-text') {
+						const html = toText(block.body);
+						const srcMatches = Array.from(html.matchAll(/<img[^>]+src\s*=\s*["']([^"']+)["'][^>]*>/gi));
+						for (const match of srcMatches) {
+							fileAssetId = await resolveBatchRichTextImageRef(match[1], tenantId);
+							if (fileAssetId) break;
+						}
+					}
+					if (fileAssetId) break;
+				}
+				if (!fileAssetId) {
+					report.notFoundImage += 1;
+					continue;
+				}
+
+				if (draft) {
+					await strapi.documents(ARTICLE_UID).update({
+						documentId: existing.documentId,
+						data: { cover: `fa:${fileAssetId}` } as any,
+						status: 'draft',
+					});
+				}
+				if (published) {
+					await strapi.documents(ARTICLE_UID).update({
+						documentId: existing.documentId,
+						data: { cover: `fa:${fileAssetId}` } as any,
+						status: 'published',
+					});
+				}
+				report.added += 1;
+			} catch (error: any) {
+				strapi.log.error(`[article.addMissingCovers] document=${documentId} error=${String(error?.message || error)}`);
+				report.errors += 1;
+			}
+		}
+		ctx.body = { success: true, data: report };
 	},
 
 	async delete(ctx) {

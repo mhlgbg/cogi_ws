@@ -217,6 +217,62 @@ async function callOpenAiChatCompletion(input: {
   }
 }
 
+export async function generateArticleEdit(input: {
+  tenantId: unknown;
+  title?: unknown;
+  html: unknown;
+  mode: unknown;
+  instruction?: unknown;
+}) {
+  const tenantId = toPositiveInt(input?.tenantId);
+  if (!tenantId) return null;
+
+  const assistant = await findEnabledAssistant(tenantId);
+  if (!assistant?.id) return null;
+
+  const provider = toText(assistant?.provider).toUpperCase() || 'OPENAI';
+  if (provider !== 'OPENAI') return null;
+
+  const apiKey = toText(process.env.OPENAI_API_KEY);
+  if (!apiKey) return null;
+
+  const mode = toText(input?.mode);
+  const modeInstruction = mode === 'layout'
+    ? 'Chế độ 1: chỉ trình bày đẹp và chuẩn hóa bố cục, tuyệt đối giữ nguyên câu chữ.'
+    : mode === 'rewrite'
+      ? 'Chế độ 2: biên tập câu chữ và cách trình bày nhưng giữ đúng ý nghĩa và thông tin thực tế.'
+      : 'Chế độ 3: biên tập theo yêu cầu riêng của người dùng.';
+
+  const html = toText(input?.html);
+  if (!html) return null;
+
+  const model = toText(assistant?.model) || toText(process.env.OPENAI_DEFAULT_MODEL) || 'gpt-4o-mini';
+  const systemPrompt = [
+    'Bạn là trợ lý biên tập nội dung Article cho tổ chức.',
+    'Trả về HTML hợp lệ của rich-text block.',
+    'Chỉ sử dụng các thẻ: p, br, strong, b, em, i, u, s, sup, sub, h1-h6, ul, ol, li, div, span, blockquote, hr, a, img, figure, figcaption, table, thead, tbody, tfoot, tr, th, td.',
+    'Không thay tên người, chức danh, ngày tháng, số liệu, sự kiện hoặc thông tin thực tế.',
+    'Không tự thêm thông tin không có căn cứ.',
+    'Không thay đổi src/href, chú thích ảnh hoặc mã placeholder Media.',
+    'Không trả về Base64, script, iframe, style hoặc thuộc tính sự kiện.',
+    modeInstruction,
+  ].join('\n');
+
+  const content = await callOpenAiChatCompletion({
+    apiKey,
+    model,
+    temperature: normalizeTemperature(assistant?.temperature),
+    maxTokens: normalizeMaxTokens(assistant?.maxTokens),
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: `Tiêu đề: ${toText(input?.title) || '(không cung cấp)'}\nYêu cầu bổ sung: ${toText(input?.instruction) || '(không có)'}\n\nHTML:\n${html}` },
+    ],
+  });
+
+  if (!content) return null;
+  return { content, provider, model };
+}
+
 export async function generateAssistantReply(input: {
   tenantId: unknown;
   session?: any;

@@ -217,7 +217,15 @@ async function runSeed() {
     console.log(`Found ${tenants.length} tenant(s).`);
   }
 
-  for (const moduleDef of MODULE_DEFINITIONS) {
+  const requestedCodes = new Set(process.argv.slice(2).map((value) => String(value).trim().toLowerCase()).filter(Boolean));
+  const selectedDefinitions = requestedCodes.size > 0
+    ? MODULE_DEFINITIONS.filter((definition) => requestedCodes.has(String(definition?.group?.code || '').trim().toLowerCase()))
+    : MODULE_DEFINITIONS;
+  if (requestedCodes.size > 0 && selectedDefinitions.length === 0) {
+    throw new Error(`No module definition matched: ${Array.from(requestedCodes).join(', ')}`);
+  }
+
+  for (const moduleDef of selectedDefinitions) {
     const label = moduleDef?.group?.code || '(unknown)';
     console.log(`\nSeeding module: ${label}`);
     await seedModule(moduleDef, role, tenants);

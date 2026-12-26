@@ -1,6 +1,7 @@
 import {
   createAiKnowledge,
   deleteAiKnowledge,
+  editArticleWithAi,
   getAiAssistant,
   getAiKnowledgeDetail,
   getTenantIdFromContext,
@@ -82,6 +83,18 @@ function handleError(ctx: any, error: any) {
 }
 
 export default {
+  async editArticle(ctx: any) {
+    const authUser = await requireAuthenticatedUser(ctx);
+    if (!authUser?.id) return;
+
+    try {
+      const data = await editArticleWithAi(ctx.request?.body, getTenantIdFromContext(ctx));
+      ctx.body = { success: true, data };
+    } catch (error: any) {
+      return handleError(ctx, error);
+    }
+  },
+
   async getAssistant(ctx: any) {
     const authUser = await requireAuthenticatedUser(ctx);
     if (!authUser?.id) return;

@@ -5,6 +5,7 @@ const FILE_ASSET_UID = 'api::file-asset.file-asset';
 const TENANT_STORAGE_UID = 'api::tenant-storage.tenant-storage';
 const PROVIDER_VALUES = new Set(['local', 's3', 'minio', 'wasabi', 'azure', 'gcs']);
 const STATUS_VALUES = new Set(['ACTIVE', 'DELETED', 'ARCHIVED']);
+const STORAGE_SYNC_STATUS_VALUES = new Set(['PENDING', 'SYNCING', 'RETRY_WAIT', 'SYNCED', 'FAILED', 'CANCELLED']);
 
 type GenericRecord = Record<string, unknown>;
 
@@ -184,6 +185,11 @@ async function normalizeAndValidateFileAsset(params: { data?: GenericRecord; whe
   const provider = (hasOwn(data, 'provider') ? toText(data.provider) : toText(existing?.provider) || 'local').toLowerCase();
   const status = (hasOwn(data, 'status') ? toText(data.status) : toText(existing?.status) || 'ACTIVE').toUpperCase();
   const metadata = hasOwn(data, 'metadata') ? data.metadata : existing?.metadata;
+  const pendingRelativePath = hasOwn(data, 'pendingRelativePath') ? toText(data.pendingRelativePath) : toText(existing?.pendingRelativePath);
+  const storageObjectVersion = hasOwn(data, 'storageObjectVersion') ? toText(data.storageObjectVersion) : toText(existing?.storageObjectVersion);
+  const storageSyncErrorCode = hasOwn(data, 'storageSyncErrorCode') ? toText(data.storageSyncErrorCode) : toText(existing?.storageSyncErrorCode);
+  const storageSyncUpdatedAt = hasOwn(data, 'storageSyncUpdatedAt') ? data.storageSyncUpdatedAt : existing?.storageSyncUpdatedAt;
+  const storageSyncStatus = (hasOwn(data, 'storageSyncStatus') ? toText(data.storageSyncStatus) : toText(existing?.storageSyncStatus) || 'SYNCED').toUpperCase();
   const lastAccessAt = hasOwn(data, 'lastAccessAt') ? data.lastAccessAt : existing?.lastAccessAt;
   const downloadCountRaw = hasOwn(data, 'downloadCount') ? data.downloadCount : existing?.downloadCount;
   const isPublicRaw = hasOwn(data, 'isPublic') ? data.isPublic : existing?.isPublic;
@@ -230,6 +236,12 @@ async function normalizeAndValidateFileAsset(params: { data?: GenericRecord; whe
   if (!STATUS_VALUES.has(nextStatus)) {
     throw new errors.ApplicationError(`status must be one of: ${Array.from(STATUS_VALUES).join(', ')}`);
   }
+  if (!STORAGE_SYNC_STATUS_VALUES.has(storageSyncStatus)) {
+    throw new errors.ApplicationError(`storageSyncStatus must be one of: ${Array.from(STORAGE_SYNC_STATUS_VALUES).join(', ')}`);
+  }
+  if (pendingRelativePath) {
+    validateLogicalPath(pendingRelativePath, 'pendingRelativePath');
+  }
 
   if (params.isCreate && !code) {
     data.code = await generateUniqueFileAssetCode();
@@ -264,6 +276,11 @@ async function normalizeAndValidateFileAsset(params: { data?: GenericRecord; whe
   data.downloadCount = downloadCount;
   data.lastAccessAt = lastAccessAt || null;
   data.status = nextStatus;
+  data.storageSyncStatus = storageSyncStatus;
+  data.pendingRelativePath = pendingRelativePath || null;
+  data.storageObjectVersion = storageObjectVersion || null;
+  data.storageSyncErrorCode = storageSyncErrorCode || null;
+  data.storageSyncUpdatedAt = storageSyncUpdatedAt || null;
   data.metadata = metadata ?? null;
   data.isPublic = isPublic;
   data.isDeleted = isDeleted;

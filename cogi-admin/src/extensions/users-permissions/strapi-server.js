@@ -173,7 +173,7 @@ module.exports = (plugin) => {
 			const userQueryStartedAt = nowMs();
 			const user = await strapi.db.query(USER_UID).findOne({
 				where: { id: authUser.id },
-				select: ['id', 'username', 'email'],
+				select: ['id', 'username', 'email', 'fullName', 'isPlatformAdmin'],
 			});
 			const userQueryMs = nowMs() - userQueryStartedAt;
 			accumulatedDbMs += userQueryMs;
@@ -310,6 +310,8 @@ module.exports = (plugin) => {
 					id: user.id,
 					username: user.username,
 					email: user.email,
+					fullName: normalizeText(user.fullName) || null,
+					isPlatformAdmin: user.isPlatformAdmin === true,
 				},
 				tenants: tenants.filter(Boolean),
 			};

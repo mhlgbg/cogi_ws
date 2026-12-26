@@ -158,9 +158,12 @@ function formatStorageSettingsPreview(value) {
 }
 
 function createTenantStorageFormState(storageConfig) {
+  const provider = String(storageConfig?.provider || 'local').trim().toLowerCase() || 'local'
+  const fallbackMode = provider === 'local' ? 'LOCAL' : 'S3_SYNC'
   return {
     name: String(storageConfig?.name || ''),
-    provider: String(storageConfig?.provider || 'local').trim().toLowerCase() || 'local',
+    provider,
+    storageMode: String(storageConfig?.storageMode || fallbackMode).trim().toUpperCase() || fallbackMode,
     basePath: String(storageConfig?.basePath || ''),
     publicBaseUrl: String(storageConfig?.publicBaseUrl || ''),
     quotaGB: String(storageConfig?.quotaGB ?? '5'),
@@ -174,6 +177,9 @@ function createTenantStorageFormState(storageConfig) {
 function validateTenantStorageForm(form) {
   if (!String(form?.name || '').trim()) return 'Ten storage config la bat buoc'
   if (!String(form?.basePath || '').trim()) return 'Base path la bat buoc'
+  if (!['LOCAL', 'S3_SYNC', 'S3_WRITE_BACK'].includes(String(form?.storageMode || '').trim().toUpperCase())) {
+    return 'Storage mode khong hop le'
+  }
 
   const quotaGB = String(form?.quotaGB || '').trim()
   if (quotaGB && (!Number.isFinite(Number(quotaGB)) || Number(quotaGB) < 0)) {
@@ -642,6 +648,7 @@ export default function TenantManager() {
       const payload = {
         name: String(storageForm.name || '').trim(),
         provider: String(storageForm.provider || 'local').trim().toLowerCase() || 'local',
+        storageMode: String(storageForm.storageMode || 'S3_SYNC').trim().toUpperCase() || 'S3_SYNC',
         basePath: String(storageForm.basePath || '').trim(),
         publicBaseUrl: String(storageForm.publicBaseUrl || '').trim() || null,
         quotaGB: String(storageForm.quotaGB || '').trim() || null,
@@ -1445,6 +1452,7 @@ export default function TenantManager() {
                   <CTableRow>
                     <CTableHeaderCell>Ten</CTableHeaderCell>
                     <CTableHeaderCell style={{ width: 120 }}>Provider</CTableHeaderCell>
+                    <CTableHeaderCell style={{ width: 140 }}>Storage mode</CTableHeaderCell>
                     <CTableHeaderCell>Base path</CTableHeaderCell>
                     <CTableHeaderCell>Public URL</CTableHeaderCell>
                     <CTableHeaderCell style={{ width: 100 }}>Quota</CTableHeaderCell>
@@ -1457,7 +1465,7 @@ export default function TenantManager() {
                 <CTableBody>
                   {storageConfigs.length === 0 ? (
                     <CTableRow>
-                      <CTableDataCell colSpan={9} className='text-center text-medium-emphasis'>
+                      <CTableDataCell colSpan={10} className='text-center text-medium-emphasis'>
                         Chua co storage config nao.
                       </CTableDataCell>
                     </CTableRow>
@@ -1470,6 +1478,7 @@ export default function TenantManager() {
                         </div>
                       </CTableDataCell>
                       <CTableDataCell>{String(item.provider || '-').toUpperCase()}</CTableDataCell>
+                      <CTableDataCell>{String(item.storageMode || 'S3_SYNC').toUpperCase()}</CTableDataCell>
                       <CTableDataCell>{item.basePath || '-'}</CTableDataCell>
                       <CTableDataCell>{item.publicBaseUrl || '-'}</CTableDataCell>
                       <CTableDataCell>{item.quotaGB || '0'}</CTableDataCell>
@@ -1548,7 +1557,15 @@ export default function TenantManager() {
                       <CFormSelect
                         id='storage-form-provider'
                         value={storageForm.provider}
-                        onChange={(event) => setStorageForm((prev) => ({ ...prev, provider: event.target.value }))}
+                        onChange={(event) => {
+                          const nextProvider = event.target.value
+                          setStorageForm((prev) => {
+                            const nextMode = nextProvider === 'local'
+                              ? 'LOCAL'
+                              : (String(prev?.storageMode || '').toUpperCase() === 'LOCAL' ? 'S3_SYNC' : String(prev?.storageMode || 'S3_SYNC').toUpperCase())
+                            return { ...prev, provider: nextProvider, storageMode: nextMode }
+                          })
+                        }}
                         disabled={Boolean(storageActionKey)}
                       >
                         <option value='local'>Local</option>
@@ -1557,6 +1574,19 @@ export default function TenantManager() {
                         <option value='wasabi'>Wasabi</option>
                         <option value='azure'>Azure Blob</option>
                         <option value='gcs'>Google Cloud Storage</option>
+                      </CFormSelect>
+                    </CCol>
+                    <CCol md={6}>
+                      <CFormLabel htmlFor='storage-form-mode'>Storage mode</CFormLabel>
+                      <CFormSelect
+                        id='storage-form-mode'
+                        value={storageForm.storageMode}
+                        onChange={(event) => setStorageForm((prev) => ({ ...prev, storageMode: event.target.value }))}
+                        disabled={Boolean(storageActionKey)}
+                      >
+                        <option value='LOCAL'>LOCAL</option>
+                        <option value='S3_SYNC'>S3_SYNC</option>
+                        <option value='S3_WRITE_BACK'>S3_WRITE_BACK</option>
                       </CFormSelect>
                     </CCol>
                     <CCol md={6}>

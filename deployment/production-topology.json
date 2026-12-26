@@ -1,0 +1,29 @@
+{
+  "verifiedBy": "Product Owner",
+  "host": "cogi-prod-01",
+  "deploymentRoot": "/opt/cogi/deployment",
+  "backendComposeProject": "backend",
+  "backendService": "cogi-backend",
+  "frontendComposeProject": "nginx",
+  "frontendService": "cogi-frontend",
+  "gatewayService": "cogi-nginx-gateway",
+  "backendCompose": "/opt/cogi/backend/docker-compose.backend.yml",
+  "frontendCompose": "/opt/cogi/nginx/docker-compose.phase2.yml",
+  "backendEnv": "/etc/cogi/backend/backend.env",
+  "nginxEnv": "/etc/cogi/nginx/nginx.env",
+  "postgresContainer": "cogi-postgres",
+  "databaseName": "cogi_framework",
+  "databaseSchema": "public",
+  "databaseUser": "cogi_user",
+  "postgresAdminUser": "postgres",
+  "postgresSystemIdentifier": "7716819478870753318",
+  "currentBackendImage": "cogi-backend:phase1",
+  "currentFrontendImage": "cogi-frontend:phase2",
+  "databaseSizeMb": 4617,
+  "availableDiskGb": 146,
+  "excludedResources": [
+    "cogi_framework_before_cutover",
+    "cogi-postgres-verify",
+    "staging containers"
+  ]
+}

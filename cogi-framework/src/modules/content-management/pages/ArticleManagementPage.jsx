@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
   CAlert,
+  CBadge,
   CButton,
   CCard,
   CCardBody,
@@ -20,23 +21,21 @@ import {
   CPaginationItem,
   CRow,
   CSpinner,
-  CTable,
-  CTableBody,
-  CTableDataCell,
-  CTableHead,
-  CTableHeaderCell,
-  CTableRow,
 } from '@coreui/react'
 import {
   createArticle,
   deleteArticle,
+  editArticleWithAi,
   getArticleById,
   getArticles,
   getMediaUrl,
   getRelationId,
+  batchAddMissingArticleCovers,
+  previewArticleImport,
   updateArticle,
   uploadMediaFiles,
 } from '../services/articleService'
+import TenantImagePicker from '../components/TenantImagePicker'
 import SimpleHtmlEditor from '../../admission-management/components/SimpleHtmlEditor'
 import { createAuthor, getAuthors } from '../services/authorService'
 import { createCategory, getCategories } from '../services/categoryService'
@@ -214,10 +213,59 @@ function getFileLabel(file, fallback) {
   return file?.name || file?.alternativeText || file?.caption || fallback
 }
 
+function extractContextImages(blocks) {
+  const images = []
+  for (const block of Array.isArray(blocks) ? blocks : []) {
+    if (block?.__component === 'shared.media') {
+      if (block.file) images.push(block.file)
+      continue
+    }
+    if (block?.__component === 'shared.slider') {
+      images.push(...(Array.isArray(block.files) ? block.files.filter(Boolean) : []))
+      continue
+    }
+    if (block?.__component === 'shared.rich-text' && typeof DOMParser !== 'undefined') {
+      const documentNode = new DOMParser().parseFromString(String(block.body || ''), 'text/html')
+      documentNode.querySelectorAll('img').forEach((node) => {
+        const src = String(node.getAttribute('src') || '').trim()
+        if (src) images.push({ kind: 'external', url: src, name: node.getAttribute('alt') || 'Ảnh trong bài viết' })
+      })
+    }
+  }
+  return images
+}
+
+function extractFirstValidImage(blocks) {
+  for (const block of Array.isArray(blocks) ? blocks : []) {
+    if (block?.__component === 'shared.media' && block.file) return block.file
+    if (block?.__component === 'shared.slider') {
+      const file = (Array.isArray(block.files) ? block.files : []).find(Boolean)
+      if (file) return file
+    }
+    if (block?.__component === 'shared.rich-text' && typeof DOMParser !== 'undefined') {
+      const documentNode = new DOMParser().parseFromString(String(block.body || ''), 'text/html')
+      const nodes = Array.from(documentNode.querySelectorAll('img[src]'))
+      for (const node of nodes) {
+        const src = String(node?.getAttribute('src') || '').trim()
+        const alt = String(node?.getAttribute('alt') || '').toLower()
+        const className = String(node?.getAttribute('class') || '').toLower()
+        const width = Number(node?.getAttribute('width') || 0)
+        const height = Number(node?.getAttribute('height') || 0)
+        const suspiciousName = /(logo|icon|favicon|pixel|spacer)/i.test(`${src} ${alt} ${className}`)
+        if (src && !/^javascript:/i.test(src) && !suspiciousName && !(width === 1 || height === 1)) {
+          return { kind: 'external', url: src, name: node?.getAttribute('alt') || 'Ảnh trong bài viết' }
+        }
+      }
+    }
+  }
+  return null
+}
+
 function normalizeArticleForm(article) {
   return {
     title: article?.title || '',
     slug: article?.slug || '',
+    sourceUrl: article?.sourceUrl || '',
     description: article?.description || '',
     seoTitle: article?.seoTitle || '',
     seoDescription: article?.seoDescription || '',
@@ -235,6 +283,7 @@ function getDefaultArticleForm() {
   return {
     title: '',
     slug: '',
+    sourceUrl: '',
     description: '',
     seoTitle: '',
     seoDescription: '',
@@ -246,12 +295,6 @@ function getDefaultArticleForm() {
     publishedAt: null,
     blocks: [createEmptyBlock('shared.rich-text')],
   }
-}
-
-function extractSummary(article) {
-  const blocksCount = Array.isArray(article?.blocks) ? article.blocks.length : 0
-  const statusText = String(article?.statusLabel || (article?.publishedAt ? 'Published' : 'Draft')).trim()
-  return `${statusText} • ${blocksCount} block${blocksCount === 1 ? '' : 's'}`
 }
 
 export default function ArticleManagementPage() {
@@ -277,6 +320,7 @@ export default function ArticleManagementPage() {
     current: null,
     pendingFile: null,
     changed: false,
+    importedFileAssetId: null,
   })
   const [seoImageState, setSeoImageState] = useState({
     current: null,
@@ -294,6 +338,22 @@ export default function ArticleManagementPage() {
   const [showCategoryModal, setShowCategoryModal] = useState(false)
   const [quickCategoryLoading, setQuickCategoryLoading] = useState(false)
   const [quickCategoryForm, setQuickCategoryForm] = useState({ name: '', slug: '', description: '' })
+  const [showImportModal, setShowImportModal] = useState(false)
+  const [importUrl, setImportUrl] = useState('')
+  const [importLoading, setImportLoading] = useState(false)
+  const [importError, setImportError] = useState('')
+  const [showAiModal, setShowAiModal] = useState(false)
+  const [aiBlockId, setAiBlockId] = useState(null)
+  const [aiMode, setAiMode] = useState('layout')
+  const [aiInstruction, setAiInstruction] = useState('')
+  const [aiOriginalHtml, setAiOriginalHtml] = useState('')
+  const [aiDraftHtml, setAiDraftHtml] = useState('')
+  const [aiLoading, setAiLoading] = useState(false)
+  const [aiError, setAiError] = useState('')
+  const [showCoverPicker, setShowCoverPicker] = useState(false)
+  const [showSeoPicker, setShowSeoPicker] = useState(false)
+  const [selectedArticleIds, setSelectedArticleIds] = useState([])
+  const [batchCoverLoading, setBatchCoverLoading] = useState(false)
 
   const total = meta?.pagination?.total ?? 0
   const pageCount = meta?.pagination?.pageCount ?? 1
@@ -345,6 +405,10 @@ export default function ArticleManagementPage() {
 
       setAuthors(authorRes?.data || [])
       setCategories(categoryRes?.data || [])
+      return {
+        authors: authorRes?.data || [],
+        categories: categoryRes?.data || [],
+      }
     } catch (relationError) {
       setError(getApiMessage(relationError, 'Không tải được author/category cho article'))
     } finally {
@@ -363,6 +427,7 @@ export default function ArticleManagementPage() {
       current: null,
       pendingFile: null,
       changed: false,
+      importedFileAssetId: null,
     })
     setSeoImageState({
       current: null,
@@ -375,7 +440,13 @@ export default function ArticleManagementPage() {
     setEditingId(null)
     resetArticleForm()
     setShowModal(true)
-    await loadRelations()
+    const relations = await loadRelations()
+    const tenantCode = String(localStorage.getItem('tenantCode') || '').trim()
+    const userId = String(localStorage.getItem('tenantId') || localStorage.getItem('userTenantId') || 'user')
+    const recentId = String(localStorage.getItem(`article:lastCategory:${tenantCode}:${userId}`) || '').trim()
+    if (recentId && (relations?.categories || []).some((item) => String(item.id) === recentId)) {
+      setFormData((prev) => ({ ...prev, categoryId: recentId }))
+    }
   }
 
   async function openEditModal(item) {
@@ -395,6 +466,7 @@ export default function ArticleManagementPage() {
         current: article?.cover || null,
         pendingFile: null,
         changed: false,
+        importedFileAssetId: null,
       })
       setSeoImageState({
         current: article?.seoImage || null,
@@ -467,6 +539,104 @@ export default function ArticleManagementPage() {
         blocks: nextBlocks,
       }
     })
+  }
+
+  function applyCoverSelection(selection) {
+    if (!selection) return
+    const fileAssetId = Number(selection.fileAssetId || 0) || null
+    if (fileAssetId) {
+      setCoverState({
+        current: {
+          id: `fa:${fileAssetId}`,
+          fileAssetId,
+          fileAssetRef: `fa:${fileAssetId}`,
+          url: selection.url || '',
+          name: selection.name || 'Cover',
+        },
+        pendingFile: null,
+        changed: true,
+        importedFileAssetId: fileAssetId,
+      })
+      return
+    }
+    if (selection.kind === 'external' || /^https?:\/\//i.test(String(selection.url || ''))) {
+      setCoverState({
+        current: { kind: 'external', url: String(selection.url || '').trim(), name: selection.name || 'Cover URL trực tiếp' },
+        pendingFile: null,
+        changed: true,
+        importedFileAssetId: null,
+      })
+    }
+  }
+
+  function applySeoSelection(selection) {
+    if (!selection) return
+    const fileAssetId = Number(selection.fileAssetId || 0) || null
+    if (fileAssetId) {
+      setSeoImageState({
+        current: {
+          id: `fa:${fileAssetId}`,
+          fileAssetId,
+          fileAssetRef: `fa:${fileAssetId}`,
+          url: selection.url || '',
+          name: selection.name || 'SEO image',
+        },
+        pendingFile: null,
+        changed: true,
+      })
+      return
+    }
+    if (selection.kind === 'external' || /^https?:\/\//i.test(String(selection.url || ''))) {
+      setSeoImageState({
+        current: { kind: 'external', url: String(selection.url || '').trim(), name: selection.name || 'SEO image URL trực tiếp' },
+        pendingFile: null,
+        changed: true,
+      })
+    }
+  }
+
+  function handleGetFirstArticleImage() {
+    const firstImage = extractFirstValidImage(formData.blocks)
+    if (!firstImage) {
+      setError('Không tìm thấy ảnh hợp lệ trong nội dung bài viết')
+      return
+    }
+    if (coverState.current || coverState.pendingFile) {
+      if (!window.confirm('Bài viết đã có Cover. Bạn có muốn thay thế bằng ảnh đầu tiên trong bài?')) return
+    }
+    const fileAssetId = Number(firstImage.fileAssetId || firstImage.id?.replace(/^fa:/i, '') || 0) || null
+    if (fileAssetId) {
+      applyCoverSelection({ kind: 'file-asset', fileAssetId, url: getMediaUrl(firstImage), name: getFileLabel(firstImage, 'Ảnh đầu tiên') })
+    } else {
+      const url = getMediaUrl(firstImage) || String(firstImage.url || firstImage.imageUrl || '').trim()
+      applyCoverSelection({ kind: 'external', url, name: getFileLabel(firstImage, 'Ảnh đầu tiên') })
+    }
+  }
+
+  async function handleBatchMissingCovers() {
+    if (selectedArticleIds.length === 0) {
+      setError('Vui lòng tích chọn ít nhất một bài viết')
+      return
+    }
+    if (!window.confirm(`Bạn đã chọn ${selectedArticleIds.length} bài viết. Xác nhận bổ sung Cover còn thiếu?`)) return
+    setBatchCoverLoading(true)
+    setError('')
+    setSuccess('')
+    try {
+      const report = await batchAddMissingArticleCovers(selectedArticleIds)
+      setSuccess(
+        `Tổng số bài được chọn: ${report?.selected || 0}; `
+        + `đã bổ sung Cover: ${report?.added || 0}; `
+        + `đã có Cover: ${report?.alreadyHasCover || 0}; `
+        + `không tìm thấy ảnh: ${report?.notFoundImage || 0}; `
+        + `lỗi: ${report?.errors || 0}.`
+      )
+      await load()
+    } catch (requestError) {
+      setError(getApiMessage(requestError, 'Không thể bổ sung Cover hàng loạt'))
+    } finally {
+      setBatchCoverLoading(false)
+    }
   }
 
   async function ensureUploadedIds(files, fallbackMessage) {
@@ -554,6 +724,7 @@ export default function ArticleManagementPage() {
     const authorId = String(formData.authorId || '').trim()
     const categoryId = String(formData.categoryId || '').trim()
     const publicAt = fromDatetimeLocalValue(formData.publicAt)
+    const sourceUrl = String(formData.sourceUrl || '').trim()
 
     if (!title) {
       throw new Error('Tiêu đề article không được trống')
@@ -561,6 +732,7 @@ export default function ArticleManagementPage() {
 
     const payload = {
       title,
+      sourceUrl: sourceUrl || null,
       description: description || null,
       seoTitle: seoTitle || null,
       seoDescription: seoDescription || null,
@@ -578,18 +750,158 @@ export default function ArticleManagementPage() {
     if (coverState.pendingFile) {
       const uploadedIds = await ensureUploadedIds([coverState.pendingFile], 'Upload cover thất bại')
       payload.cover = uploadedIds[0] || null
+    } else if (coverState.changed && coverState.current?.kind === 'external') {
+      payload.cover = { kind: 'external', url: coverState.current.url }
+    } else if (!coverState.changed && coverState.importedFileAssetId) {
+      payload.cover = `fa:${coverState.importedFileAssetId}`
     } else if (coverState.changed && !coverState.current) {
       payload.cover = null
+    } else if (coverState.changed && coverState.current?.fileAssetId) {
+      payload.cover = `fa:${coverState.current.fileAssetId}`
     }
 
     if (seoImageState.pendingFile) {
       const uploadedIds = await ensureUploadedIds([seoImageState.pendingFile], 'Upload SEO image thất bại')
       payload.seoImage = uploadedIds[0] || null
+    } else if (seoImageState.changed && seoImageState.current?.kind === 'external') {
+      payload.seoImage = { kind: 'external', url: seoImageState.current.url }
     } else if (seoImageState.changed && !seoImageState.current) {
       payload.seoImage = null
+    } else if (seoImageState.changed && seoImageState.current?.fileAssetId) {
+      payload.seoImage = `fa:${seoImageState.current.fileAssetId}`
     }
 
     return payload
+  }
+
+  async function handleImportArticle() {
+    const url = String(importUrl || '').trim()
+    if (!url) {
+      setImportError('Vui lòng nhập URL Article')
+      return
+    }
+
+    setImportLoading(true)
+    setImportError('')
+
+    try {
+      const result = await previewArticleImport(url)
+      if (!result) throw new Error('Không nhận được dữ liệu nhập Article')
+
+      if (result.exists && result.existingArticle) {
+        setImportError('Article đã tồn tại từ URL nguồn.')
+        setImportLoading(false)
+        setTimeout(() => {
+          openEditModal({
+            documentId: result.existingArticle.documentId,
+            id: result.existingArticle.id,
+          })
+          setShowImportModal(false)
+        }, 100)
+        return
+      }
+
+      const article = result.article
+      if (!article) throw new Error('Nguồn không trả về dữ liệu Article')
+
+      setEditingId(null)
+      setDetailLoading(false)
+      await loadRelations()
+      setFormData({
+        ...getDefaultArticleForm(),
+        title: article.title || '',
+        slug: article.slug || '',
+        sourceUrl: article.sourceUrl || '',
+        description: article.description || '',
+        seoTitle: article.seoTitle || article.title || '',
+        seoDescription: article.seoDescription || '',
+        seoKeywords: article.seoKeywords || '',
+        publicAt: toDatetimeLocalValue(article.publicAt),
+        publishState: 'draft',
+        blocks: [
+          {
+            localId: createLocalId('block'),
+            __component: 'shared.rich-text',
+            body: article.blocks?.[0]?.body || '',
+          },
+        ],
+      })
+      setIsSlugManuallyEdited(false)
+      const importedCoverId = Number(article?.cover?.fileAssetId || String(article?.cover?.fileAssetRef || '').replace(/^fa:/i, '') || 0)
+      const importedCover = article.cover && importedCoverId > 0
+        ? {
+          ...article.cover,
+          id: `fa:${importedCoverId}`,
+          fileAssetId: importedCoverId,
+        }
+        : null
+      setCoverState({
+        current: importedCover,
+        pendingFile: null,
+        changed: false,
+        importedFileAssetId: importedCover?.fileAssetId || null,
+      })
+      setSeoImageState({ current: null, pendingFile: null, changed: false })
+      setShowImportModal(false)
+      setShowModal(true)
+
+      const tenantCode = String(localStorage.getItem('tenantCode') || '').trim()
+      const userId = String(localStorage.getItem('tenantId') || localStorage.getItem('userTenantId') || 'user')
+      const recentId = String(localStorage.getItem(`article:lastCategory:${tenantCode}:${userId}`) || '').trim()
+      if (recentId) {
+        setFormData((prev) => ({ ...prev, categoryId: recentId }))
+      }
+    } catch (importFailure) {
+      setImportError(getApiMessage(importFailure, 'Không thể nhập Article từ URL'))
+    } finally {
+      setImportLoading(false)
+    }
+  }
+
+  function openAiEditor(blockId) {
+    const block = formData.blocks.find((item) => item.localId === blockId)
+    if (!block) return
+    setAiBlockId(blockId)
+    setAiOriginalHtml(String(block.body || ''))
+    setAiDraftHtml('')
+    setAiMode('layout')
+    setAiInstruction('')
+    setAiError('')
+    setShowAiModal(true)
+  }
+
+  async function runAiEdit() {
+    if (!aiBlockId) return
+    setAiLoading(true)
+    setAiError('')
+    setAiDraftHtml('')
+
+    try {
+      const result = await editArticleWithAi({
+        title: formData.title,
+        html: aiOriginalHtml,
+        mode: aiMode,
+        instruction: aiInstruction,
+      })
+      if (!result?.html) throw new Error('AI không trả về HTML hợp lệ')
+      setAiDraftHtml(result.html)
+    } catch (aiFailure) {
+      setAiError(getApiMessage(aiFailure, 'Không thể biên tập bằng AI'))
+    } finally {
+      setAiLoading(false)
+    }
+  }
+
+  function applyAiResult() {
+    const currentBlock = formData.blocks.find((item) => item.localId === aiBlockId)
+    if (!currentBlock) return
+    if (String(currentBlock.body || '') !== aiOriginalHtml) {
+      setAiError('Nội dung editor đã thay đổi. Kết quả AI không được ghi đè tự động.')
+      return
+    }
+    if (!aiDraftHtml) return
+    updateBlock(aiBlockId, (current) => ({ ...current, body: aiDraftHtml }))
+    setShowAiModal(false)
   }
 
   async function handleSubmit() {
@@ -606,6 +918,11 @@ export default function ArticleManagementPage() {
       } else {
         await createArticle(payload, { status: targetStatus })
         setSuccess('Thêm mới article thành công')
+        if (!editingId && payload.category) {
+          const tenantCode = String(localStorage.getItem('tenantCode') || '').trim()
+          const userId = String(localStorage.getItem('tenantId') || localStorage.getItem('userTenantId') || 'user')
+          localStorage.setItem(`article:lastCategory:${tenantCode}:${userId}`, String(payload.category))
+        }
       }
 
       closeModal()
@@ -752,6 +1069,14 @@ export default function ArticleManagementPage() {
             </div>
             <div className='d-flex align-items-center gap-3'>
               <div className='text-body-secondary small'>{fromToText}</div>
+              <CButton color='secondary' variant='outline' onClick={() => {
+                setImportUrl('')
+                setImportError('')
+                setShowImportModal(true)
+              }} disabled={loading}>Nhập từ URL</CButton>
+              <CButton color='warning' variant='outline' onClick={handleBatchMissingCovers} disabled={loading || batchCoverLoading || selectedArticleIds.length === 0}>
+                {batchCoverLoading ? 'Đang bổ sung...' : 'Bổ sung Cover còn thiếu'}
+              </CButton>
               <CButton color='success' onClick={openCreateModal} disabled={loading}>+ Thêm mới</CButton>
             </div>
           </CCardHeader>
@@ -763,64 +1088,92 @@ export default function ArticleManagementPage() {
               </div>
             ) : (
               <>
-                <CTable hover responsive className='mb-3 ai-table'>
-                  <CTableHead>
-                    <CTableRow>
-                      <CTableHeaderCell style={{ width: 70 }}>#</CTableHeaderCell>
-                      <CTableHeaderCell style={{ width: 90 }}>Cover</CTableHeaderCell>
-                      <CTableHeaderCell>Article</CTableHeaderCell>
-                      <CTableHeaderCell style={{ width: 160 }}>Category</CTableHeaderCell>
-                      <CTableHeaderCell style={{ width: 160 }}>Author</CTableHeaderCell>
-                      <CTableHeaderCell style={{ width: 180 }}>Trạng thái</CTableHeaderCell>
-                      <CTableHeaderCell style={{ width: 180 }}>Ngày xuất bản</CTableHeaderCell>
-                      <CTableHeaderCell style={{ width: 220 }}>Cập nhật</CTableHeaderCell>
-                      <CTableHeaderCell style={{ width: 180 }}>Hành động</CTableHeaderCell>
-                    </CTableRow>
-                  </CTableHead>
-                  <CTableBody>
-                    {rows.length === 0 ? (
-                      <CTableRow>
-                        <CTableDataCell colSpan={9} className='text-center text-body-secondary'>Không có dữ liệu</CTableDataCell>
-                      </CTableRow>
-                    ) : rows.map((item, index) => {
-                      const coverUrl = getMediaUrl(item.cover)
-                      const displayDate = item.publicAt || null
+                <div className='article-management-list mb-3' role='list' aria-label='Danh sách bài viết'>
+                  {rows.length === 0 ? (
+                    <div className='article-management-list-empty text-center text-body-secondary'>Không có dữ liệu</div>
+                  ) : rows.map((item, index) => {
+                    const coverUrl = getMediaUrl(item.cover)
+                    const displayDate = item.publicAt || null
+                    const statusText = item.statusLabel || (item.publishedAt ? 'Published' : 'Draft')
+                    const statusColor = item.publishedAt ? 'success' : 'secondary'
+                    const articleKey = String(item.documentId || item.id || '')
 
-                      return (
-                        <CTableRow key={item.documentId || item.id}>
-                          <CTableDataCell>{(page - 1) * pageSize + index + 1}</CTableDataCell>
-                          <CTableDataCell>
-                            {coverUrl ? (
-                              <img
-                                src={coverUrl}
-                                alt={item.title || 'Article'}
-                                style={{ width: 48, height: 48, borderRadius: 12, objectFit: 'cover' }}
-                              />
-                            ) : '-'}
-                          </CTableDataCell>
-                          <CTableDataCell>
-                            <div className='fw-semibold'>{item.title || '-'}</div>
-                            <div className='text-body-secondary small'>{item.slug || '-'}</div>
-                            <div className='text-body-secondary small'>{extractSummary(item)}</div>
-                          </CTableDataCell>
-                          <CTableDataCell>{item.category?.name || '-'}</CTableDataCell>
-                          <CTableDataCell>{item.author?.name || '-'}</CTableDataCell>
-                          <CTableDataCell>
-                            <div>{item.statusLabel || (item.publishedAt ? 'Published' : 'Draft')}</div>
-                          </CTableDataCell>
-                          <CTableDataCell>{formatReadableDateTime(displayDate)}</CTableDataCell>
-                          <CTableDataCell>{formatReadableDateTime(item.updatedAt)}</CTableDataCell>
-                          <CTableDataCell>
-                            <div className='d-flex gap-2'>
-                              <CButton size='sm' color='info' variant='outline' onClick={() => openEditModal(item)}>Sửa</CButton>
-                              <CButton size='sm' color='danger' variant='outline' onClick={() => handleDelete(item.documentId || item.id)}>Xóa</CButton>
+                    return (
+                      <article key={item.documentId || item.id} className='article-management-list-item' role='listitem'>
+                        <div className='pt-1'>
+                          <input
+                            type='checkbox'
+                            aria-label={`Chọn ${item.title || 'bài viết'}`}
+                            checked={selectedArticleIds.includes(articleKey)}
+                            onChange={(event) => setSelectedArticleIds((prev) => event.target.checked
+                              ? Array.from(new Set([...prev, articleKey]))
+                              : prev.filter((value) => value !== articleKey))}
+                          />
+                        </div>
+                        <div className='article-management-list-thumb'>
+                          {coverUrl ? (
+                            <img
+                              src={coverUrl}
+                              alt={item.title || 'Article'}
+                              className='article-management-list-thumb-image'
+                            />
+                          ) : (
+                            <div className='article-management-list-thumb-placeholder' aria-label='Chưa có cover'>
+                              <span aria-hidden='true'>🖼️</span>
                             </div>
-                          </CTableDataCell>
-                        </CTableRow>
-                      )
-                    })}
-                  </CTableBody>
-                </CTable>
+                          )}
+                        </div>
+
+                        <div className='article-management-list-content'>
+                          <div className='article-management-list-title-row'>
+                            <div className='article-management-list-order text-body-secondary'>
+                              #{(page - 1) * pageSize + index + 1}
+                            </div>
+                            <h3 className='article-management-list-title'>{item.title || '-'}</h3>
+                          </div>
+
+                          <div className='article-management-list-slug text-body-secondary small'>{item.slug || '-'}</div>
+
+                          <div className='article-management-list-meta-row'>
+                            <CBadge color={statusColor}>{statusText}</CBadge>
+                            <span className='text-body-secondary'>Category: <strong className='text-body'>{item.category?.name || '-'}</strong></span>
+                            <span className='text-body-secondary'>Author: <strong className='text-body'>{item.author?.name || '-'}</strong></span>
+                          </div>
+
+                          <div className='article-management-list-date-row text-body-secondary small'>
+                            <span>Xuất bản: {formatReadableDateTime(displayDate)}</span>
+                            <span>Cập nhật: {formatReadableDateTime(item.updatedAt)}</span>
+                          </div>
+
+                          <div className='article-management-list-actions'>
+                            <CButton
+                              size='sm'
+                              color='info'
+                              variant='outline'
+                              title='Sửa bài viết'
+                              aria-label='Sửa bài viết'
+                              onClick={() => openEditModal(item)}
+                            >
+                              <span aria-hidden='true' className='me-1'>✏️</span>
+                              Sửa
+                            </CButton>
+                            <CButton
+                              size='sm'
+                              color='danger'
+                              variant='outline'
+                              title='Xóa bài viết'
+                              aria-label='Xóa bài viết'
+                              onClick={() => handleDelete(item.documentId || item.id)}
+                            >
+                              <span aria-hidden='true' className='me-1'>🗑️</span>
+                              Xóa
+                            </CButton>
+                          </div>
+                        </div>
+                      </article>
+                    )
+                  })}
+                </div>
 
                 <div className='d-flex flex-wrap justify-content-between align-items-center gap-2'>
                   <div className='d-flex align-items-center gap-2 ai-form'>
@@ -1050,26 +1403,23 @@ export default function ArticleManagementPage() {
                           <div className='mb-3 text-body-secondary small'>Chưa có cover</div>
                         ) : null}
 
-                        <CFormInput
-                          type='file'
-                          accept='image/*,video/*,.pdf,.doc,.docx'
-                          onChange={(event) => {
-                            const nextFile = event.target.files?.[0] || null
-                            setCoverState((prev) => ({
-                              ...prev,
-                              pendingFile: nextFile,
-                              changed: true,
-                            }))
-                          }}
-                          disabled={formLoading}
-                        />
+                        <CButton size='sm' color='primary' onClick={() => setShowCoverPicker(true)} disabled={formLoading}>
+                          Chọn ảnh Cover
+                        </CButton>
+                        <CButton size='sm' color='secondary' variant='outline' className='ms-2' onClick={handleGetFirstArticleImage} disabled={formLoading}>
+                          Lấy ảnh đầu tiên trong bài
+                        </CButton>
 
                         <div className='d-flex gap-2 mt-3'>
                           <CButton
                             size='sm'
                             color='secondary'
                             variant='outline'
-                            onClick={() => setCoverState((prev) => ({ ...prev, pendingFile: null, changed: prev.changed || Boolean(prev.current) }))}
+                            onClick={() => setCoverState((prev) => ({
+                              ...prev,
+                              pendingFile: null,
+                              changed: prev.importedFileAssetId ? false : (prev.changed || Boolean(prev.current)),
+                            }))}
                             disabled={formLoading || !coverState.pendingFile}
                           >
                             Bỏ file mới chọn
@@ -1078,7 +1428,7 @@ export default function ArticleManagementPage() {
                             size='sm'
                             color='danger'
                             variant='outline'
-                            onClick={() => setCoverState({ current: null, pendingFile: null, changed: true })}
+                            onClick={() => setCoverState({ current: null, pendingFile: null, changed: true, importedFileAssetId: null })}
                             disabled={formLoading || (!coverState.current && !coverState.pendingFile)}
                           >
                             Gỡ cover
@@ -1114,19 +1464,9 @@ export default function ArticleManagementPage() {
                           <div className='mb-3 text-body-secondary small'>Chưa có SEO image</div>
                         ) : null}
 
-                        <CFormInput
-                          type='file'
-                          accept='image/*,video/*,.pdf,.doc,.docx'
-                          onChange={(event) => {
-                            const nextFile = event.target.files?.[0] || null
-                            setSeoImageState((prev) => ({
-                              ...prev,
-                              pendingFile: nextFile,
-                              changed: true,
-                            }))
-                          }}
-                          disabled={formLoading}
-                        />
+                        <CButton size='sm' color='primary' onClick={() => setShowSeoPicker(true)} disabled={formLoading}>
+                          Chọn ảnh SEO
+                        </CButton>
 
                         <div className='d-flex gap-2 mt-3'>
                           <CButton
@@ -1190,6 +1530,8 @@ export default function ArticleManagementPage() {
                                       onChange={(nextValue) => updateBlock(block.localId, (current) => ({ ...current, body: nextValue }))}
                                       placeholder='<p>Nhập nội dung bài viết...</p><h2>Tiêu đề nhỏ</h2><ul><li>Ý chính</li></ul>'
                                       disabled={formLoading}
+                                      onAiEdit={() => openAiEditor(block.localId)}
+                                      aiEditing={aiLoading && aiBlockId === block.localId}
                                     />
                                   ) : null}
 
@@ -1358,6 +1700,96 @@ export default function ArticleManagementPage() {
           </CModalFooter>
         </CModal>
 
+        <CModal backdrop='static' visible={showImportModal} onClose={() => setShowImportModal(false)} size='lg'>
+          <CModalHeader>
+            <CModalTitle>Nhập Article từ URL</CModalTitle>
+          </CModalHeader>
+          <CModalBody>
+            {importError ? <CAlert color='warning' className='mb-3'>{importError}</CAlert> : null}
+            <CFormLabel htmlFor='article-import-url'>URL bài viết</CFormLabel>
+            <CFormInput
+              id='article-import-url'
+              value={importUrl}
+              onChange={(event) => setImportUrl(event.target.value)}
+              placeholder='https://...'
+              disabled={importLoading}
+            />
+            {importLoading ? (
+              <div className='d-flex align-items-center gap-2 mt-3'>
+                <CSpinner size='sm' />
+                <span>Đang lấy và xử lý Article...</span>
+              </div>
+            ) : null}
+          </CModalBody>
+          <CModalFooter>
+            <CButton color='secondary' variant='outline' onClick={() => setShowImportModal(false)} disabled={importLoading}>Đóng</CButton>
+            <CButton color='primary' onClick={handleImportArticle} disabled={importLoading}>Lấy bài viết</CButton>
+          </CModalFooter>
+        </CModal>
+
+        <CModal backdrop='static' visible={showAiModal} onClose={() => setShowAiModal(false)} size='xl'>
+          <CModalHeader>
+            <CModalTitle>AI biên tập</CModalTitle>
+          </CModalHeader>
+          <CModalBody>
+            {aiError ? <CAlert color='warning' className='mb-3'>{aiError}</CAlert> : null}
+            <CRow className='g-3'>
+              <CCol md={4}>
+                <CFormLabel htmlFor='article-ai-mode'>Chế độ</CFormLabel>
+                <CFormSelect
+                  id='article-ai-mode'
+                  value={aiMode}
+                  onChange={(event) => setAiMode(event.target.value)}
+                  disabled={aiLoading}
+                >
+                  <option value='layout'>Trình bày đẹp, giữ nguyên câu chữ</option>
+                  <option value='rewrite'>Biên tập câu chữ và cách trình bày</option>
+                  <option value='custom'>Biên tập theo yêu cầu riêng</option>
+                </CFormSelect>
+              </CCol>
+              <CCol md={8}>
+                <CFormLabel htmlFor='article-ai-instruction'>Yêu cầu bổ sung</CFormLabel>
+                <CFormTextarea
+                  id='article-ai-instruction'
+                  rows={3}
+                  value={aiInstruction}
+                  onChange={(event) => setAiInstruction(event.target.value)}
+                  placeholder='Ví dụ: Rút gọn đoạn mở đầu, giữ nguyên tiêu đề và bảng'
+                  disabled={aiLoading}
+                />
+              </CCol>
+              {aiDraftHtml ? (
+                <CCol xs={12}>
+                  <CFormLabel htmlFor='article-ai-preview'>Kết quả xem trước</CFormLabel>
+                  <CFormTextarea
+                    id='article-ai-preview'
+                    rows={16}
+                    value={aiDraftHtml}
+                    readOnly
+                  />
+                </CCol>
+              ) : null}
+            </CRow>
+            {aiLoading ? (
+              <div className='d-flex align-items-center gap-2 mt-3'>
+                <CSpinner size='sm' />
+                <span>Đang biên tập...</span>
+              </div>
+            ) : null}
+          </CModalBody>
+          <CModalFooter>
+            <CButton color='secondary' variant='outline' onClick={() => setShowAiModal(false)} disabled={aiLoading}>Hủy</CButton>
+            {aiDraftHtml ? (
+              <CButton color='secondary' variant='outline' onClick={runAiEdit} disabled={aiLoading}>AI làm lại</CButton>
+            ) : null}
+            {!aiDraftHtml ? (
+              <CButton color='primary' onClick={runAiEdit} disabled={aiLoading}>Thực hiện</CButton>
+            ) : (
+              <CButton color='primary' onClick={applyAiResult} disabled={aiLoading}>Áp dụng kết quả</CButton>
+            )}
+          </CModalFooter>
+        </CModal>
+
         <CModal backdrop='static' visible={showAuthorModal} onClose={() => setShowAuthorModal(false)}>
           <CModalHeader>
             <CModalTitle>Tạo nhanh Author</CModalTitle>
@@ -1391,6 +1823,22 @@ export default function ArticleManagementPage() {
             <CButton color='primary' onClick={handleQuickCreateAuthor} disabled={quickAuthorLoading}>{quickAuthorLoading ? 'Đang tạo...' : 'Tạo author'}</CButton>
           </CModalFooter>
         </CModal>
+
+        <TenantImagePicker
+          visible={showCoverPicker}
+          onClose={() => setShowCoverPicker(false)}
+          onSelect={applyCoverSelection}
+          title='Chọn ảnh Cover'
+          contextImages={extractContextImages(formData.blocks)}
+        />
+
+        <TenantImagePicker
+          visible={showSeoPicker}
+          onClose={() => setShowSeoPicker(false)}
+          onSelect={applySeoSelection}
+          title='Chọn ảnh SEO'
+          contextImages={extractContextImages(formData.blocks)}
+        />
 
         <CModal backdrop='static' visible={showCategoryModal} onClose={() => setShowCategoryModal(false)}>
           <CModalHeader>

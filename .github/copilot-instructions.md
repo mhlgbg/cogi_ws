@@ -1,5 +1,14 @@
 # COGI Workspace Development Rules
 
+## Page Builder Module Contract
+
+Any request to develop, modify or add a Page Builder Module MUST read and follow:
+
+- `docs/modules/page_builder/PAGE_BUILDER_MODULE_CONTRACT.md`
+- `docs/modules/page_builder/COGI_Page_Builder_Spec_Prompt.md`
+
+Do not modify Page Builder Core for a normal module implementation. Register the module through the frontend module registry and expose its schema, defaults, Renderer and ConfigEditor. Module actions, bindings and URL namespace must follow the contract. Do not create CRUD or database storage for Module Types.
+
 ## Scope of Copilot work
 
 - Focus on source-code survey, business analysis, implementation, TypeScript/JavaScript/lint checks, builds, unit tests and isolated logic tests.

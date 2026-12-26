@@ -176,7 +176,12 @@ function normalizeScoreConfig(campaign: any): Record<number, number> {
   if (!raw) return {};
   let config: unknown;
   try {
-    config = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    config = raw;
+    let attempts = 0;
+    while (typeof config === 'string' && attempts < 2) {
+      config = JSON.parse(config);
+      attempts += 1;
+    }
   } catch {
     return {};
   }

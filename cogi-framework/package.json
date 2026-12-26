@@ -10,6 +10,7 @@
     "build:chat-widget:prod": "vite build --config vite.chat-widget.config.js && echo Built chat widget to public/chat-widget.js",
     "lint": "eslint .",
     "test:dhcd-major-dictionary": "node ./scripts/dhcdMajorDictionary.test.mjs",
+    "test:page-builder-runtime": "node ./scripts/page-builder-runtime.test.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

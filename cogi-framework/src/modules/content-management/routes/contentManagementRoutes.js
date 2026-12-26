@@ -1,6 +1,7 @@
 import ArticleManagementPage from '../pages/ArticleManagementPage'
 import CategoryManagementPage from '../pages/CategoryManagementPage'
 import AuthorManagementPage from '../pages/AuthorManagementPage'
+import ResourceManagementPage from '../pages/ResourceManagementPage'
 import JournalCategoryManagementPage from '../pages/JournalCategoryManagementPage'
 import JournalIssueManagementPage from '../pages/JournalIssueManagementPage'
 import PhotoFrameCampaignManagementPage from '../pages/PhotoFrameCampaignManagementPage'
@@ -11,6 +12,8 @@ import TenantConfigManagementPage from '../pages/TenantConfigManagementPage'
 import TenantPaymentProfilesPage from '../pages/TenantPaymentProfilesPage'
 import TenantSettingsPage from '../pages/TenantSettingsPage'
 import TenantWebsiteSettingsPage from '../pages/TenantWebsiteSettingsPage'
+import PageBuilderManagementPage from '../../page-builder/PageBuilderManagementPage'
+import SharedContentManagementPage from '../../page-builder/SharedContentManagementPage'
 
 const contentManagementRoutes = [
   {
@@ -30,6 +33,24 @@ const contentManagementRoutes = [
     title: 'Tác giả',
     featureKey: 'author.manage',
     component: AuthorManagementPage,
+  },
+  {
+    path: '/resources',
+    title: 'Quản lý tài nguyên',
+    featureKey: 'resource.manage',
+    component: ResourceManagementPage,
+  },
+  {
+    path: '/page-builder/pages',
+    title: 'Page Builder',
+    featureKey: 'page-builder.manage',
+    component: PageBuilderManagementPage,
+  },
+  {
+    path: '/page-builder/shared-content',
+    title: 'Nội dung dùng chung',
+    featureKey: 'shared-content.manage',
+    component: SharedContentManagementPage,
   },
   {
     path: '/tenant-configs',

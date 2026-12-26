@@ -24,10 +24,12 @@ import {
   CTableRow,
 } from '@coreui/react'
 import {
+  addVoteCategory,
   addVoteManager,
   addVoteOption,
   addVoteParticipant,
   closeVoteCampaign,
+  deleteVoteCategory,
   deleteVoteOption,
   exportVoteCampaign,
   getVoteAuditLogs,
@@ -42,22 +44,36 @@ import {
   removeVoteParticipant,
   revokeVoteRetry,
   updateVoteCampaign,
+  updateVoteCategory,
   updateVoteOption,
 } from '../services/voteService'
 import { uploadTenantStorageFile } from '../../content-management/services/tenantStorageService'
-import { ballotStatusColor, ballotStatusLabel, campaignStatusLabel, retryGrantStatusLabel, voteTypeLabel } from '../utils/voteLabels'
+import { buildProtectedFileUrl, resolveMediaUrl } from '../../../utils/mediaUrl'
+import { ballotStatusColor, ballotStatusLabel, campaignStatusLabel, retryGrantStatusLabel } from '../utils/voteLabels'
 import VotePreviewModal from '../components/VotePreviewModal'
 
 const TABS = [
   ['overview', 'Tổng quan'],
   ['configuration', 'Cấu hình'],
-  ['options', 'Đối tượng bình chọn'],
+  ['categories', 'Hạng mục'],
+  ['options', 'Phương án'],
   ['participants', 'Người tham gia'],
   ['managers', 'Quản trị viên'],
   ['ballots', 'Phiếu bình chọn'],
   ['results', 'Kết quả'],
   ['audit', 'Nhật ký hoạt động'],
 ]
+
+const DISPLAY_MODE_OPTIONS = [
+  { value: 'TEXT_LIST', label: 'Danh sách văn bản' },
+  { value: 'IMAGE_LIST', label: 'Danh sách kèm ảnh' },
+  { value: 'IMAGE_GRID', label: 'Lưới thẻ ảnh' },
+]
+
+function displayModeLabel(value) {
+  const found = DISPLAY_MODE_OPTIONS.find((item) => item.value === value)
+  return found?.label || 'Danh sách văn bản'
+}
 
 function message(error, fallback) {
   return error?.response?.data?.error?.message || error?.response?.data?.message || error?.message || fallback
@@ -74,6 +90,62 @@ function localDateTime(value) {
   return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16)
 }
 
+function resolveOptionImageUrl(option) {
+  const fileAssetId = Number(option?.imageAssetId || 0)
+  const protectedUrl = buildProtectedFileUrl({
+    fileAssetId: Number.isInteger(fileAssetId) && fileAssetId > 0 ? fileAssetId : null,
+    url: String(option?.imageUrl || '').trim(),
+  })
+  return protectedUrl || resolveMediaUrl(String(option?.imageUrl || '').trim()) || ''
+}
+
+function readLastOptionCategoryId(campaignId) {
+  if (typeof window === 'undefined') return ''
+  const key = String(campaignId || '').trim()
+  if (!key) return ''
+  return String(window.localStorage.getItem(`vote:last-option-category:${key}`) || '').trim()
+}
+
+function writeLastOptionCategoryId(campaignId, categoryId) {
+  if (typeof window === 'undefined') return
+  const key = String(campaignId || '').trim()
+  if (!key) return
+  const value = String(categoryId || '').trim()
+  if (!value) {
+    window.localStorage.removeItem(`vote:last-option-category:${key}`)
+    return
+  }
+  window.localStorage.setItem(`vote:last-option-category:${key}`, value)
+}
+
+function parseRankCount(value, fallback = 1) {
+  const parsed = Number(value)
+  if (!Number.isInteger(parsed) || parsed < 1) return fallback
+  return parsed
+}
+
+function normalizeRankWeightsByCount(rankWeights, rankCount) {
+  const next = {}
+  for (let rank = 1; rank <= rankCount; rank += 1) {
+    const raw = rankWeights?.[rank] ?? rankWeights?.[String(rank)] ?? ''
+    next[rank] = raw
+  }
+  return next
+}
+
+function toNumericRankWeights(rankCount, rankWeights) {
+  const next = {}
+  for (let rank = 1; rank <= rankCount; rank += 1) {
+    const raw = rankWeights?.[rank] ?? rankWeights?.[String(rank)]
+    const score = typeof raw === 'number' ? raw : Number(String(raw ?? '').trim())
+    if (!Number.isFinite(score) || score < 0) {
+      throw new Error(`Điểm cho hạng ${rank} không hợp lệ`)
+    }
+    next[rank] = score
+  }
+  return next
+}
+
 export default function CampaignDetailPage() {
   const { id } = useParams()
   const navigate = useNavigate()
@@ -85,8 +157,6 @@ export default function CampaignDetailPage() {
   const [success, setSuccess] = useState('')
   const [data, setData] = useState(null)
   const [users, setUsers] = useState([])
-  const [optionForm, setOptionForm] = useState({ title: '', description: '', displayOrder: '', imageFile: null, imageAssetId: null })
-  const [editingOptionId, setEditingOptionId] = useState(null)
   const [participantUserId, setParticipantUserId] = useState('')
   const [managerUserId, setManagerUserId] = useState('')
   const [ballotData, setBallotData] = useState({ ballots: [], grants: [] })
@@ -94,8 +164,24 @@ export default function CampaignDetailPage() {
   const [auditLogs, setAuditLogs] = useState([])
   const [config, setConfig] = useState(null)
   const [previewVisible, setPreviewVisible] = useState(false)
+  const [categoryForm, setCategoryForm] = useState({
+    id: null,
+    title: '',
+    description: '',
+    sortOrder: '',
+    voteType: 'SINGLE',
+    minSelections: '',
+    maxSelections: '',
+    rankCount: '3',
+    rankWeights: {},
+    isRequired: true,
+    displayMode: 'TEXT_LIST',
+  })
+  const [optionForm, setOptionForm] = useState({ id: null, categoryId: '', title: '', description: '', displayOrder: '', imageFile: null, imageAssetId: null })
 
   const userMap = useMemo(() => new Map(users.map((user) => [Number(user.id), user])), [users])
+  const flatOptions = useMemo(() => (data?.categories || []).flatMap((category) => (category.options || []).map((option) => ({ ...option, categoryTitle: category.title }))), [data])
+  const validCategoryIds = useMemo(() => new Set((data?.categories || []).map((category) => String(category.id))), [data])
 
   function setTab(tab) {
     const next = new URLSearchParams(searchParams)
@@ -112,16 +198,13 @@ export default function CampaignDetailPage() {
       setConfig({
         name: next.campaign.name,
         description: next.campaign.description || '',
-        voteType: next.campaign.voteType,
+        completionPolicy: next.campaign.completionPolicy || 'ALL_REQUIRED',
         participantScopeMode: next.campaign.participantScopeMode,
-        minSelections: next.campaign.minSelections ?? '',
-        maxSelections: next.campaign.maxSelections ?? '',
-        rankCount: next.campaign.rankCount ?? '',
-        rankScoreConfig: JSON.stringify(next.campaign.rankScoreConfig || {}),
         startAt: localDateTime(next.campaign.startAt),
         endAt: localDateTime(next.campaign.endAt),
         resultPublished: Boolean(next.campaign.resultPublished),
         identityDetailPublished: Boolean(next.campaign.identityDetailPublished),
+        presentationConfig: next.presentationConfig || { layout: 'list', showImage: true, showDescription: true },
       })
     } catch (requestError) {
       setError(message(requestError, 'Không thể tải chiến dịch'))
@@ -149,6 +232,14 @@ export default function CampaignDetailPage() {
 
   useEffect(() => { loadCore() }, [id])
   useEffect(() => { loadTabData(activeTab) }, [activeTab, id])
+  useEffect(() => {
+    setOptionForm((previous) => {
+      if (previous.id || String(previous.categoryId || '').trim()) return previous
+      const lastCategoryId = readLastOptionCategoryId(id)
+      if (!lastCategoryId || !validCategoryIds.has(lastCategoryId)) return previous
+      return { ...previous, categoryId: lastCategoryId }
+    })
+  }, [id, validCategoryIds])
 
   async function perform(action, successMessage, options = {}) {
     setBusy(true)
@@ -159,8 +250,10 @@ export default function CampaignDetailPage() {
       setSuccess(successMessage)
       if (options.core !== false) await loadCore()
       if (options.tab !== false) await loadTabData(activeTab)
+      return true
     } catch (requestError) {
       setError(message(requestError, 'Thao tác thất bại'))
+      return false
     } finally {
       setBusy(false)
     }
@@ -168,18 +261,102 @@ export default function CampaignDetailPage() {
 
   async function saveConfig(event) {
     event.preventDefault()
-    let rankScoreConfig = config.rankScoreConfig
-    if (config.voteType === 'RANKED') {
-      try { rankScoreConfig = JSON.parse(config.rankScoreConfig) } catch { setError('Cấu hình điểm xếp hạng phải là JSON hợp lệ'); return }
-    } else {
-      rankScoreConfig = null
+    await perform(() => updateVoteCampaign(id, config), 'Đã lưu cấu hình')
+  }
+
+  function editCategory(category) {
+    setCategoryForm({
+      id: category.id,
+      title: category.title || '',
+      description: category.description || '',
+      sortOrder: category.sortOrder ?? '',
+      voteType: category.voteType,
+      minSelections: category.minSelections ?? '',
+      maxSelections: category.maxSelections ?? '',
+      rankCount: category.rankCount ?? '',
+      rankWeights: normalizeRankWeightsByCount(category.rankWeights || {}, parseRankCount(category.rankCount, 1)),
+      isRequired: Boolean(category.isRequired),
+      displayMode: category.displayMode || 'TEXT_LIST',
+    })
+  }
+
+  async function saveCategory(event) {
+    event.preventDefault()
+    let rankedPayload = null
+    if (categoryForm.voteType === 'RANKED') {
+      try {
+        const rankCount = parseRankCount(categoryForm.rankCount, 1)
+        rankedPayload = {
+          rankCount,
+          rankWeights: toNumericRankWeights(rankCount, categoryForm.rankWeights),
+        }
+      } catch (validationError) {
+        setError(message(validationError, 'Điểm theo hạng không hợp lệ'))
+        return
+      }
     }
-    await perform(() => updateVoteCampaign(id, { ...config, rankScoreConfig }), 'Đã lưu cấu hình')
+    const payload = {
+      title: categoryForm.title,
+      description: categoryForm.description,
+      sortOrder: categoryForm.sortOrder,
+      voteType: categoryForm.voteType,
+      minSelections: categoryForm.minSelections,
+      maxSelections: categoryForm.maxSelections,
+      rankCount: rankedPayload ? rankedPayload.rankCount : categoryForm.rankCount,
+      rankWeights: rankedPayload ? rankedPayload.rankWeights : null,
+      isRequired: categoryForm.isRequired,
+      displayMode: categoryForm.displayMode || 'TEXT_LIST',
+    }
+    const ok = categoryForm.id
+      ? await perform(() => updateVoteCategory(id, categoryForm.id, payload), 'Đã cập nhật hạng mục')
+      : await perform(() => addVoteCategory(id, payload), 'Đã thêm hạng mục')
+    if (!ok) return
+    setCategoryForm({
+      id: null,
+      title: '',
+      description: '',
+      sortOrder: '',
+      voteType: 'SINGLE',
+      minSelections: '',
+      maxSelections: '',
+      rankCount: '3',
+      rankWeights: {},
+      isRequired: true,
+      displayMode: 'TEXT_LIST',
+    })
+  }
+
+  function setCategoryVoteType(nextVoteType) {
+    setCategoryForm((previous) => {
+      if (nextVoteType === 'RANKED') {
+        const rankCount = parseRankCount(previous.rankCount, 3)
+        return {
+          ...previous,
+          voteType: nextVoteType,
+          rankCount: String(rankCount),
+          rankWeights: normalizeRankWeightsByCount(previous.rankWeights, rankCount),
+        }
+      }
+      return { ...previous, voteType: nextVoteType }
+    })
+  }
+
+  function setCategoryRankCount(value) {
+    setCategoryForm((previous) => {
+      const rankCount = parseRankCount(value, 1)
+      return {
+        ...previous,
+        rankCount: String(rankCount),
+        rankWeights: normalizeRankWeightsByCount(previous.rankWeights, rankCount),
+      }
+    })
   }
 
   function editOption(option) {
-    setEditingOptionId(option.id)
+    writeLastOptionCategoryId(id, option.categoryId)
     setOptionForm({
+      id: option.id,
+      categoryId: option.categoryId || '',
       title: option.title || '',
       description: option.description || '',
       displayOrder: option.displayOrder ?? '',
@@ -190,6 +367,7 @@ export default function CampaignDetailPage() {
 
   async function saveOption(event) {
     event.preventDefault()
+    const selectedCategoryId = String(optionForm.categoryId || '').trim()
     await perform(async () => {
       let imageAssetId = optionForm.imageAssetId
       if (optionForm.imageFile) {
@@ -198,22 +376,23 @@ export default function CampaignDetailPage() {
           moduleKey: 'vote-option',
           featureKey: 'vote.campaign.manage',
           entityType: 'vote-option',
-          entityId: editingOptionId ? String(editingOptionId) : String(id),
+          entityId: optionForm.id ? String(optionForm.id) : String(id),
           isPublic: true,
         })
         imageAssetId = asset?.id
       }
       const payload = {
+        categoryId: optionForm.categoryId,
         title: optionForm.title,
         description: optionForm.description,
         displayOrder: optionForm.displayOrder,
         imageAssetId,
       }
-      if (editingOptionId) await updateVoteOption(id, editingOptionId, payload)
+      if (optionForm.id) await updateVoteOption(id, optionForm.id, payload)
       else await addVoteOption(id, payload)
-      setEditingOptionId(null)
-      setOptionForm({ title: '', description: '', displayOrder: '', imageFile: null, imageAssetId: null })
-    }, editingOptionId ? 'Đã cập nhật đối tượng' : 'Đã thêm đối tượng')
+      if (selectedCategoryId) writeLastOptionCategoryId(id, selectedCategoryId)
+      setOptionForm({ id: null, categoryId: selectedCategoryId, title: '', description: '', displayOrder: '', imageFile: null, imageAssetId: null })
+    }, optionForm.id ? 'Đã cập nhật phương án' : 'Đã thêm phương án')
   }
 
   async function exportExcel() {
@@ -236,7 +415,7 @@ export default function CampaignDetailPage() {
   }
 
   const campaign = data?.campaign
-  const activeGrantFor = (userId) => ballotData.grants?.find((grant) => Number(grant.userId) === Number(userId) && grant.status === 'GRANTED')
+  const activeGrantFor = (userIdValue) => ballotData.grants?.find((grant) => Number(grant.userId) === Number(userIdValue) && grant.status === 'GRANTED')
 
   return (
     <div className='container-fluid py-4'>
@@ -244,7 +423,7 @@ export default function CampaignDetailPage() {
         <CCardHeader className='d-flex justify-content-between align-items-center bg-white gap-2 flex-wrap'>
           <div>
             <strong>{campaign?.name || 'Chiến dịch bình chọn'}</strong>
-            {campaign ? <div className='small text-muted'>#{campaign.id} · {voteTypeLabel(campaign.voteType)} · {campaign.participantScopeMode}</div> : null}
+            {campaign ? <div className='small text-muted'>#{campaign.id} · {campaign.completionPolicy} · {campaign.participantScopeMode}</div> : null}
           </div>
           <div className='d-flex gap-2 flex-wrap'>
             {campaign ? <CBadge color={campaign.campaignStatus === 'OPEN' ? 'success' : campaign.campaignStatus === 'CLOSED' ? 'secondary' : 'warning'}>{campaignStatusLabel(campaign.campaignStatus)}</CBadge> : null}
@@ -266,19 +445,15 @@ export default function CampaignDetailPage() {
               {activeTab === 'overview' ? (
                 <div className='row g-3'>
                   <div className='col-lg-8'>
-                    <CForm className='d-grid gap-2'>
-                      <h5>{campaign.name}</h5>
-                      <div className='text-muted'>{campaign.description || 'Chưa có mô tả.'}</div>
-                      <div>Phiếu hợp lệ hiện hành: <strong>{data.activeBallotCount}</strong></div>
-                      <div>Khởi tạo: {new Date(campaign.createdAt).toLocaleString('vi-VN')}</div>
-                      <div>Khóa cấu hình: {campaign.coreConfigLockedAt ? new Date(campaign.coreConfigLockedAt).toLocaleString('vi-VN') : 'Chưa có phiếu đầu tiên'}</div>
-                      <div>Kết quả công khai: <CBadge color={campaign.resultPublished ? 'success' : 'secondary'}>{campaign.resultPublished ? 'Bật' : 'Tắt'}</CBadge></div>
-                      <div>Danh tính/chi tiết công khai: <CBadge color={campaign.identityDetailPublished ? 'success' : 'secondary'}>{campaign.identityDetailPublished ? 'Bật' : 'Tắt'}</CBadge></div>
-                    </CForm>
+                    <h5>{campaign.name}</h5>
+                    <div className='text-muted'>{campaign.description || 'Chưa có mô tả.'}</div>
+                    <div className='mt-2'>Phiếu hợp lệ hiện hành: <strong>{data.activeBallotCount}</strong></div>
+                    <div>Số hạng mục: <strong>{data.categories.length}</strong></div>
+                    <div>Khóa cấu hình: {campaign.coreConfigLockedAt ? new Date(campaign.coreConfigLockedAt).toLocaleString('vi-VN') : 'Chưa có phiếu đầu tiên'}</div>
                   </div>
                   <div className='col-lg-4 d-grid gap-2 align-content-start'>
                     <CButton color='success' disabled={busy || campaign.campaignStatus === 'OPEN'} onClick={() => perform(() => openVoteCampaign(id), campaign.campaignStatus === 'CLOSED' ? 'Đã mở lại chiến dịch' : 'Đã mở chiến dịch')}>Mở/Mở lại chiến dịch</CButton>
-                    <CButton color='secondary' variant='outline' disabled={busy || campaign.campaignStatus !== 'OPEN'} onClick={() => perform(() => closeVoteCampaign(id), 'Đã đóng chiến dịch')}>Đóng nhận phiếu</CButton>
+                    <CButton color='secondary' variant='outline' disabled={busy || campaign.campaignStatus !== 'OPEN'} onClick={() => perform(() => closeVoteCampaign(id), 'Đã đóng nhận phiếu')}>Đóng nhận phiếu</CButton>
                     <CButton color='primary' variant='outline' onClick={() => navigate(`/vote/campaigns/${id}/submit`)}>Mở trang bình chọn</CButton>
                   </div>
                 </div>
@@ -288,41 +463,133 @@ export default function CampaignDetailPage() {
                 <CForm onSubmit={saveConfig} className='row g-3'>
                   <div className='col-md-6'><CFormLabel>Tên chiến dịch</CFormLabel><CFormInput value={config.name} onChange={(e) => setConfig((v) => ({ ...v, name: e.target.value }))} required /></div>
                   <div className='col-md-3'><CFormLabel>Phạm vi người tham gia</CFormLabel><CFormSelect value={config.participantScopeMode} onChange={(e) => setConfig((v) => ({ ...v, participantScopeMode: e.target.value }))}><option value='ALL_TENANT'>Toàn bộ tenant</option><option value='ASSIGNED'>Danh sách chỉ định</option></CFormSelect></div>
-                  <div className='col-md-3'><CFormLabel>Hình thức</CFormLabel><CFormSelect disabled={Boolean(campaign.coreConfigLockedAt)} value={config.voteType} onChange={(e) => setConfig((v) => ({ ...v, voteType: e.target.value }))}><option value='SINGLE'>Chọn một</option><option value='MULTIPLE'>Chọn nhiều</option><option value='RANKED'>Xếp hạng</option></CFormSelect></div>
+                  <div className='col-md-3'><CFormLabel>completionPolicy</CFormLabel><CFormSelect value={config.completionPolicy} onChange={(e) => setConfig((v) => ({ ...v, completionPolicy: e.target.value }))} disabled={Boolean(campaign.coreConfigLockedAt)}><option value='ALL_REQUIRED'>ALL_REQUIRED</option><option value='ALLOW_PARTIAL'>ALLOW_PARTIAL</option></CFormSelect></div>
                   <div className='col-12'><CFormLabel>Mô tả</CFormLabel><CFormTextarea rows={3} value={config.description} onChange={(e) => setConfig((v) => ({ ...v, description: e.target.value }))} /></div>
-                  {config.voteType === 'MULTIPLE' ? <>
-                    <div className='col-md-3'><CFormLabel>Min</CFormLabel><CFormInput type='number' min='1' disabled={Boolean(campaign.coreConfigLockedAt)} value={config.minSelections} onChange={(e) => setConfig((v) => ({ ...v, minSelections: e.target.value }))} /></div>
-                    <div className='col-md-3'><CFormLabel>Max</CFormLabel><CFormInput type='number' min='1' disabled={Boolean(campaign.coreConfigLockedAt)} value={config.maxSelections} onChange={(e) => setConfig((v) => ({ ...v, maxSelections: e.target.value }))} /></div>
-                  </> : null}
-                  {config.voteType === 'RANKED' ? <>
-                    <div className='col-md-3'><CFormLabel>Số hạng</CFormLabel><CFormInput type='number' min='1' disabled={Boolean(campaign.coreConfigLockedAt)} value={config.rankCount} onChange={(e) => setConfig((v) => ({ ...v, rankCount: e.target.value }))} /></div>
-                    <div className='col-md-9'><CFormLabel>Điểm theo hạng (JSON)</CFormLabel><CFormInput disabled={Boolean(campaign.coreConfigLockedAt)} value={config.rankScoreConfig} onChange={(e) => setConfig((v) => ({ ...v, rankScoreConfig: e.target.value }))} /></div>
-                  </> : null}
                   <div className='col-md-6'><CFormLabel>Bắt đầu</CFormLabel><CFormInput type='datetime-local' value={config.startAt} onChange={(e) => setConfig((v) => ({ ...v, startAt: e.target.value }))} /></div>
                   <div className='col-md-6'><CFormLabel>Kết thúc</CFormLabel><CFormInput type='datetime-local' value={config.endAt} onChange={(e) => setConfig((v) => ({ ...v, endAt: e.target.value }))} /></div>
                   <div className='col-md-6'><CFormCheck label='Công bố tổng hợp cho participant' checked={config.resultPublished} onChange={(e) => setConfig((v) => ({ ...v, resultPublished: e.target.checked }))} /></div>
                   <div className='col-md-6'><CFormCheck label='Công bố danh tính và phiếu chi tiết' checked={config.identityDetailPublished} onChange={(e) => setConfig((v) => ({ ...v, identityDetailPublished: e.target.checked }))} /></div>
-                  {!config.resultPublished && config.identityDetailPublished ? <div className='col-12 alert alert-warning mb-0'>Chi tiết được công bố trong khi tổng hợp bị ẩn; người tham gia có thể tự suy luận tổng hợp.</div> : null}
                   <div className='col-12'><CButton type='submit' color='primary' disabled={busy}>Lưu cấu hình</CButton></div>
                 </CForm>
+              ) : null}
+
+              {activeTab === 'categories' ? (
+                <div className='row g-3'>
+                  <div className='col-lg-5'>
+                    <CCard className='border'>
+                      <CCardHeader><strong>{categoryForm.id ? 'Sửa hạng mục' : 'Thêm hạng mục'}</strong></CCardHeader>
+                      <CCardBody>
+                        <CForm onSubmit={saveCategory} className='d-grid gap-2'>
+                          <div><CFormLabel>Tiêu đề</CFormLabel><CFormInput value={categoryForm.title} onChange={(e) => setCategoryForm((v) => ({ ...v, title: e.target.value }))} required /></div>
+                          <div><CFormLabel>Mô tả</CFormLabel><CFormTextarea rows={2} value={categoryForm.description} onChange={(e) => setCategoryForm((v) => ({ ...v, description: e.target.value }))} /></div>
+                          <div><CFormLabel>Thứ tự</CFormLabel><CFormInput type='number' value={categoryForm.sortOrder} onChange={(e) => setCategoryForm((v) => ({ ...v, sortOrder: e.target.value }))} /></div>
+                          <div><CFormLabel>Hình thức</CFormLabel><CFormSelect value={categoryForm.voteType} onChange={(e) => setCategoryVoteType(e.target.value)}><option value='SINGLE'>SINGLE</option><option value='MULTIPLE'>MULTIPLE</option><option value='RANKED'>RANKED</option></CFormSelect></div>
+                          {categoryForm.voteType === 'MULTIPLE' ? (
+                            <div className='row g-2'>
+                              <div className='col'><CFormLabel>Min</CFormLabel><CFormInput type='number' min='1' value={categoryForm.minSelections} onChange={(e) => setCategoryForm((v) => ({ ...v, minSelections: e.target.value }))} /></div>
+                              <div className='col'><CFormLabel>Max</CFormLabel><CFormInput type='number' min='1' value={categoryForm.maxSelections} onChange={(e) => setCategoryForm((v) => ({ ...v, maxSelections: e.target.value }))} /></div>
+                            </div>
+                          ) : null}
+                          {categoryForm.voteType === 'RANKED' ? (
+                            <div className='d-grid gap-2'>
+                              <div>
+                                <CFormLabel>Số hạng</CFormLabel>
+                                <CFormInput type='number' min='1' value={categoryForm.rankCount} onChange={(e) => setCategoryRankCount(e.target.value)} />
+                              </div>
+                              <div>
+                                <CFormLabel>Điểm theo hạng</CFormLabel>
+                                <div className='row g-2'>
+                                  {Array.from({ length: parseRankCount(categoryForm.rankCount, 1) }, (_, index) => index + 1).map((rank) => (
+                                    <div className='col-6' key={rank}>
+                                      <CFormLabel className='small'>Hạng {rank}</CFormLabel>
+                                      <CFormInput
+                                        type='number'
+                                        min='0'
+                                        step='0.01'
+                                        value={categoryForm.rankWeights?.[rank] ?? ''}
+                                        onChange={(e) => setCategoryForm((v) => ({ ...v, rankWeights: { ...(v.rankWeights || {}), [rank]: e.target.value } }))}
+                                        required
+                                      />
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
+                            </div>
+                          ) : null}
+                          <div>
+                            <CFormLabel>Kiểu hiển thị phương án</CFormLabel>
+                            <CFormSelect value={categoryForm.displayMode} onChange={(e) => setCategoryForm((v) => ({ ...v, displayMode: e.target.value }))}>
+                              {DISPLAY_MODE_OPTIONS.map((mode) => (
+                                <option key={mode.value} value={mode.value}>{mode.label}</option>
+                              ))}
+                            </CFormSelect>
+                          </div>
+                          <CFormCheck label='Hạng mục bắt buộc (áp dụng khi ALLOW_PARTIAL)' checked={categoryForm.isRequired} onChange={(e) => setCategoryForm((v) => ({ ...v, isRequired: e.target.checked }))} />
+                          <div className='d-flex gap-2'>
+                            <CButton type='submit' color='primary' disabled={busy}>{categoryForm.id ? 'Cập nhật' : 'Thêm'}</CButton>
+                            {categoryForm.id ? <CButton type='button' color='light' onClick={() => setCategoryForm({ id: null, title: '', description: '', sortOrder: '', voteType: 'SINGLE', minSelections: '', maxSelections: '', rankCount: '3', rankWeights: {}, isRequired: true, displayMode: 'TEXT_LIST' })}>Hủy</CButton> : null}
+                          </div>
+                        </CForm>
+                      </CCardBody>
+                    </CCard>
+                  </div>
+                  <div className='col-lg-7'>
+                    <CTable responsive hover><CTableHead><CTableRow><CTableHeaderCell>Hạng mục</CTableHeaderCell><CTableHeaderCell>Rule</CTableHeaderCell><CTableHeaderCell>Thao tác</CTableHeaderCell></CTableRow></CTableHead><CTableBody>
+                      {data.categories.map((category) => (
+                        <CTableRow key={category.id}>
+                          <CTableDataCell><strong>{category.title}</strong><div className='small text-muted'>{category.description || '-'}</div></CTableDataCell>
+                          <CTableDataCell>{category.voteType}{category.voteType === 'MULTIPLE' ? ` (${category.minSelections}-${category.maxSelections})` : ''}{category.voteType === 'RANKED' ? ` (${category.rankCount})` : ''}{` · ${displayModeLabel(category.displayMode)}`}{!category.isRequired ? ' · optional' : ''}</CTableDataCell>
+                          <CTableDataCell>
+                            <div className='d-flex gap-1'>
+                              <CButton size='sm' color='warning' variant='outline' onClick={() => editCategory(category)}>Sửa</CButton>
+                              <CButton size='sm' color='danger' variant='outline' onClick={() => { if (window.confirm('Xóa logic hạng mục?')) perform(() => deleteVoteCategory(id, category.id), 'Đã xóa hạng mục') }}>Xóa</CButton>
+                            </div>
+                          </CTableDataCell>
+                        </CTableRow>
+                      ))}
+                    </CTableBody></CTable>
+                  </div>
+                </div>
               ) : null}
 
               {activeTab === 'options' ? (
                 <div className='row g-3'>
                   <div className='col-lg-5'>
-                    <CCard className='border'><CCardHeader><strong>{editingOptionId ? 'Sửa đối tượng' : 'Thêm đối tượng'}</strong></CCardHeader><CCardBody>
-                      <CForm onSubmit={saveOption} className='d-grid gap-2'>
-                        <div><CFormLabel>Tiêu đề</CFormLabel><CFormInput value={optionForm.title} onChange={(e) => setOptionForm((v) => ({ ...v, title: e.target.value }))} required /></div>
-                        <div><CFormLabel>Mô tả</CFormLabel><CFormTextarea rows={3} value={optionForm.description} onChange={(e) => setOptionForm((v) => ({ ...v, description: e.target.value }))} /></div>
-                        <div><CFormLabel>Thứ tự</CFormLabel><CFormInput type='number' value={optionForm.displayOrder} onChange={(e) => setOptionForm((v) => ({ ...v, displayOrder: e.target.value }))} /></div>
-                        <div><CFormLabel>Ảnh</CFormLabel><CFormInput type='file' accept='image/*' onChange={(e) => setOptionForm((v) => ({ ...v, imageFile: e.target.files?.[0] || null }))} /></div>
-                        <div className='d-flex gap-2'><CButton type='submit' color='primary' disabled={busy}>{editingOptionId ? 'Cập nhật' : 'Thêm'}</CButton>{editingOptionId ? <CButton color='light' type='button' onClick={() => { setEditingOptionId(null); setOptionForm({ title: '', description: '', displayOrder: '', imageFile: null, imageAssetId: null }) }}>Hủy</CButton> : null}</div>
-                      </CForm>
-                    </CCardBody></CCard>
+                    <CCard className='border'>
+                      <CCardHeader><strong>{optionForm.id ? 'Sửa phương án' : 'Thêm phương án'}</strong></CCardHeader>
+                      <CCardBody>
+                        <CForm onSubmit={saveOption} className='d-grid gap-2'>
+                          <div><CFormLabel>Hạng mục</CFormLabel><CFormSelect value={optionForm.categoryId} onChange={(e) => { const nextCategoryId = e.target.value; writeLastOptionCategoryId(id, nextCategoryId); setOptionForm((v) => ({ ...v, categoryId: nextCategoryId })) }} required><option value=''>-- Chọn hạng mục --</option>{data.categories.map((category) => <option value={category.id} key={category.id}>{category.title}</option>)}</CFormSelect></div>
+                          <div><CFormLabel>Tiêu đề</CFormLabel><CFormInput value={optionForm.title} onChange={(e) => setOptionForm((v) => ({ ...v, title: e.target.value }))} required /></div>
+                          <div><CFormLabel>Mô tả</CFormLabel><CFormTextarea rows={2} value={optionForm.description} onChange={(e) => setOptionForm((v) => ({ ...v, description: e.target.value }))} /></div>
+                          <div><CFormLabel>Thứ tự</CFormLabel><CFormInput type='number' value={optionForm.displayOrder} onChange={(e) => setOptionForm((v) => ({ ...v, displayOrder: e.target.value }))} /></div>
+                          <div><CFormLabel>Ảnh</CFormLabel><CFormInput type='file' accept='image/*' onChange={(e) => setOptionForm((v) => ({ ...v, imageFile: e.target.files?.[0] || null }))} /></div>
+                          <div className='d-flex gap-2'>
+                            <CButton type='submit' color='primary' disabled={busy}>{optionForm.id ? 'Cập nhật' : 'Thêm'}</CButton>
+                            {optionForm.id ? <CButton type='button' color='light' onClick={() => setOptionForm({ id: null, categoryId: readLastOptionCategoryId(id), title: '', description: '', displayOrder: '', imageFile: null, imageAssetId: null })}>Hủy</CButton> : null}
+                          </div>
+                        </CForm>
+                      </CCardBody>
+                    </CCard>
                   </div>
                   <div className='col-lg-7'>
-                    <CTable responsive hover align='middle'><CTableHead><CTableRow><CTableHeaderCell>Đối tượng</CTableHeaderCell><CTableHeaderCell>Ảnh</CTableHeaderCell><CTableHeaderCell>Thứ tự</CTableHeaderCell><CTableHeaderCell>Thao tác</CTableHeaderCell></CTableRow></CTableHead><CTableBody>
-                      {data.options.map((option) => <CTableRow key={option.id}><CTableDataCell><strong>{option.title}</strong><div className='small text-muted'>{option.description || '-'}</div></CTableDataCell><CTableDataCell>{option.imageUrl ? <img src={option.imageUrl} alt='' style={{ width: 56, height: 56, objectFit: 'cover', borderRadius: 6 }} /> : '-'}</CTableDataCell><CTableDataCell>{option.displayOrder}</CTableDataCell><CTableDataCell><div className='d-flex gap-1'><CButton size='sm' color='warning' variant='outline' onClick={() => editOption(option)}>Sửa</CButton><CButton size='sm' color='danger' variant='outline' onClick={() => { if (window.confirm('Xóa logic đối tượng? Phiếu lịch sử sẽ được giữ.')) perform(() => deleteVoteOption(id, option.id), 'Đã xóa đối tượng') }}>Xóa</CButton></div></CTableDataCell></CTableRow>)}
+                    <CTable responsive hover align='middle'><CTableHead><CTableRow><CTableHeaderCell>Phương án</CTableHeaderCell><CTableHeaderCell>Hạng mục</CTableHeaderCell><CTableHeaderCell>Ảnh</CTableHeaderCell><CTableHeaderCell>Thao tác</CTableHeaderCell></CTableRow></CTableHead><CTableBody>
+                      {flatOptions.map((option) => {
+                        const imageUrl = resolveOptionImageUrl(option)
+                        return (
+                          <CTableRow key={option.id}>
+                            <CTableDataCell><strong>{option.title}</strong><div className='small text-muted'>{option.description || '-'}</div></CTableDataCell>
+                            <CTableDataCell>{option.categoryTitle}</CTableDataCell>
+                            <CTableDataCell>{imageUrl ? <img src={imageUrl} alt='' style={{ width: 56, height: 56, objectFit: 'cover', borderRadius: 6 }} /> : '-'}</CTableDataCell>
+                            <CTableDataCell>
+                              <div className='d-flex gap-1'>
+                                <CButton size='sm' color='warning' variant='outline' onClick={() => editOption(option)}>Sửa</CButton>
+                                <CButton size='sm' color='danger' variant='outline' onClick={() => { if (window.confirm('Xóa logic phương án?')) perform(() => deleteVoteOption(id, option.id), 'Đã xóa phương án') }}>Xóa</CButton>
+                              </div>
+                            </CTableDataCell>
+                          </CTableRow>
+                        )
+                      })}
                     </CTableBody></CTable>
                   </div>
                 </div>
@@ -330,7 +597,7 @@ export default function CampaignDetailPage() {
 
               {activeTab === 'participants' ? (
                 <div>
-                  {campaign.participantScopeMode !== 'ASSIGNED' ? <div className='alert alert-info'>Chiến dịch áp dụng toàn bộ thành viên active của tenant. Không cần tạo participant row.</div> : (
+                  {campaign.participantScopeMode !== 'ASSIGNED' ? <div className='alert alert-info'>Chiến dịch áp dụng toàn bộ thành viên active của tenant.</div> : (
                     <CForm onSubmit={(event) => { event.preventDefault(); perform(() => addVoteParticipant(id, participantUserId), 'Đã thêm người tham gia').then(() => setParticipantUserId('')) }} className='d-flex gap-2 mb-3 align-items-end'>
                       <div style={{ minWidth: 320 }}><CFormLabel>Chọn thành viên tenant</CFormLabel><CFormSelect value={participantUserId} onChange={(e) => setParticipantUserId(e.target.value)} required><option value=''>-- Chọn --</option>{users.map((user) => <option key={user.id} value={user.id}>{displayUser(user)} {user.email ? `(${user.email})` : ''}</option>)}</CFormSelect></div>
                       <CButton type='submit' color='primary' disabled={busy}>Thêm</CButton>
@@ -358,7 +625,7 @@ export default function CampaignDetailPage() {
                       const activeGrant = activeGrantFor(ballot.voter.id)
                       return <CTableRow key={ballot.id}>
                         <CTableDataCell>{displayUser(ballot.voter)}<div className='small text-muted'>{ballot.voter.email}</div></CTableDataCell>
-                        <CTableDataCell>{ballot.items.map((item) => `${item.optionTitle}${item.rankPosition ? ` (#${item.rankPosition})` : ''}`).join(', ') || '-'}</CTableDataCell>
+                        <CTableDataCell>{ballot.items.map((item) => `${item.categoryTitle}: ${item.optionTitle}${item.rankPosition ? ` (#${item.rankPosition})` : ''}`).join(', ') || '-'}</CTableDataCell>
                         <CTableDataCell><CBadge color={ballotStatusColor(ballot.invalidationStatus)}>{ballotStatusLabel(ballot.invalidationStatus)}</CBadge>{activeGrant ? <div className='small text-warning mt-1'>{retryGrantStatusLabel(activeGrant.status)}</div> : null}</CTableDataCell>
                         <CTableDataCell>{new Date(ballot.submittedAt).toLocaleString('vi-VN')}</CTableDataCell>
                         <CTableDataCell>
@@ -373,16 +640,29 @@ export default function CampaignDetailPage() {
                       </CTableRow>
                     })}
                   </CTableBody></CTable>
-                  <h6 className='mt-4'>Quyền bình chọn lại</h6>
-                  <CTable responsive small><CTableHead><CTableRow><CTableHeaderCell>User</CTableHeaderCell><CTableHeaderCell>Trạng thái</CTableHeaderCell><CTableHeaderCell>Lý do</CTableHeaderCell><CTableHeaderCell>Thao tác</CTableHeaderCell></CTableRow></CTableHead><CTableBody>{(ballotData.grants || []).map((grant) => <CTableRow key={grant.id}><CTableDataCell>{grant.userId}</CTableDataCell><CTableDataCell>{retryGrantStatusLabel(grant.status)}</CTableDataCell><CTableDataCell>{grant.reason || '-'}</CTableDataCell><CTableDataCell>{grant.status === 'GRANTED' ? <CButton size='sm' color='danger' variant='outline' onClick={() => perform(() => revokeVoteRetry(id, grant.id, 'Thu hồi bởi quản trị'), 'Đã thu hồi quyền bình chọn lại')}>Thu hồi quyền bình chọn lại</CButton> : 'Không có thao tác'}</CTableDataCell></CTableRow>)}</CTableBody></CTable>
                 </div>
               ) : null}
 
               {activeTab === 'results' ? (
                 <div>
                   <div className='d-flex justify-content-between align-items-center mb-3'><div>Phiếu hợp lệ: <strong>{results?.ballotCount || 0}</strong></div><CButton color='primary' variant='outline' onClick={exportExcel} disabled={busy}>Xuất Excel</CButton></div>
-                  <CTable responsive hover><CTableHead><CTableRow><CTableHeaderCell>Hạng</CTableHeaderCell><CTableHeaderCell>Đối tượng</CTableHeaderCell><CTableHeaderCell>Lượt chọn</CTableHeaderCell><CTableHeaderCell>Điểm</CTableHeaderCell></CTableRow></CTableHead><CTableBody>{(results?.rows || []).map((row) => <CTableRow key={row.optionId}><CTableDataCell><CBadge color={row.rank === 1 ? 'success' : 'secondary'}>{row.rank}</CBadge></CTableDataCell><CTableDataCell>{row.title}</CTableDataCell><CTableDataCell>{row.votes}</CTableDataCell><CTableDataCell>{row.score}</CTableDataCell></CTableRow>)}</CTableBody></CTable>
-                  <div className='small text-muted'>Đồng điểm/đồng lượt được giữ cùng thứ hạng. Option đã xóa logic không được tính vào kết quả hiện hành.</div>
+                  {Number(results?.ballotCount || 0) === 0 ? <div className='alert alert-info mb-0'>Chưa có kết quả bình chọn.</div> : (
+                    <div className='d-grid gap-3'>
+                      {results?.categories?.map((category) => (
+                        <CCard key={category.categoryId} className='border'>
+                          <CCardHeader><strong>{category.categoryTitle}</strong> <span className='text-muted small'>({category.voteType})</span></CCardHeader>
+                          <CCardBody className='d-grid gap-2'>
+                            {category.rows.map((row) => (
+                              <div key={row.optionId} className='border rounded p-2'>
+                                <strong>#{row.rank} {row.title}</strong>
+                                <div className='small text-muted'>{category.voteType === 'RANKED' ? `${row.score} điểm` : `${row.votes} lượt`} · {row.percentage}%</div>
+                              </div>
+                            ))}
+                          </CCardBody>
+                        </CCard>
+                      ))}
+                    </div>
+                  )}
                 </div>
               ) : null}
 
@@ -401,3 +681,4 @@ export default function CampaignDetailPage() {
     </div>
   )
 }
+

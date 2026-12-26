@@ -1,7 +1,7 @@
 services:
   cogi-frontend:
     container_name: cogi-frontend
-    image: cogi-frontend:phase2
+    image: ${COGI_FRONTEND_IMAGE:-cogi-frontend:phase2}
     build:
       context: ../cogi-framework
       dockerfile: Dockerfile

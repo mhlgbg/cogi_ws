@@ -1,6 +1,22 @@
 export default {
   routes: [
     {
+      method: 'POST',
+      path: '/ai/article/edit',
+      handler: 'ai-management.editArticle',
+      config: {
+        auth: false,
+        policies: [
+          {
+            name: 'global::has-tenant-permission',
+            config: {
+              key: 'article.manage',
+            },
+          },
+        ],
+      },
+    },
+    {
       method: 'GET',
       path: '/ai/assistant',
       handler: 'ai-management.getAssistant',

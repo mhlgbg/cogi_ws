@@ -57,6 +57,18 @@ type UploadCapabilityConfig = {
 
 const MODULE_FEATURE_RULES: ModuleFeatureRule[] = [
   {
+    test: (moduleKey) => moduleKey === 'article-import',
+    featureKeys: ['article.manage'],
+  },
+  {
+    test: (moduleKey) => moduleKey === 'article' || moduleKey.startsWith('article/'),
+    featureKeys: ['article.manage'],
+  },
+  {
+    test: (moduleKey) => moduleKey === 'resource' || moduleKey.startsWith('resource/'),
+    featureKeys: ['resource.manage'],
+  },
+  {
     test: (moduleKey) => moduleKey === 'community' || moduleKey.startsWith('community/'),
     featureKeys: ['community-post.manage', 'community-group.manage', 'community-config.manage'],
   },

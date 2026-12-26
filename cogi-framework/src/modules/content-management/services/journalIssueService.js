@@ -1,5 +1,5 @@
 import api from '../../../api/axios'
-import { resolveMediaUrl } from '../../../utils/mediaUrl'
+import { buildProtectedFileUrl, resolveMediaUrl } from '../../../utils/mediaUrl'
 
 function toAbsoluteUrl(url) {
   return resolveMediaUrl(url)
@@ -36,13 +36,37 @@ function normalizeMedia(value) {
   const relation = normalizeRelation(value)
   if (!relation || typeof relation !== 'object') return relation
 
+  const providerMetadata = relation.provider_metadata && typeof relation.provider_metadata === 'object'
+    ? relation.provider_metadata
+    : (relation.providerMetadata && typeof relation.providerMetadata === 'object' ? relation.providerMetadata : null)
+  const nestedProviderMetadata = relation.attributes?.provider_metadata && typeof relation.attributes.provider_metadata === 'object'
+    ? relation.attributes.provider_metadata
+    : (relation.attributes?.providerMetadata && typeof relation.attributes.providerMetadata === 'object' ? relation.attributes.providerMetadata : null)
+  const fileAssetId = Number(
+    relation.fileAssetId
+    || providerMetadata?.bridgedFromFileAssetId
+    || nestedProviderMetadata?.bridgedFromFileAssetId
+    || 0,
+  ) || null
+  const storageProvider = String(relation.provider || relation.attributes?.provider || '').trim().toLowerCase()
+  const rawUrl = relation.url || relation.attributes?.url || ''
+  const resolvedUrl = buildProtectedFileUrl({
+    fileAssetId,
+    storageProvider,
+    url: rawUrl,
+  }) || toAbsoluteUrl(rawUrl)
+
   return {
     ...relation,
-    url: toAbsoluteUrl(relation.url),
+    fileAssetId,
+    storageProvider,
+    url: resolvedUrl,
     attributes: relation.attributes
       ? {
         ...relation.attributes,
-        url: toAbsoluteUrl(relation.attributes.url),
+        fileAssetId,
+        storageProvider,
+        url: resolvedUrl,
       }
       : relation.attributes,
   }

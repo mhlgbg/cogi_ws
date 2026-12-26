@@ -1,5 +1,5 @@
 import api from '../../../api/axios'
-import { resolveMediaUrl } from '../../../utils/mediaUrl'
+import { buildProtectedFileUrl, resolveMediaUrl } from '../../../utils/mediaUrl'
 
 function toAbsoluteUrl(url) {
   return resolveMediaUrl(url)
@@ -36,13 +36,37 @@ function normalizeMedia(value) {
   const relation = normalizeRelation(value)
   if (!relation || typeof relation !== 'object') return relation
 
+  const providerMetadata = relation.provider_metadata && typeof relation.provider_metadata === 'object'
+    ? relation.provider_metadata
+    : (relation.providerMetadata && typeof relation.providerMetadata === 'object' ? relation.providerMetadata : null)
+  const nestedProviderMetadata = relation.attributes?.provider_metadata && typeof relation.attributes.provider_metadata === 'object'
+    ? relation.attributes.provider_metadata
+    : (relation.attributes?.providerMetadata && typeof relation.attributes.providerMetadata === 'object' ? relation.attributes.providerMetadata : null)
+  const fileAssetId = Number(
+    relation.fileAssetId
+    || providerMetadata?.bridgedFromFileAssetId
+    || nestedProviderMetadata?.bridgedFromFileAssetId
+    || 0,
+  ) || null
+  const storageProvider = String(relation.provider || relation.attributes?.provider || '').trim().toLowerCase()
+  const rawUrl = relation.url || relation.attributes?.url || ''
+  const resolvedUrl = buildProtectedFileUrl({
+    fileAssetId,
+    storageProvider,
+    url: rawUrl,
+  }) || toAbsoluteUrl(rawUrl)
+
   return {
     ...relation,
-    url: toAbsoluteUrl(relation.url),
+    fileAssetId,
+    storageProvider,
+    url: resolvedUrl,
     attributes: relation.attributes
       ? {
         ...relation.attributes,
-        url: toAbsoluteUrl(relation.attributes.url),
+        fileAssetId,
+        storageProvider,
+        url: resolvedUrl,
       }
       : relation.attributes,
   }
@@ -297,17 +321,81 @@ export async function deleteArticle(id) {
 }
 
 export async function uploadMediaFiles(files = []) {
-  const formData = new FormData()
-  files.forEach((file) => formData.append('files', file))
+  const selectedFiles = Array.isArray(files) ? files.filter(Boolean) : []
+  if (selectedFiles.length === 0) return []
 
-  const res = await api.post('/upload', formData, {
-    headers: {
-      'Content-Type': 'multipart/form-data',
-    },
+  const uploadedRows = []
+  for (const file of selectedFiles) {
+    const formData = new FormData()
+    formData.append('file', file)
+    formData.append('moduleKey', 'article')
+    formData.append('featureKey', 'article.manage')
+    formData.append('entityType', 'article')
+    formData.append('isPublic', 'true')
+
+    const response = await api.post('/tenant/storage/upload', formData)
+    const fileAsset = response?.data?.data || null
+    const fileAssetId = Number(fileAsset?.id || 0) || null
+    if (!fileAssetId) continue
+
+    const storageProvider = String(fileAsset?.provider || '').trim().toLowerCase()
+    const rawUrl = String(fileAsset?.url || '').trim()
+    const resolvedUrl = buildProtectedFileUrl({
+      fileAssetId,
+      storageProvider,
+      url: rawUrl,
+    }) || resolveMediaUrl(rawUrl) || rawUrl
+
+    uploadedRows.push({
+      id: `fa:${fileAssetId}`,
+      fileAssetId,
+      provider: storageProvider || 'local',
+      url: resolvedUrl,
+      originalUrl: rawUrl,
+      name: String(fileAsset?.originalName || fileAsset?.fileName || file.name || '').trim(),
+      mime: String(fileAsset?.mimeType || file.type || '').trim(),
+      ext: String(fileAsset?.extension || '').trim(),
+      size: Number(fileAsset?.size || file.size || 0) || 0,
+      relativePath: String(fileAsset?.relativePath || '').trim(),
+      attributes: {
+        id: `fa:${fileAssetId}`,
+        fileAssetId,
+        provider: storageProvider || 'local',
+        url: resolvedUrl,
+      },
+    })
+  }
+
+  return uploadedRows
+}
+
+export async function importTenantImageUrl(url, mode = 'upload') {
+  const normalizedUrl = String(url || '').trim()
+  if (!normalizedUrl) throw new Error('URL ảnh không được để trống')
+  const res = await api.post('/tenant/storage/import-image-url', {
+    url: normalizedUrl,
+    mode,
   })
+  return res?.data?.data || null
+}
 
-  const rows = Array.isArray(res?.data) ? res.data.map(normalizeMedia).filter(Boolean) : []
-  return rows
+export async function batchAddMissingArticleCovers(documentIds = []) {
+  const ids = Array.isArray(documentIds)
+    ? documentIds.map((item) => String(item || '').trim()).filter(Boolean).slice(0, 50)
+    : []
+  if (ids.length === 0) return { selected: 0, added: 0, alreadyHasCover: 0, notFoundImage: 0, errors: 0 }
+  const res = await api.post('/articles/batch-add-missing-covers', { documentIds: ids })
+  return res?.data?.data || null
+}
+
+export async function previewArticleImport(url) {
+  const res = await api.post('/article-import/preview', { url })
+  return res?.data?.data || null
+}
+
+export async function editArticleWithAi(payload) {
+  const res = await api.post('/ai/article/edit', payload)
+  return res?.data?.data || null
 }
 
 export function getRelationId(value) {
@@ -317,5 +405,24 @@ export function getRelationId(value) {
 }
 
 export function getMediaUrl(value) {
-  return String(value?.url || value?.attributes?.url || '').trim()
+  const rawUrl = String(value?.url || value?.attributes?.url || '').trim()
+  const providerMetadata = value?.provider_metadata && typeof value.provider_metadata === 'object'
+    ? value.provider_metadata
+    : (value?.providerMetadata && typeof value.providerMetadata === 'object' ? value.providerMetadata : null)
+  const nestedProviderMetadata = value?.attributes?.provider_metadata && typeof value.attributes.provider_metadata === 'object'
+    ? value.attributes.provider_metadata
+    : (value?.attributes?.providerMetadata && typeof value.attributes.providerMetadata === 'object' ? value.attributes.providerMetadata : null)
+  const fileAssetId = Number(
+    value?.fileAssetId
+    || providerMetadata?.bridgedFromFileAssetId
+    || nestedProviderMetadata?.bridgedFromFileAssetId
+    || 0,
+  ) || null
+  const storageProvider = String(value?.provider || value?.attributes?.provider || '').trim().toLowerCase()
+
+  return buildProtectedFileUrl({
+    fileAssetId,
+    storageProvider,
+    url: rawUrl,
+  }) || resolveMediaUrl(rawUrl) || rawUrl
 }

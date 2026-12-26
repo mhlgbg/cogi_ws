@@ -57,7 +57,7 @@ async function loadExistingArticle(where: unknown) {
 
   return strapi.db.query(ARTICLE_UID).findOne({
     where: normalizedWhere,
-    select: ['id', 'documentId', 'title', 'slug'],
+    select: ['id', 'documentId', 'title', 'slug', 'sourceUrl'],
     populate: {
       tenant: { select: ['id', 'documentId'] },
       category: {
@@ -122,6 +122,39 @@ async function ensureTenantScopedSlugUnique(params: {
   }
 }
 
+function normalizeSourceUrl(value: unknown): string {
+  return toText(value)
+    .replace(/^https?:\/\/+/i, (match) => match.toLowerCase())
+    .replace(/#.*$/, '')
+    .replace(/\/+$/, '');
+}
+
+async function ensureTenantScopedSourceUrlUnique(params: {
+  sourceUrl: string;
+  tenantRef: string | number;
+  ignoreId?: number | string | null;
+  ignoreDocumentId?: string | null;
+}) {
+  if (!params.sourceUrl) return;
+
+  const matches = await strapi.db.query(ARTICLE_UID).findMany({
+    where: {
+      sourceUrl: params.sourceUrl,
+      tenant: params.tenantRef,
+    },
+    select: ['id', 'documentId'],
+  });
+
+  const duplicate = (matches || []).find((item: any) => {
+    if (String(item?.id) === String(params.ignoreId || '')) return false;
+    if (params.ignoreDocumentId && String(item?.documentId || '') === String(params.ignoreDocumentId)) return false;
+    return true;
+  });
+  if (duplicate) {
+    throw new errors.ApplicationError('Article sourceUrl must be unique within the tenant');
+  }
+}
+
 async function ensureArticleIsValid(params: { data?: GenericRecord; where?: unknown }) {
   const data = (params.data || {}) as GenericRecord;
   const existing = await resolveCurrentArticle(params.where);
@@ -153,6 +186,17 @@ async function ensureArticleIsValid(params: { data?: GenericRecord; where?: unkn
     data.slug = slug;
     await ensureTenantScopedSlugUnique({
       slug,
+      tenantRef,
+      ignoreId: existing?.id ?? null,
+      ignoreDocumentId: toText(existing?.documentId) || toText(requestArticleRef) || null,
+    });
+  }
+
+  const sourceUrl = normalizeSourceUrl(data.sourceUrl ?? existing?.sourceUrl);
+  if (sourceUrl) {
+    data.sourceUrl = sourceUrl;
+    await ensureTenantScopedSourceUrlUnique({
+      sourceUrl,
       tenantRef,
       ignoreId: existing?.id ?? null,
       ignoreDocumentId: toText(existing?.documentId) || toText(requestArticleRef) || null,

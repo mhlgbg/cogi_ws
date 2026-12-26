@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import api from '../api/axios'
 import { beginSession, endSessionGeneration, setInvalidSessionVerifier, clearInvalidSessionVerifier, startSessionVerification } from '../authSession'
 import { isJwtExpiredOrMalformed } from '../utils/jwt'
+import { mergeVerifiedAuthUser } from '../auth/platformAdminIdentity'
 
 const AuthContext = createContext(null)
 const TENANT_STORAGE_KEYS = [
@@ -112,9 +113,7 @@ export default function AuthContextProvider({ children }) {
         if (verificationGeneration.current !== generation) return false
         if (String(localStorage.getItem('authJwt') || '').trim() !== token) return false
 
-        const verifiedUser = response?.data?.user
-          ? { ...user, ...response.data.user }
-          : user
+        const verifiedUser = mergeVerifiedAuthUser(user, response?.data?.user)
 
         localStorage.setItem('authUser', JSON.stringify(verifiedUser))
         setAuthState({ token, user: verifiedUser })

@@ -1,5 +1,7 @@
 import { mergeTenantWhere, parseOptionalPositiveInt, resolveCurrentTenantId, toText } from '../../../utils/tenant-scope';
-import { generateAssistantReply } from '../../public-chat/services/ai-chat';
+import { generateAssistantReply, generateArticleEdit } from '../../public-chat/services/ai-chat';
+
+const sanitizeHtml = require('sanitize-html');
 
 const AI_ASSISTANT_UID = 'api::ai-assistant.ai-assistant';
 const AI_KNOWLEDGE_UID = 'api::ai-knowledge.ai-knowledge';
@@ -212,6 +214,85 @@ async function findKnowledgeByIdOrThrow(id: unknown, tenantId: number | string) 
 
 export function getTenantIdFromContext(ctx: any) {
   return resolveCurrentTenantId(ctx);
+}
+
+export async function editArticleWithAi(body: any, tenantId: number | string) {
+  const payload = extractPayload(body);
+  const html = toText(payload.html);
+  const title = toText(payload.title);
+  const mode = toText(payload.mode).toLowerCase();
+  const instruction = toText(payload.instruction);
+
+  if (!html) {
+    throw new AiManagementError(400, 'Article HTML is required');
+  }
+  if (html.length > 2000000) {
+    throw new AiManagementError(413, 'Article HTML is too large for AI editing');
+  }
+  if (!['layout', 'rewrite', 'custom'].includes(mode)) {
+    throw new AiManagementError(400, 'Invalid AI edit mode');
+  }
+
+  const references: Array<{ token: string; value: string }> = [];
+  let placeholderIndex = 0;
+  const placeholderHtml = html.replace(/\s(src|href)\s*=\s*(['"])(.*?)\2/gi, (_match: string, attr: string, quote: string, value: string) => {
+    const token = `[[COGI_${attr.toUpperCase()}_${placeholderIndex++}]]`;
+    references.push({ token, value });
+    return ` ${attr}="${token}"`;
+  });
+
+  const result = await generateArticleEdit({
+    tenantId,
+    title,
+    html: placeholderHtml,
+    mode,
+    instruction,
+  });
+  if (!result?.content) {
+    throw new AiManagementError(400, 'Chưa bật AI Assistant hoặc OpenAI chưa cấu hình cho tenant.');
+  }
+
+  for (const reference of references) {
+    if (!result.content.includes(reference.token)) {
+      throw new AiManagementError(422, 'AI kết quả không bảo toàn tham chiếu Media hoặc tài liệu');
+    }
+  }
+
+  let restored = result.content;
+  for (const reference of references) {
+    restored = restored.split(reference.token).join(reference.value);
+  }
+
+  const sanitized = sanitizeHtml(restored, {
+    allowedTags: [
+      'p', 'br', 'strong', 'b', 'em', 'i', 'u', 's', 'sup', 'sub',
+      'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+      'ul', 'ol', 'li', 'div', 'span', 'blockquote', 'hr',
+      'a', 'img', 'figure', 'figcaption',
+      'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td',
+    ],
+    allowedAttributes: {
+      '*': ['class', 'style'],
+      a: ['href', 'target', 'rel', 'title'],
+      img: ['src', 'alt', 'title', 'width', 'height'],
+      th: ['colspan', 'rowspan'],
+      td: ['colspan', 'rowspan'],
+    },
+    allowedSchemes: ['http', 'https', 'mailto', 'tel'],
+    allowedSchemesAppliedToAttributes: ['href'],
+    allowProtocolRelative: false,
+    disallowedTagsMode: 'discard',
+  }).trim();
+
+  if (!sanitized) {
+    throw new AiManagementError(422, 'AI kết quả HTML rỗng hoặc không hợp lệ');
+  }
+
+  return {
+    html: sanitized,
+    provider: result.provider,
+    model: result.model,
+  };
 }
 
 export async function getAiAssistant(tenantId: number | string) {

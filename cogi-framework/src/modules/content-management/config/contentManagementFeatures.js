@@ -31,9 +31,33 @@ const contentManagementFeatures = {
       showInMenu: true,
     },
     {
+      name: 'Quản lý tài nguyên',
+      key: 'resource.manage',
+      order: 4,
+      description: 'Quản lý thống nhất Resource và ResourceCategory trong tenant',
+      path: '/resources',
+      showInMenu: true,
+    },
+    {
+      name: 'Page Builder',
+      key: 'page-builder.manage',
+      order: 5,
+      description: 'Tạo và quản lý Page Builder dùng chung cho tenant',
+      path: '/page-builder/pages',
+      showInMenu: true,
+    },
+    {
+      name: 'Nội dung dùng chung',
+      key: 'shared-content.manage',
+      order: 6,
+      description: 'Quản lý nội dung dùng chung cho các module Page Builder',
+      path: '/page-builder/shared-content',
+      showInMenu: true,
+    },
+    {
       name: 'Quan ly tenant config',
       key: 'tenant-config.manage',
-      order: 4,
+      order: 7,
       description: 'Tenant quan ly cac cau hinh JSON cua minh',
       path: '/tenant-configs',
       showInMenu: true,
@@ -41,7 +65,7 @@ const contentManagementFeatures = {
     {
       name: 'Cấu hình tenant',
       key: 'tenant-setting.manage',
-      order: 5,
+      order: 8,
       description: 'Quản lý các cấu hình dùng chung của tenant hiện tại',
       path: '/tenant/settings',
       showInMenu: true,
@@ -49,7 +73,7 @@ const contentManagementFeatures = {
     {
       name: 'Quan ly danh muc tap chi',
       key: 'journal-category.manage',
-      order: 6,
+      order: 9,
       description: 'Tenant quan ly cac danh muc tap chi cua minh',
       path: '/journal-categories',
       showInMenu: true,
@@ -57,7 +81,7 @@ const contentManagementFeatures = {
     {
       name: 'Quan ly tap chi',
       key: 'journal-issue.manage',
-      order: 7,
+      order: 10,
       description: 'Tenant quan ly cac tap chi va cac item ben trong',
       path: '/journal-issues',
       showInMenu: true,
@@ -65,7 +89,7 @@ const contentManagementFeatures = {
     {
       name: 'Quan ly PublicPage',
       key: 'public-page.manage',
-      order: 8,
+      order: 11,
       description: 'Tenant quan ly landing page, lead page va public page cua minh',
       path: '/public-pages',
       showInMenu: true,
@@ -73,7 +97,7 @@ const contentManagementFeatures = {
     {
       name: 'Quan ly Frame Campaign',
       key: 'photo-frame-campaign.manage',
-      order: 9,
+      order: 12,
       description: 'Tenant quan ly chien dich khung hinh cua minh',
       path: '/frame-campaigns',
       showInMenu: true,
@@ -81,7 +105,7 @@ const contentManagementFeatures = {
     {
       name: 'Quan ly tat ca Frame Campaign',
       key: 'photo-frame-campaign.manage.all',
-      order: 10,
+      order: 13,
       description: 'Cho phep xem va quan ly toan bo frame campaign trong tenant hien tai',
       path: '/frame-campaigns',
       showInMenu: false,

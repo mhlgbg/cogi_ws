@@ -1,0 +1,9 @@
+*.sh text eol=lf
+*.env text eol=lf
+*.env.example text eol=lf
+deployment/*.yml text eol=lf
+deployment/*.yaml text eol=lf
+deployment/*.json text eol=lf
+deployment/*.md text eol=lf
+deployment/SHA256SUMS.txt text eol=lf
+*.ps1 text eol=crlf

@@ -109,6 +109,31 @@
       "default": "ACTIVE",
       "required": true
     },
+    "storageSyncStatus": {
+      "type": "enumeration",
+      "enum": [
+        "PENDING",
+        "SYNCING",
+        "RETRY_WAIT",
+        "SYNCED",
+        "FAILED",
+        "CANCELLED"
+      ],
+      "default": "SYNCED",
+      "required": true
+    },
+    "pendingRelativePath": {
+      "type": "string"
+    },
+    "storageObjectVersion": {
+      "type": "string"
+    },
+    "storageSyncErrorCode": {
+      "type": "string"
+    },
+    "storageSyncUpdatedAt": {
+      "type": "datetime"
+    },
     "metadata": {
       "type": "json"
     },

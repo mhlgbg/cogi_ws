@@ -49,6 +49,21 @@ export async function addVoteOption(campaignId, payload) {
   return unwrap(res.data)
 }
 
+export async function addVoteCategory(campaignId, payload) {
+  const res = await api.post(`/vote/campaigns/${encodeURIComponent(campaignId)}/categories`, payload)
+  return unwrap(res.data)
+}
+
+export async function updateVoteCategory(campaignId, categoryId, payload) {
+  const res = await api.put(`/vote/campaigns/${encodeURIComponent(campaignId)}/categories/${encodeURIComponent(categoryId)}`, payload)
+  return unwrap(res.data)
+}
+
+export async function deleteVoteCategory(campaignId, categoryId) {
+  const res = await api.delete(`/vote/campaigns/${encodeURIComponent(campaignId)}/categories/${encodeURIComponent(categoryId)}`)
+  return unwrap(res.data)
+}
+
 export async function updateVoteOption(campaignId, optionId, payload) {
   const res = await api.put(`/vote/campaigns/${encodeURIComponent(campaignId)}/options/${encodeURIComponent(optionId)}`, payload)
   return unwrap(res.data)
@@ -76,6 +91,16 @@ export async function getVoteSubmitContext(campaignId) {
 
 export async function getVoteParticipantView(campaignId) {
   const res = await api.get(`/vote/campaigns/${encodeURIComponent(campaignId)}/participant-view`)
+  return unwrap(res.data)
+}
+
+export async function getVoteOwnDraft(campaignId) {
+  const res = await api.get(`/vote/campaigns/${encodeURIComponent(campaignId)}/draft`)
+  return unwrap(res.data)
+}
+
+export async function saveVoteOwnDraft(campaignId, payload) {
+  const res = await api.put(`/vote/campaigns/${encodeURIComponent(campaignId)}/draft`, payload)
   return unwrap(res.data)
 }
 

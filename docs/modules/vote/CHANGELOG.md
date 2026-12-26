@@ -1,5 +1,35 @@
 # Vote Module Documentation Changelog
 
+## 2026-12-25 (Category display mode per VoteCategory)
+
+- Added non-destructive migration `20261225_002_vote_v2_add_category_display_mode.js` to add `vote_categories.display_mode` with default `TEXT_LIST`.
+- Extended category payload/backend validation with `displayMode: TEXT_LIST | IMAGE_LIST | IMAGE_GRID`.
+- Allowed display-mode-only category updates without bumping `config_revision` (does not invalidate draft business revision).
+- Added management UI for display mode in campaign create + category create/edit.
+- Added shared option renderer for preview, real voting and submitted-ballot review.
+- Supported image list/grid render modes with image zoom, no-image fallback, clear selected/unselected state, and ranked rank/score labels.
+- Updated Vote business/technical docs to include display mode behavior.
+
+## 2026-12-25 (Vote v2.0 category + draft baseline)
+
+- Implemented Vote v2 schema reset migration for Campaign -> Category -> Option plus server-side draft table.
+- Added safety guard in reset migration to refuse destructive reset when existing data already matches Vote v2 shape.
+- Added campaign completion policy (`ALL_REQUIRED` / `ALLOW_PARTIAL`) and per-category voting rules.
+- Added participant draft APIs (`GET/PUT /vote/campaigns/:id/draft`) with revision-based optimistic concurrency.
+- Refactored submit flow to consume confirmed draft revision/config revision in one transaction.
+- Added category CRUD APIs and frontend management UI.
+- Refactored participant ballot workspace to section-by-category rendering with autosave and explicit not-submitted warning.
+- Updated business/technical docs to v2.0 baseline and actual route set.
+
+## 2026-12-20 (Ballot presentation and result UX)
+
+- Added tenant-campaign presentation config using TenantConfig, without schema migration.
+- Supported `list`, `grid` and `cards` ballot layouts plus image/description visibility flags.
+- Shared presentation config across real voting and preview.
+- Excluded DRAFT campaigns from participant listing and direct participant/submit context.
+- Added empty-result state and percentage bars to result views.
+- Multiple-choice percentages use valid ballot count and may exceed 100%.
+
 ## 2026-12-19 (Ranked ballot rank selectors)
 
 - Replaced ranked checkbox UI with one searchable selector per configured rank.

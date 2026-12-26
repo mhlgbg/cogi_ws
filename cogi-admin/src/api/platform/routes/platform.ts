@@ -2,6 +2,33 @@ export default {
   routes: [
     {
       method: 'GET',
+      path: '/platform/page-builder/modules',
+      handler: 'platform.listPageBuilderModuleCatalog',
+      config: {
+        auth: false,
+        middlewares: ['global::is-platform-admin'],
+      },
+    },
+    {
+      method: 'GET',
+      path: '/platform/page-builder/modules/:code',
+      handler: 'platform.getPageBuilderModuleCatalogDetail',
+      config: {
+        auth: false,
+        middlewares: ['global::is-platform-admin'],
+      },
+    },
+    {
+      method: 'GET',
+      path: '/platform/system-info',
+      handler: 'platform.systemInfo',
+      config: {
+        auth: false,
+        middlewares: ['global::is-platform-admin'],
+      },
+    },
+    {
+      method: 'GET',
       path: '/platform/tenants',
       handler: 'platform.listTenants',
       config: {
@@ -328,6 +355,78 @@ export default {
       method: 'POST',
       path: '/platform/tenants/:tenantId/storage-configs/:storageConfigId/test-connection',
       handler: 'platform.testTenantStorageConfigConnection',
+      config: {
+        auth: false,
+        middlewares: ['global::is-platform-admin'],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/platform/storage/cache/cleanup-expired',
+      handler: 'platform.cleanupStorageCacheExpired',
+      config: {
+        auth: false,
+        middlewares: ['global::is-platform-admin'],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/platform/storage/cache/clear-tenant/:tenantId',
+      handler: 'platform.clearStorageCacheByTenant',
+      config: {
+        auth: false,
+        middlewares: ['global::is-platform-admin'],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/platform/storage/cache/clear-all',
+      handler: 'platform.clearStorageCacheAll',
+      config: {
+        auth: false,
+        middlewares: ['global::is-platform-admin'],
+      },
+    },
+    {
+      method: 'GET',
+      path: '/platform/storage/sync-jobs',
+      handler: 'platform.listStorageSyncJobs',
+      config: {
+        auth: false,
+        middlewares: ['global::is-platform-admin'],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/platform/storage/sync-jobs/:jobId/retry',
+      handler: 'platform.retryStorageSyncJob',
+      config: {
+        auth: false,
+        middlewares: ['global::is-platform-admin'],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/platform/storage/sync-jobs/:jobId/cancel',
+      handler: 'platform.cancelStorageSyncJob',
+      config: {
+        auth: false,
+        middlewares: ['global::is-platform-admin'],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/platform/storage/sync-worker/pause',
+      handler: 'platform.pauseStorageSyncWorker',
+      config: {
+        auth: false,
+        middlewares: ['global::is-platform-admin'],
+      },
+    },
+    {
+      method: 'POST',
+      path: '/platform/storage/sync-worker/resume',
+      handler: 'platform.resumeStorageSyncWorker',
       config: {
         auth: false,
         middlewares: ['global::is-platform-admin'],

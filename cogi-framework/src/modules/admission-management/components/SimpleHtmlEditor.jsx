@@ -82,6 +82,8 @@ export default function SimpleHtmlEditor({
   showColorControls = true,
   showTableControls = false,
   allowHtmlMode = true,
+  onAiEdit = null,
+  aiEditing = false,
 }) {
   const editorRef = useRef(null)
   const [mode, setMode] = useState('visual')
@@ -302,6 +304,18 @@ export default function SimpleHtmlEditor({
             </CButton>
           ))}
         </CButtonGroup>
+
+        {onAiEdit ? (
+          <CButton
+            type='button'
+            size='sm'
+            color='info'
+            onClick={() => onAiEdit()}
+            disabled={disabled || aiEditing}
+          >
+            {aiEditing ? 'Đang biên tập...' : 'AI biên tập'}
+          </CButton>
+        ) : null}
 
         <div className='d-flex align-items-center gap-2 flex-wrap'>
           {showLinkControls ? (

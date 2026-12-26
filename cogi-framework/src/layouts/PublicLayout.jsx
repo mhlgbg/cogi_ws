@@ -244,7 +244,7 @@ function resolvePublicPageTitle(pathname, tenantCode) {
   return ''
 }
 
-export default function PublicLayout({ children }) {
+export default function PublicLayout({ children, mode = 'standard' }) {
   const auth = useAuth()
   const feature = useFeature()
   const tenant = useTenant()
@@ -353,6 +353,15 @@ export default function PublicLayout({ children }) {
   )
 
   useEffect(() => {
+    if (mode !== 'standard') {
+      setJournalMenuItems(defaultMenu)
+      setJournalMenuTheme(defaultTheme)
+      setHeaderHtml('')
+      setFooterHtml('')
+      setHomepageLayoutVars({ sloganHtml: '', bannerImageUrl: '' })
+      return undefined
+    }
+
     let cancelled = false
 
     async function loadLayoutConfigs() {
@@ -390,7 +399,7 @@ export default function PublicLayout({ children }) {
     return () => {
       cancelled = true
     }
-  }, [tenantCode])
+  }, [mode, tenantCode])
 
   useEffect(() => {
     setIsMobileMenuOpen(false)
@@ -428,8 +437,23 @@ export default function PublicLayout({ children }) {
     () => resolvePublicPageTitle(location.pathname, tenantCode),
     [location.pathname, tenantCode],
   )
-
   useTenantPageTitle(publicPageTitle)
+
+  const content = children || <Outlet />
+
+  if (mode === 'bare') {
+    return (
+      <div className='public-layout' style={publicLayoutThemeVars}>
+        {content}
+        {(tenantCode || tenant?.resolvedTenant?.tenantCode || tenant?.currentTenant?.tenantCode) ? (
+          <PublicChatWidget
+            tenantCode={tenantCode || tenant?.resolvedTenant?.tenantCode || tenant?.currentTenant?.tenantCode}
+            tenantSlug={tenantCode || tenant?.resolvedTenant?.tenantCode || tenant?.currentTenant?.tenantCode}
+          />
+        ) : null}
+      </div>
+    )
+  }
 
   return (
     <div className='public-layout' style={publicLayoutThemeVars}>
@@ -636,7 +660,7 @@ export default function PublicLayout({ children }) {
 
       <main className='public-layout-main'>
         <CContainer className='public-layout-shell'>
-          {children || <Outlet />}
+          {content}
         </CContainer>
       </main>
 

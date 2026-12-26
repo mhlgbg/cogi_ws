@@ -44,6 +44,22 @@ export default {
       },
     },
     {
+      method: 'POST',
+      path: '/tenant/storage/import-image-url',
+      handler: 'storage.importTenantImageUrl',
+      config: {
+        auth: false,
+        policies: [
+          {
+            name: 'global::has-tenant-permission',
+            config: {
+              key: 'article.manage',
+            },
+          },
+        ],
+      },
+    },
+    {
       method: 'DELETE',
       path: '/tenant/storage/files/:id',
       handler: 'storage.deleteTenantStorageFile',

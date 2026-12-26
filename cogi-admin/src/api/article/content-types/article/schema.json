@@ -74,6 +74,9 @@
       "required": true,
       "index": true
     },
+    "sourceUrl": {
+      "type": "string"
+    },
     "blocks": {
       "type": "dynamiczone",
       "components": [

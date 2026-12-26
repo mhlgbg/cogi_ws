@@ -24,7 +24,7 @@ import AdmissionPublicExamCardPage from '../modules/admission-v1/pages/Admission
 import CandidateExamCardPage from '../modules/admission-management/pages/CandidateExamCardPage'
 import LuckyWheelPresentationPage from '../modules/lucky-wheel-management/pages/LuckyWheelPresentationPage'
 import PhotoFramePublicPage from '../pages/public/PhotoFramePublicPage'
-import PublicPageDetailPage from '../pages/public/PublicPageDetailPage'
+import PublicPageRouteResolver from '../modules/page-builder/PublicPageRouteResolver'
 import LuckyWheelPublicPage from '../pages/public/LuckyWheelPublicPage'
 import QuickMessagePublicPage from '../pages/public/QuickMessagePublicPage'
 import RegistrationCampaignJoinPage from '../modules/registration-campaign/pages/RegistrationCampaignJoinPage'
@@ -37,6 +37,8 @@ import PublicLayout from '../layouts/PublicLayout'
 import PublicChatShell from '../components/public/PublicChatShell'
 import JournalHomePage from '../pages/journal/JournalHomePage'
 import ArticleDetailPage from '../pages/journal/ArticleDetailPage'
+import ResourcePublicPage from '../pages/resources/ResourcePublicPage'
+import ResourceDetailPublicPage from '../pages/resources/ResourceDetailPublicPage'
 import CategoryPage from '../pages/journal/CategoryPage'
 import CategoryArchiveTreePage from '../pages/journal/CategoryArchiveTreePage'
 import JournalIssueCategoryPage from '../pages/journal/JournalIssueCategoryPage'
@@ -217,6 +219,8 @@ export default function AppRouter() {
         <Route path="/t/:tenantCode/community/groups" element={<TenantRoute requireAuth={false}><CommunityPage /></TenantRoute>} />
         <Route path="/t/:tenantCode/community/group/:groupId" element={<TenantRoute requireAuth={false}><CommunityPage /></TenantRoute>} />
         <Route path="/t/:tenantCode/community/my-posts" element={<TenantRoute requireAuth={false}><CommunityPage /></TenantRoute>} />
+        <Route path="/page/:slug" element={<TenantRoute requireAuth={false}><PublicPageRouteResolver /></TenantRoute>} />
+        <Route path="/t/:tenantCode/page/:slug" element={<TenantRoute requireAuth={false}><PublicPageRouteResolver /></TenantRoute>} />
 
         <Route
           path="/"
@@ -232,13 +236,15 @@ export default function AppRouter() {
           <Route path="join/:campaignCode" element={<RegistrationCampaignJoinPage />} />
           <Route path="join/:campaignCode/check-email" element={<RegistrationCampaignCheckEmailPage />} />
           <Route path="journal" element={<JournalHomePage />} />
-          <Route path="page/:slug" element={<PublicPageDetailPage />} />
           <Route path="article/:slug" element={<ArticleDetailPage />} />
           <Route path="category/:slug" element={<CategoryPage />} />
           <Route path="journal-category/:slug" element={<JournalIssueCategoryPage />} />
           <Route path="journal-archive/:slug" element={<JournalIssueArchiveTreePage />} />
           <Route path="journal-issue/:slug" element={<JournalIssueDetailPage />} />
           <Route path="archive/:slug" element={<CategoryArchiveTreePage />} />
+          <Route path="tai-nguyen" element={<ResourcePublicPage />} />
+          <Route path="tai-nguyen/:categorySlug" element={<ResourcePublicPage />} />
+          <Route path="tai-nguyen/:categorySlug/:resourceSlug" element={<ResourceDetailPublicPage />} />
         </Route>
 
         <Route
@@ -256,13 +262,15 @@ export default function AppRouter() {
           <Route path="join/:campaignCode/check-email" element={<RegistrationCampaignCheckEmailPage />} />
           <Route index element={<JournalHomePage />} />
           <Route path="journal" element={<JournalHomePage />} />
-          <Route path="page/:slug" element={<PublicPageDetailPage />} />
           <Route path="article/:slug" element={<ArticleDetailPage />} />
           <Route path="category/:slug" element={<CategoryPage />} />
           <Route path="journal-category/:slug" element={<JournalIssueCategoryPage />} />
           <Route path="journal-archive/:slug" element={<JournalIssueArchiveTreePage />} />
           <Route path="journal-issue/:slug" element={<JournalIssueDetailPage />} />
           <Route path="archive/:slug" element={<CategoryArchiveTreePage />} />
+          <Route path="tai-nguyen" element={<ResourcePublicPage />} />
+          <Route path="tai-nguyen/:categorySlug" element={<ResourcePublicPage />} />
+          <Route path="tai-nguyen/:categorySlug/:resourceSlug" element={<ResourceDetailPublicPage />} />
         </Route>
 
         <Route

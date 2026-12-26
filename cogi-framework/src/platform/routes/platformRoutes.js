@@ -12,8 +12,17 @@ import PermissionDebugger from '../pages/PermissionDebugger.jsx'
 import StravaOperationsPage from '../pages/StravaOperationsPage.jsx'
 import StravaWebhookEventDetailPage from '../pages/StravaWebhookEventDetailPage.jsx'
 import StravaSyncJobDetailPage from '../pages/StravaSyncJobDetailPage.jsx'
+import PlatformSystemInfoPage from '../pages/PlatformSystemInfoPage.jsx'
+import PlatformPageBuilderModuleCatalog from '../pages/PlatformPageBuilderModuleCatalog.jsx'
 
 export const platformNavGroups = [
+  {
+    type: 'item',
+    name: 'Thông tin hệ thống',
+    key: 'platform.system-info',
+    path: '/platform/system-info',
+    order: 0,
+  },
   {
     type: 'group',
     name: 'Platform',
@@ -64,6 +73,13 @@ export const platformNavGroups = [
       },
       {
         type: 'item',
+        name: 'Page Builder Modules',
+        key: 'platform.page-builder-modules',
+        path: '/platform/page-builder/modules',
+        order: 6,
+      },
+      {
+        type: 'item',
         name: 'Strava Operations',
         key: 'platform.integrations.strava',
         path: '/platform/integrations/strava',
@@ -109,6 +125,10 @@ const platformRoutes = [
     element: createElement(Navigate, { to: 'tenants', replace: true }),
   },
   {
+    path: 'system-info',
+    element: createElement(PlatformSystemInfoPage),
+  },
+  {
     path: 'tenants',
     element: createElement(TenantManager),
   },
@@ -131,6 +151,10 @@ const platformRoutes = [
   {
     path: 'settings',
     element: createElement(PlatformSettingsPage),
+  },
+  {
+    path: 'page-builder/modules',
+    element: createElement(PlatformPageBuilderModuleCatalog),
   },
   {
     path: 'integrations/strava',

@@ -151,14 +151,14 @@ export function normalizePopulateInput(rawPopulate: unknown): unknown {
 	}
 
 	if (typeof rawPopulate === 'object') {
-		const values = Object.values(rawPopulate as Record<string, unknown>);
-		const names = values.map(toName).filter(Boolean);
+		const names = Object.keys(rawPopulate as Record<string, unknown>).map(toName).filter(Boolean);
 		if (names.length === 0) return undefined;
 		return names;
 	}
 
 	const single = toName(rawPopulate);
-	return single ? [single] : undefined;
+	const names = single.split(',').map((item) => item.trim()).filter(Boolean);
+	return names.length > 0 ? names : undefined;
 }
 
 export function whereByParam(idParam: unknown) {

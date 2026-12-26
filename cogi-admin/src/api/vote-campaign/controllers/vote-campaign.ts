@@ -8,11 +8,16 @@ import {
   openVoteCampaign,
   closeVoteCampaign,
   addVoteOption,
+  addVoteCategory,
   updateVoteOption,
+  updateVoteCategory,
   deleteVoteOption,
+  deleteVoteCategory,
   addVoteParticipant,
   removeVoteParticipant,
   getVoteSubmitContext,
+  getVoteOwnDraft,
+  saveVoteOwnDraft,
   listVoteTenantUsers,
   addVoteManager,
   removeVoteManager,
@@ -136,6 +141,27 @@ export default {
       ctx.body = { success: true, data: await addVoteOption(ctx, Number(user.id), ctx.params?.id, ctx.request?.body) };
     } catch (error) { return handleError(ctx, error); }
   },
+  async addCategory(ctx: any) {
+    const user = await requireUser(ctx);
+    if (!user) return;
+    try {
+      ctx.body = { success: true, data: await addVoteCategory(ctx, Number(user.id), ctx.params?.id, ctx.request?.body) };
+    } catch (error) { return handleError(ctx, error); }
+  },
+  async updateCategory(ctx: any) {
+    const user = await requireUser(ctx);
+    if (!user) return;
+    try {
+      ctx.body = { success: true, data: await updateVoteCategory(ctx, Number(user.id), ctx.params?.campaignId, ctx.params?.categoryId, ctx.request?.body) };
+    } catch (error) { return handleError(ctx, error); }
+  },
+  async deleteCategory(ctx: any) {
+    const user = await requireUser(ctx);
+    if (!user) return;
+    try {
+      ctx.body = { success: true, data: await deleteVoteCategory(ctx, Number(user.id), ctx.params?.campaignId, ctx.params?.categoryId) };
+    } catch (error) { return handleError(ctx, error); }
+  },
   async updateOption(ctx: any) {
     const user = await requireUser(ctx);
     if (!user) return;
@@ -176,6 +202,20 @@ export default {
     if (!user) return;
     try {
       ctx.body = { success: true, data: await submitVote(ctx, Number(user.id), ctx.params?.id, ctx.request?.body) };
+    } catch (error) { return handleError(ctx, error); }
+  },
+  async ownDraft(ctx: any) {
+    const user = await requireUser(ctx);
+    if (!user) return;
+    try {
+      ctx.body = { success: true, data: await getVoteOwnDraft(ctx, Number(user.id), ctx.params?.id) };
+    } catch (error) { return handleError(ctx, error); }
+  },
+  async saveDraft(ctx: any) {
+    const user = await requireUser(ctx);
+    if (!user) return;
+    try {
+      ctx.body = { success: true, data: await saveVoteOwnDraft(ctx, Number(user.id), ctx.params?.id, ctx.request?.body) };
     } catch (error) { return handleError(ctx, error); }
   },
   async tenantUsers(ctx: any) {

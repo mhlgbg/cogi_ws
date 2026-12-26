@@ -74,6 +74,56 @@ export function getApiMessage(error, fallback) {
   return typeof fallback === 'string' && fallback.trim() ? fallback.trim() : 'Yeu cau khong thanh cong.'
 }
 
+export async function getPlatformSystemInfo() {
+  const response = await platformApi.get('/platform/system-info')
+  return response?.data?.data || null
+}
+
+export async function listStorageSyncJobs(params = {}) {
+  const response = await platformApi.get('/platform/storage/sync-jobs', {
+    params: {
+      ...(params?.status ? { status: params.status } : {}),
+      ...(params?.tenantId ? { tenantId: params.tenantId } : {}),
+      ...(params?.page ? { page: params.page } : {}),
+      ...(params?.pageSize ? { pageSize: params.pageSize } : {}),
+    },
+  })
+  return response?.data?.data || { jobs: [], stats: {}, worker: {} }
+}
+
+export async function retryStorageSyncJob(jobId) {
+  const response = await platformApi.post(`/platform/storage/sync-jobs/${encodeURIComponent(jobId)}/retry`, { confirm: true })
+  return response?.data?.data || null
+}
+
+export async function cancelStorageSyncJob(jobId) {
+  const response = await platformApi.post(`/platform/storage/sync-jobs/${encodeURIComponent(jobId)}/cancel`, { confirm: true })
+  return response?.data?.data || null
+}
+
+export async function pauseStorageSyncWorker() {
+  const response = await platformApi.post('/platform/storage/sync-worker/pause', { confirm: true })
+  return response?.data?.data || null
+}
+
+export async function resumeStorageSyncWorker() {
+  const response = await platformApi.post('/platform/storage/sync-worker/resume')
+  return response?.data?.data || null
+}
+
+export async function getPlatformPageBuilderModuleCatalog(params = {}) {
+  const response = await platformApi.get('/platform/page-builder/modules', { params })
+  return {
+    data: Array.isArray(response?.data?.data) ? response.data.data : [],
+    meta: response?.data?.meta || {},
+  }
+}
+
+export async function getPlatformPageBuilderModuleCatalogDetail(code) {
+  const response = await platformApi.get(`/platform/page-builder/modules/${encodeURIComponent(code)}`)
+  return response?.data?.data || null
+}
+
 export async function getPlatformTenants() {
   const response = await platformApi.get('/platform/tenants')
   return Array.isArray(response?.data?.data) ? response.data.data : []

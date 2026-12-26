@@ -1,0 +1,51 @@
+{
+  "kind": "collectionType",
+  "collectionName": "shared_contents",
+  "info": {
+    "singularName": "shared-content",
+    "pluralName": "shared-contents",
+    "displayName": "Shared Content",
+    "description": "Reusable tenant-scoped HTML or Menu content for Page Builder."
+  },
+  "options": {
+    "draftAndPublish": false
+  },
+  "pluginOptions": {},
+  "attributes": {
+    "tenant": {
+      "type": "relation",
+      "relation": "manyToOne",
+      "target": "api::tenant.tenant",
+      "required": true,
+      "index": true
+    },
+    "type": {
+      "type": "enumeration",
+      "enum": ["html", "menu", "image-slider", "image"],
+      "required": true
+    },
+    "code": {
+      "type": "string",
+      "required": true
+    },
+    "name": {
+      "type": "string",
+      "required": true
+    },
+    "content": {
+      "type": "json"
+    },
+    "html": {
+      "type": "richtext"
+    },
+    "status": {
+      "type": "enumeration",
+      "enum": ["draft", "published"],
+      "required": true,
+      "default": "draft"
+    },
+    "publishedAt": {
+      "type": "datetime"
+    }
+  }
+}

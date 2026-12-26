@@ -1,13 +1,27 @@
 import { useNavigate } from 'react-router-dom'
+import { useEffect, useState } from 'react'
 import { useAuth } from '../contexts/AuthContext'
 import { useFeature } from '../contexts/FeatureContext'
 import { useTenant } from '../contexts/TenantContext'
+import { getPlatformSystemInfo } from '../platform/services/platformApi'
+import { resolvePlatformAdminFlag } from '../auth/platformAdminIdentity'
 
 export default function AppHeader({ onToggleSidebar }) {
   const navigate = useNavigate()
   const auth = useAuth()
   const tenant = useTenant()
   const feature = useFeature()
+  const [systemInfo, setSystemInfo] = useState(null)
+  const isPlatformAdmin = resolvePlatformAdminFlag(auth)
+
+  useEffect(() => {
+    if (!isPlatformAdmin) return undefined
+    let mounted = true
+    getPlatformSystemInfo()
+      .then((data) => { if (mounted) setSystemInfo(data) })
+      .catch(() => {})
+    return () => { mounted = false }
+  }, [isPlatformAdmin])
 
   const roleText = feature?.status === 'loaded'
     ? (feature?.roles || [])
@@ -60,6 +74,11 @@ export default function AppHeader({ onToggleSidebar }) {
         )}
         */}
         <div className="tenant-header-meta">
+          {isPlatformAdmin ? (
+            <div className="tenant-header-roles">
+              {systemInfo?.environment || 'ENV UNKNOWN'} · Backend {systemInfo?.releaseId || 'UNKNOWN'} · Frontend {import.meta.env.VITE_COGI_RELEASE_ID || 'UNKNOWN'}
+            </div>
+          ) : null}
           <div className="tenant-header-user">
             Xin chào: {userDisplayName}
           </div>

@@ -17,7 +17,7 @@ import UsefulLinks from '../../components/UsefulLinks'
 import { useTenant } from '../../contexts/TenantContext'
 import { getTenantConfigByKey } from '../../modules/content-management/services/tenantConfigService'
 import { getSliderByCode } from '../../modules/content-management/services/sliderService'
-import { resolveMediaUrl } from '../../utils/mediaUrl'
+import { buildProtectedFileUrl, resolveMediaUrl } from '../../utils/mediaUrl'
 import { buildTenantUrl } from '../../utils/tenantRouting'
 import { normalizeJournalCategoryList, normalizeJournalIssueList } from './journalPublicUtils'
 
@@ -80,6 +80,21 @@ function toAbsoluteUrl(url) {
   return resolveMediaUrl(url)
 }
 
+function resolveProtectedMediaUrl(file) {
+  const rawUrl = String(file?.url || '').trim()
+  const providerMetadata = file?.provider_metadata && typeof file.provider_metadata === 'object'
+    ? file.provider_metadata
+    : (file?.providerMetadata && typeof file.providerMetadata === 'object' ? file.providerMetadata : null)
+  const fileAssetId = Number(file?.fileAssetId || providerMetadata?.bridgedFromFileAssetId || 0) || null
+  const storageProvider = String(file?.provider || '').trim().toLowerCase()
+
+  return buildProtectedFileUrl({
+    fileAssetId,
+    storageProvider,
+    url: rawUrl,
+  }) || toAbsoluteUrl(rawUrl)
+}
+
 function sanitizeHtml(html) {
   const source = String(html || '').trim()
   if (!source) return ''
@@ -136,18 +151,18 @@ function normalizeArticleList(payload) {
       ? {
         id: base.cover.data.id,
         ...base.cover.data.attributes,
-        url: toAbsoluteUrl(base.cover.data.attributes.url),
+        url: resolveProtectedMediaUrl(base.cover.data.attributes),
       }
       : base?.cover?.attributes && typeof base.cover.attributes === 'object'
         ? {
           id: base.cover.id,
           ...base.cover.attributes,
-          url: toAbsoluteUrl(base.cover.attributes.url),
+          url: resolveProtectedMediaUrl(base.cover.attributes),
         }
         : base?.cover && typeof base.cover === 'object'
           ? {
             ...base.cover,
-            url: toAbsoluteUrl(base.cover.url),
+            url: resolveProtectedMediaUrl(base.cover),
           }
           : null
 

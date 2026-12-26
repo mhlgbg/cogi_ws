@@ -1,8 +1,11 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import storageService from '../../../services/storage-service';
 import { sendStoredFileResponse } from '../../../utils/file-asset-delivery';
 import { findEntityByRef, resolveCurrentTenantId } from '../../../utils/tenant-scope';
 import { verifyAssessmentRuntimeFileAssetToken } from '../../assessment-runtime/services/assessment-runtime';
+import { buildStorageErrorLog, classifyStorageError } from '../../../services/storage-error-taxonomy';
 
 const TENANT_UID = 'api::tenant.tenant';
 const TENANT_STORAGE_UID = 'api::tenant-storage.tenant-storage';
@@ -35,6 +38,63 @@ function toBoolean(value: unknown, fallback = true): boolean {
 function resolveUploadFile(value: any): any {
   if (Array.isArray(value)) return value[0] || null;
   return value || null;
+}
+
+function isPrivateAddress(address: string): boolean {
+  if (net.isIPv4(address)) {
+    const parts = address.split('.').map(Number);
+    return parts[0] === 10
+      || parts[0] === 127
+      || (parts[0] === 169 && parts[1] === 254)
+      || (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31)
+      || (parts[0] === 192 && parts[1] === 168)
+      || parts[0] === 0
+      || parts[0] >= 224;
+  }
+  const lower = address.toLowerCase();
+  return lower === '::1' || lower === '::' || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80') || lower.startsWith('ff');
+}
+
+async function assertSafeExternalUrl(rawUrl: string): Promise<URL> {
+  let url: URL;
+  try {
+    url = new URL(String(rawUrl || '').trim());
+  } catch {
+    throw Object.assign(new Error('URL ảnh không hợp lệ'), { status: 400 });
+  }
+  if (!['http:', 'https:'].includes(url.protocol)) {
+    throw Object.assign(new Error('Chỉ chấp nhận URL HTTP hoặc HTTPS'), { status: 400 });
+  }
+  const hostname = url.hostname.toLowerCase();
+  if (hostname === 'localhost' || hostname.endsWith('.localhost') || hostname.endsWith('.local')) {
+    throw Object.assign(new Error('URL nguồn bị chặn vì trỏ tới địa chỉ nội bộ'), { status: 400 });
+  }
+  const dnsRows = await dns.lookup(hostname, { all: true, verbatim: true });
+  if (!dnsRows.length || dnsRows.some((row) => isPrivateAddress(row.address))) {
+    throw Object.assign(new Error('URL nguồn bị chặn vì trỏ tới mạng nội bộ hoặc metadata endpoint'), { status: 400 });
+  }
+  return url;
+}
+
+function isValidImagePayload(buffer: Buffer, contentType: string): string {
+  const normalizedType = toText(contentType).split(';')[0].toLowerCase();
+  const png = buffer.length >= 8 && buffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+  const jpeg = buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  const gif = buffer.length >= 6 && /^GIF8[7,9]a/.test(buffer.subarray(0, 6).toString('ascii'));
+  const webp = buffer.length >= 12 && buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP';
+  const bmp = buffer.length >= 2 && buffer.subarray(0, 2).toString('ascii') === 'BM';
+  const avif = buffer.length >= 12 && buffer.subarray(4, 12).toString('ascii').includes('ftyp');
+  if (png) return 'image/png';
+  if (jpeg) return 'image/jpeg';
+  if (gif) return 'image/gif';
+  if (webp) return 'image/webp';
+  if (bmp) return 'image/bmp';
+  if (avif) return 'image/avif';
+  if (normalizedType === 'image/svg+xml') {
+    const text = buffer.subarray(0, Math.min(buffer.length, 4096)).toString('utf8').trimStart().toLowerCase();
+    if (text.includes('<svg')) return 'image/svg+xml';
+  }
+  throw Object.assign(new Error('Nội dung tải về không phải ảnh hợp lệ'), { status: 400 });
 }
 
 type AdmissionAccessTokenPayload = {
@@ -127,6 +187,7 @@ async function hasActiveTenantMembership(userId: number, tenantId: number) {
 async function findFileAssetForDownloadOrThrow(fileAssetRef: unknown) {
   const fileAsset = await findEntityByRef(FILE_ASSET_UID, fileAssetRef, {
     tenant: { select: ['id', 'code'] },
+    storageConfig: { select: ['id', 'provider', 'settings', 'publicBaseUrl'] },
   });
 
   if (!fileAsset?.id || toText(fileAsset?.status).toUpperCase() === 'DELETED') {
@@ -374,7 +435,28 @@ export default {
         return ctx.forbidden('Forbidden');
       }
 
-      strapi.log.error('[storage.downloadFileAsset] unexpected error', error);
+      strapi.log.error('[storage.downloadFileAsset] unexpected error', buildStorageErrorLog({
+        operation: 'GET',
+        tenantCode: fileAssetRef,
+        fileAssetId: fileAssetRef,
+        sourceModule: 'storage.download',
+        requestOrigin: toText(ctx.request?.headers?.origin || ''),
+        correlationId: toText(ctx.request?.headers?.['x-request-id'] || ''),
+        error,
+      }) as any);
+
+      const category = classifyStorageError(error);
+      if (category === 'THROTTLING' || category === 'PROVIDER_UNAVAILABLE') {
+        ctx.status = 503;
+        ctx.body = {
+          error: {
+            message: 'Storage service is temporarily unavailable',
+            code: 'STORAGE_TEMPORARILY_UNAVAILABLE',
+          },
+        };
+        return;
+      }
+
       return ctx.internalServerError('Failed to download file');
     }
   },
@@ -437,7 +519,7 @@ export default {
         strapi.db.query(FILE_ASSET_UID).count({ where }),
         strapi.db.query(FILE_ASSET_UID).findMany({
           where,
-          select: ['id', 'code', 'moduleKey', 'entityType', 'entityId', 'originalName', 'fileName', 'extension', 'mimeType', 'size', 'provider', 'relativePath', 'url', 'downloadCount', 'lastAccessAt', 'status', 'isPublic', 'isDeleted', 'createdAt', 'updatedAt'],
+          select: ['id', 'code', 'moduleKey', 'entityType', 'entityId', 'originalName', 'fileName', 'extension', 'mimeType', 'size', 'provider', 'relativePath', 'url', 'downloadCount', 'lastAccessAt', 'status', 'isPublic', 'isDeleted', 'storageSyncStatus', 'storageSyncErrorCode', 'storageSyncUpdatedAt', 'pendingRelativePath', 'storageObjectVersion', 'createdAt', 'updatedAt'],
           populate: {
             uploadedBy: {
               select: ['id', 'username', 'email'],
@@ -495,7 +577,11 @@ export default {
 
       ctx.body = {
         ok: true,
-        data: fileAsset,
+        data: {
+          ...fileAsset,
+          storageAccepted: true,
+          storageSynced: toText(fileAsset?.storageSyncStatus).toUpperCase() === 'SYNCED',
+        },
       };
     } catch (error: any) {
       const message = String(error?.message || '');
@@ -516,6 +602,109 @@ export default {
 
       strapi.log.error('[storage.uploadTenantStorageFile] unexpected error', error);
       return ctx.internalServerError('Failed to upload tenant storage file');
+    }
+  },
+
+  async importTenantImageUrl(ctx: any) {
+    try {
+      const tenant = await findCurrentTenantOrThrow(ctx);
+      const rawUrl = toText(ctx.request?.body?.url);
+      const mode = toText(ctx.request?.body?.mode).toLowerCase() === 'direct' ? 'direct' : 'upload';
+      if (mode === 'direct') {
+        let directUrl: URL;
+        try {
+          directUrl = new URL(rawUrl);
+        } catch {
+          throw Object.assign(new Error('URL ảnh trực tiếp không hợp lệ'), { status: 400 });
+        }
+        if (!['http:', 'https:'].includes(directUrl.protocol)) {
+          throw Object.assign(new Error('Chỉ chấp nhận URL HTTP hoặc HTTPS'), { status: 400 });
+        }
+        ctx.body = {
+          ok: true,
+          data: {
+            kind: 'external',
+            url: directUrl.toString(),
+          },
+        };
+        return;
+      }
+      const safeUrl = await assertSafeExternalUrl(rawUrl);
+
+      let current = safeUrl;
+      let response: globalThis.Response | null = null;
+      for (let redirectCount = 0; redirectCount <= 5; redirectCount += 1) {
+        await assertSafeExternalUrl(current.toString());
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 15000);
+        try {
+          response = await fetch(current.toString(), {
+            redirect: 'manual',
+            signal: controller.signal,
+            headers: {
+              'User-Agent': 'COGI TenantImagePicker/1.0',
+              Accept: 'image/*',
+            },
+          });
+        } finally {
+          clearTimeout(timeout);
+        }
+        if ([301, 302, 303, 307, 308].includes(response.status)) {
+          if (redirectCount === 5) throw Object.assign(new Error('Quá nhiều redirect khi tải ảnh'), { status: 400 });
+          const location = response.headers.get('location');
+          if (!location) throw Object.assign(new Error('Redirect tải ảnh không có Location'), { status: 400 });
+          current = new URL(location, current);
+          continue;
+        }
+        break;
+      }
+      if (!response || !response.ok) {
+        throw Object.assign(new Error(`Nguồn ảnh trả về lỗi ${response?.status || 502}`), { status: 502 });
+      }
+
+      const contentType = response.headers.get('content-type') || '';
+      const arrayBuffer = await response.arrayBuffer();
+      const buffer = Buffer.from(arrayBuffer);
+      if (buffer.length === 0) throw Object.assign(new Error('Nguồn ảnh không có dữ liệu'), { status: 400 });
+      if (buffer.length > 10 * 1024 * 1024) throw Object.assign(new Error('Dung lượng ảnh tối đa là 10 MB'), { status: 400 });
+      const mimeType = isValidImagePayload(buffer, contentType);
+      const checksum = crypto.createHash('sha256').update(buffer).digest('hex');
+      const existing = await storageService.findFileAssetByTenantChecksum(tenant.id, checksum);
+      const fileAsset = existing?.id
+        ? existing
+        : await storageService.uploadBufferAtObjectKey({
+          tenant,
+          objectKey: `tenants/${String(tenant.code || 'tenant').replace(/[^a-z0-9_-]/gi, '-')}/article-images/${checksum}.${mimeType === 'image/jpeg' ? 'jpg' : mimeType.split('/')[1].replace(/[^a-z0-9]/gi, '')}`,
+          buffer,
+          originalName: decodeURIComponent(current.pathname.split('/').pop() || `image.${mimeType === 'image/jpeg' ? 'jpg' : mimeType.split('/')[1]}`),
+          mimeType,
+          moduleKey: 'article',
+          uploadedBy: ctx.state?.user?.id || null,
+          isPublic: true,
+          metadata: { provider: 'cogi', checksum, sourceType: 'remote-url', sourceUrl: safeUrl.toString() },
+        });
+
+      ctx.body = {
+        ok: true,
+        data: {
+          kind: 'file-asset',
+          fileAssetId: Number(fileAsset.id),
+          fileAssetRef: `fa:${Number(fileAsset.id)}`,
+          url: fileAsset.url,
+          name: fileAsset.originalName || fileAsset.fileName,
+          mimeType: fileAsset.mimeType,
+          size: Number(fileAsset.size || buffer.length),
+          storageAccepted: true,
+          storageSynced: toText(fileAsset?.storageSyncStatus).toUpperCase() === 'SYNCED',
+          storageSyncStatus: toText(fileAsset?.storageSyncStatus || 'SYNCED') || 'SYNCED',
+        },
+      };
+    } catch (error: any) {
+      const status = Number(error?.status || 400);
+      const message = String(error?.message || 'Không thể tải ảnh từ URL');
+      if (status === 502) return ctx.badRequest(message);
+      strapi.log.warn(`[storage.importTenantImageUrl] ${message}`);
+      return ctx.badRequest(message);
     }
   },
 
@@ -609,7 +798,11 @@ export default {
 
       ctx.body = {
         ok: true,
-        data: fileAsset,
+        data: {
+          ...fileAsset,
+          storageAccepted: true,
+          storageSynced: toText(fileAsset?.storageSyncStatus).toUpperCase() === 'SYNCED',
+        },
       };
     } catch (error: any) {
       const message = String(error?.message || '');

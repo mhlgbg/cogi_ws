@@ -1,0 +1,141 @@
+{
+  "pages": [
+    {
+      "title": "Trang chủ Page Builder mẫu",
+      "slug": "page-builder-home",
+      "summary": "Trang thử nghiệm Page Builder dùng chung cho tenant",
+      "status": "draft",
+      "isHome": false,
+      "isTemplate": false,
+      "templateName": "",
+      "layout": {
+        "style": {},
+        "responsive": { "desktopColumns": 1, "tabletColumns": 1, "mobileColumns": 1 },
+        "rows": [
+          {
+            "id": "sample-row-header",
+            "style": { "backgroundColor": "#f8fafc", "padding": "16px" },
+            "responsive": { "desktopColumns": 1, "tabletColumns": 1, "mobileColumns": 1 },
+            "cells": [
+              {
+                "id": "sample-cell-header",
+                "instanceId": "m-header",
+                "moduleType": "custom-html",
+                "moduleConfig": {},
+                "params": { "html": "<h1>Header Page Builder</h1>" },
+                "bindings": {},
+                "style": { "padding": "8px" },
+                "responsive": {}
+              }
+            ]
+          },
+          {
+            "id": "sample-row-menu",
+            "style": { "padding": "8px 16px" },
+            "responsive": { "desktopColumns": 1, "tabletColumns": 1, "mobileColumns": 1 },
+            "cells": [
+              {
+                "id": "sample-cell-menu",
+                "instanceId": "m-menu",
+                "moduleType": "menu",
+                "moduleConfig": {},
+                "params": { "configKey": "menuJournal" },
+                "bindings": {},
+                "style": {},
+                "responsive": {}
+              }
+            ]
+          },
+          {
+            "id": "sample-row-two-lists",
+            "style": { "gap": "16px", "padding": "16px" },
+            "responsive": { "desktopColumns": 2, "tabletColumns": 2, "mobileColumns": 1 },
+            "cells": [
+              {
+                "id": "sample-cell-list-1",
+                "instanceId": "m101",
+                "moduleType": "category-article-list",
+                "moduleConfig": {},
+                "params": { "categorySlug": "tuyen-sinh", "q": "", "page": 1, "pageSize": 10, "showSearch": true, "showPagination": true },
+                "bindings": {
+                  "categorySlug": { "source": "fixed", "key": "categorySlug", "value": "tuyen-sinh" },
+                  "q": { "source": "query", "key": "q" },
+                  "page": { "source": "query", "key": "page" },
+                  "pageSize": { "source": "fixed", "key": "pageSize", "value": 10 }
+                },
+                "style": { "padding": "12px", "borderColor": "#e2e8f0", "borderWidth": "1px", "borderStyle": "solid", "borderRadius": "8px" },
+                "responsive": {}
+              },
+              {
+                "id": "sample-cell-list-2",
+                "instanceId": "m102",
+                "moduleType": "category-article-list",
+                "moduleConfig": {},
+                "params": { "categorySlug": "hoat-dong", "q": "", "page": 1, "pageSize": 10, "showSearch": true, "showPagination": true },
+                "bindings": {
+                  "categorySlug": { "source": "fixed", "key": "categorySlug", "value": "hoat-dong" },
+                  "q": { "source": "query", "key": "q" },
+                  "page": { "source": "query", "key": "page" },
+                  "pageSize": { "source": "fixed", "key": "pageSize", "value": 10 }
+                },
+                "style": { "padding": "12px", "borderColor": "#e2e8f0", "borderWidth": "1px", "borderStyle": "solid", "borderRadius": "8px" },
+                "responsive": {}
+              }
+            ]
+          },
+          {
+            "id": "sample-row-footer",
+            "style": { "backgroundColor": "#0f172a", "textColor": "#ffffff", "padding": "16px" },
+            "responsive": { "desktopColumns": 1, "tabletColumns": 1, "mobileColumns": 1 },
+            "cells": [
+              {
+                "id": "sample-cell-footer",
+                "instanceId": "m-footer",
+                "moduleType": "custom-html",
+                "moduleConfig": {},
+                "params": { "html": "<footer>Footer Page Builder</footer>" },
+                "bindings": {},
+                "style": {},
+                "responsive": {}
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "title": "Trang chi tiết bài viết mẫu",
+      "slug": "page-builder-article-detail",
+      "summary": "Trang chi tiết bài viết bằng Article Detail module",
+      "status": "draft",
+      "isHome": false,
+      "isTemplate": false,
+      "templateName": "",
+      "layout": {
+        "style": {},
+        "responsive": { "desktopColumns": 1, "tabletColumns": 1, "mobileColumns": 1 },
+        "rows": [
+          {
+            "id": "detail-row",
+            "style": { "padding": "16px" },
+            "responsive": { "desktopColumns": 1, "tabletColumns": 1, "mobileColumns": 1 },
+            "cells": [
+              {
+                "id": "detail-cell",
+                "instanceId": "m-detail",
+                "moduleType": "article-detail",
+                "moduleConfig": {},
+                "params": { "articleSlug": "" },
+                "bindings": {
+                  "articleSlug": { "source": "route", "key": "articleSlug" }
+                },
+                "style": {},
+                "responsive": {}
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

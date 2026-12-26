@@ -12,6 +12,7 @@ const USER_UID = 'plugin::users-permissions.user';
 const ROLE_DISABLED_FOR_TENANT_REASON = 'ROLE_DISABLED_FOR_TENANT';
 const MANUAL_PLATFORM_ADMIN_ACTION_REASON = 'MANUAL_PLATFORM_ADMIN_ACTION';
 const STORAGE_PROVIDER_VALUES = ['local', 's3', 'minio', 'wasabi', 'azure', 'gcs'] as const;
+const STORAGE_MODE_VALUES = ['LOCAL', 'S3_SYNC', 'S3_WRITE_BACK'] as const;
 const TENANTS_CODE_CI_UNIQUE_INDEX = 'tenants_code_ci_unique';
 
 import {
@@ -22,7 +23,28 @@ import {
 } from '../../../services/platform-settings';
 
 import storageService from '../../../services/storage-service';
+import { getStorageSchedulerSnapshot } from '../../../services/storage-s3-scheduler';
+import {
+  getStorageCacheSnapshot,
+  cleanupExpiredStorageCache,
+  clearStorageCacheAll as clearStorageCacheAllService,
+  clearStorageCacheByTenant as clearStorageCacheByTenantService,
+} from '../../../services/storage-cache';
+import { getPendingStorageSnapshot } from '../../../services/storage-pending';
+import { readStorageMetricsSnapshot } from '../../../services/storage-metrics';
+import { getS3ClientManagerSnapshot } from '../../../services/storage-s3-client-manager';
+import { getStorageRuntimeConfig } from '../../../services/storage-runtime-config';
+import {
+  getStorageSyncQueueStats,
+  listStorageSyncJobs,
+  retryFailedStorageSyncJob,
+  cancelStorageSyncJob,
+  pauseStorageSyncWorker,
+  resumeStorageSyncWorker,
+  getStorageSyncWorkerState,
+} from '../../../services/storage-sync-queue';
 import { createUserTenant } from '../../admin/services/invite-user';
+import { getPageBuilderModuleCatalog } from '../services/page-builder-module-catalog';
 
 const PLATFORM_STATUS_TO_TENANT_STATUS: Record<string, 'active' | 'suspended' | 'inactive'> = {
   ACTIVE: 'active',
@@ -327,6 +349,16 @@ function readTenantStoragePayload(body: any, options?: { partial?: boolean }) {
     payload.provider = 'local';
   }
 
+  if (Object.prototype.hasOwnProperty.call(body || {}, 'storageMode')) {
+    const storageMode = toText(body?.storageMode).toUpperCase();
+    if (!storageMode || !STORAGE_MODE_VALUES.includes(storageMode as any)) {
+      throw new Error(`storageMode must be one of: ${STORAGE_MODE_VALUES.join(', ')}`);
+    }
+    payload.storageMode = storageMode;
+  } else if (!partial) {
+    payload.storageMode = 'S3_SYNC';
+  }
+
   if (Object.prototype.hasOwnProperty.call(body || {}, 'basePath')) {
     const basePath = toText(body?.basePath);
     if (!basePath) throw new Error('basePath is required');
@@ -395,6 +427,7 @@ function buildTenantStorageRow(item: any, defaultStorageConfigId: number | null)
     id,
     name: toText(item?.name) || null,
     provider: toText(item?.provider) || 'local',
+    storageMode: toText(item?.storageMode || item?.storage_mode) || 'S3_SYNC',
     basePath: toText(item?.basePath) || null,
     publicBaseUrl: toText(item?.publicBaseUrl) || null,
     quotaGB: toText(item?.quotaGB) || '5',
@@ -1092,6 +1125,137 @@ async function findTenantUserRoleAssignments(options: {
 }
 
 export default {
+  async systemInfo(ctx: any) {
+    try {
+      const result = await strapi.db.connection.raw(`
+        select
+          current_database() as database_name,
+          current_schema() as database_schema,
+          current_setting('server_version') as postgres_version,
+          inet_server_addr()::text as server_address,
+          inet_server_port() as server_port
+      `);
+      const database = Array.isArray(result?.rows) ? result.rows[0] : null;
+      let actualInstanceIdentifier = '';
+      let instanceStatus = 'AVAILABLE';
+      try {
+        const instanceResult = await strapi.db.connection.raw('select system_identifier::text as instance_identifier from pg_control_system()');
+        actualInstanceIdentifier = toText(Array.isArray(instanceResult?.rows) ? instanceResult.rows[0]?.instance_identifier : '');
+      } catch (error: any) {
+        instanceStatus = 'UNAVAILABLE';
+        strapi.log.warn('[platform.systemInfo] PostgreSQL instance identifier unavailable; database identity remains connected');
+      }
+      const actualDatabaseName = toText(database?.database_name) || 'UNKNOWN';
+      const actualSchema = toText(database?.database_schema) || 'UNKNOWN';
+      const expectedDatabaseName = toText(process.env.COGI_EXPECTED_DATABASE_NAME);
+      const expectedSchema = toText(process.env.COGI_EXPECTED_DATABASE_SCHEMA || process.env.DATABASE_SCHEMA);
+      const expectedInstanceIdentifier = toText(process.env.COGI_EXPECTED_DATABASE_INSTANCE_ID);
+      const environment = toText(process.env.COGI_ENVIRONMENT || process.env.NODE_ENV).toUpperCase() || 'UNKNOWN';
+      const releaseId = toText(process.env.COGI_RELEASE_ID) || 'UNKNOWN';
+      const deployedAt = toText(process.env.COGI_DEPLOYED_AT) || null;
+      const databaseNameSchemaMatch = Boolean(expectedDatabaseName)
+        && expectedDatabaseName === actualDatabaseName
+        && (!expectedSchema || expectedSchema === actualSchema);
+      const instanceMatchesExpected = !expectedInstanceIdentifier
+        ? null
+        : actualInstanceIdentifier
+          ? expectedInstanceIdentifier === actualInstanceIdentifier
+          : null;
+      const databaseMatchesExpected = databaseNameSchemaMatch && instanceMatchesExpected !== false
+        ? (expectedInstanceIdentifier && instanceMatchesExpected === null ? null : true)
+        : false;
+      const storageConfig = getStorageRuntimeConfig();
+      const [scheduler, cache, pending, metrics, syncQueue] = await Promise.all([
+        Promise.resolve(getStorageSchedulerSnapshot()),
+        getStorageCacheSnapshot(),
+        getPendingStorageSnapshot(),
+        Promise.resolve(readStorageMetricsSnapshot()),
+        getStorageSyncQueueStats(),
+      ]);
+      const clientManager = getS3ClientManagerSnapshot();
+
+      ctx.body = {
+        ok: true,
+        data: {
+          environment,
+          releaseId,
+          backendVersion: toText(process.env.COGI_BACKEND_VERSION) || 'UNKNOWN',
+          frontendExpectedVersion: toText(process.env.COGI_FRONTEND_VERSION) || 'UNKNOWN',
+          frontendReleaseId: toText(process.env.COGI_FRONTEND_RELEASE_ID) || 'UNKNOWN',
+          backendImageRef: toText(process.env.COGI_BACKEND_IMAGE_REF) || 'UNKNOWN',
+          frontendImageRef: toText(process.env.COGI_FRONTEND_IMAGE_REF) || 'UNKNOWN',
+          deployedAt,
+          gitCommit: toText(process.env.COGI_GIT_COMMIT) || 'UNKNOWN',
+          artifactChecksum: toText(process.env.COGI_ARTIFACT_SHA256) || 'UNKNOWN',
+          database: {
+            configuredName: toText(process.env.DATABASE_NAME) || 'UNKNOWN',
+            expectedName: expectedDatabaseName || null,
+            actualName: actualDatabaseName,
+            expectedSchema: expectedSchema || null,
+            actualSchema,
+            postgresVersion: toText(database?.postgres_version) || 'UNKNOWN',
+            serverAddress: toText(database?.server_address) || null,
+            serverPort: Number(database?.server_port || 0) || null,
+            expectedInstanceIdentifier: expectedInstanceIdentifier || null,
+            instanceIdentifier: actualInstanceIdentifier || 'UNKNOWN',
+            connectionStatus: 'CONNECTED',
+            matchesExpected: expectedDatabaseName || expectedSchema ? databaseMatchesExpected : null,
+            instanceStatus,
+          },
+          storage: {
+            config: {
+              cacheEnabled: storageConfig.cacheEnabled,
+              schedulerEnabled: storageConfig.schedulerEnabled,
+              circuitBreakerEnabled: storageConfig.circuitBreakerEnabled,
+              httpCacheEnabled: storageConfig.httpCacheEnabled,
+              metricsEnabled: storageConfig.metricsEnabled,
+              s3MaxConcurrency: storageConfig.s3MaxConcurrency,
+              s3BackgroundConcurrency: storageConfig.s3BackgroundConcurrency,
+              s3RequestsPerSecond: storageConfig.s3RequestsPerSecond,
+              s3MaxAttempts: storageConfig.s3MaxAttempts,
+            },
+            health: scheduler,
+            cache,
+            pending,
+            performance: metrics,
+            clientManager,
+            syncQueue,
+            syncWorker: getStorageSyncWorkerState(),
+          },
+          generatedAt: new Date().toISOString(),
+        },
+      };
+    } catch (error: any) {
+      strapi.log.error('[platform.systemInfo] database inspection failed', error);
+      ctx.body = {
+        ok: false,
+        data: {
+          environment: toText(process.env.COGI_ENVIRONMENT || process.env.NODE_ENV).toUpperCase() || 'UNKNOWN',
+          releaseId: toText(process.env.COGI_RELEASE_ID) || 'UNKNOWN',
+          backendVersion: toText(process.env.COGI_BACKEND_VERSION) || 'UNKNOWN',
+          frontendReleaseId: toText(process.env.COGI_FRONTEND_RELEASE_ID) || 'UNKNOWN',
+          backendImageRef: toText(process.env.COGI_BACKEND_IMAGE_REF) || 'UNKNOWN',
+          frontendImageRef: toText(process.env.COGI_FRONTEND_IMAGE_REF) || 'UNKNOWN',
+          database: {
+            connectionStatus: 'ERROR',
+            matchesExpected: false,
+          },
+          storage: {
+            health: getStorageSchedulerSnapshot(),
+            cache: await getStorageCacheSnapshot(),
+            pending: await getPendingStorageSnapshot(),
+            performance: readStorageMetricsSnapshot(),
+            clientManager: getS3ClientManagerSnapshot(),
+            syncQueue: await getStorageSyncQueueStats(),
+            syncWorker: getStorageSyncWorkerState(),
+          },
+          generatedAt: new Date().toISOString(),
+        },
+      };
+      ctx.status = 503;
+    }
+  },
+
   async listSettings(ctx: any) {
     try {
       const settings = await listPlatformSettings();
@@ -1441,6 +1605,36 @@ export default {
     } catch (error) {
       strapi.log.error('[platform.listTenants] unexpected error', error);
       return ctx.internalServerError('Failed to load tenants');
+    }
+  },
+
+  async listPageBuilderModuleCatalog(ctx: any) {
+    try {
+      const result = await getPageBuilderModuleCatalog(ctx.query || {});
+      ctx.body = {
+        ok: true,
+        data: result.data,
+        meta: result.meta,
+      };
+    } catch (error) {
+      strapi.log.error('[platform.listPageBuilderModuleCatalog] unexpected error', error);
+      return ctx.internalServerError('Failed to load Page Builder module catalog');
+    }
+  },
+
+  async getPageBuilderModuleCatalogDetail(ctx: any) {
+    try {
+      const code = toText(ctx.params?.code).toLowerCase();
+      const result = await getPageBuilderModuleCatalog({ code });
+      if (!result.detail) return ctx.notFound('Page Builder module not found');
+      ctx.body = {
+        ok: true,
+        data: result.detail,
+        meta: result.meta,
+      };
+    } catch (error) {
+      strapi.log.error('[platform.getPageBuilderModuleCatalogDetail] unexpected error', error);
+      return ctx.internalServerError('Failed to load Page Builder module catalog detail');
     }
   },
 
@@ -2348,6 +2542,7 @@ export default {
         error?.message === 'name is required'
         || error?.message === 'basePath is required'
         || String(error?.message || '').includes('provider must be one of:')
+        || String(error?.message || '').includes('storageMode must be one of:')
         || error?.message === 'quotaGB must be a non-negative number'
         || error?.message === 'usedBytes must be a non-negative integer'
         || error?.message === 'settings must be valid JSON'
@@ -2397,6 +2592,7 @@ export default {
         error?.message === 'name is required'
         || error?.message === 'basePath is required'
         || String(error?.message || '').includes('provider must be one of:')
+        || String(error?.message || '').includes('storageMode must be one of:')
         || error?.message === 'quotaGB must be a non-negative number'
         || error?.message === 'usedBytes must be a non-negative integer'
         || error?.message === 'settings must be valid JSON'
@@ -2485,6 +2681,211 @@ export default {
 
       strapi.log.error('[platform.testTenantStorageConfigConnection] unexpected error', error);
       return ctx.internalServerError('Failed to test storage connection');
+    }
+  },
+
+  async cleanupStorageCacheExpired(ctx: any) {
+    const confirmed = ctx.request?.body?.confirm === true || toText(ctx.request?.body?.confirm).toLowerCase() === 'yes';
+    if (!confirmed) {
+      return ctx.badRequest('confirm is required');
+    }
+
+    try {
+      const result = await cleanupExpiredStorageCache();
+      strapi.log.info('[platform.cleanupStorageCacheExpired] completed', {
+        actorId: readPlatformActorId(ctx),
+        removed: result.removed,
+      });
+      ctx.body = {
+        ok: true,
+        data: {
+          action: 'cleanup-expired',
+          result,
+          snapshot: await getStorageCacheSnapshot(),
+        },
+      };
+    } catch (error) {
+      strapi.log.error('[platform.cleanupStorageCacheExpired] unexpected error', error);
+      return ctx.internalServerError('Failed to cleanup expired storage cache');
+    }
+  },
+
+  async clearStorageCacheByTenant(ctx: any) {
+    const tenantId = toPositiveInt(ctx.params?.tenantId);
+    if (!tenantId) return ctx.badRequest('Invalid tenant id');
+    const confirmed = ctx.request?.body?.confirm === true || toText(ctx.request?.body?.confirm).toLowerCase() === 'yes';
+    if (!confirmed) return ctx.badRequest('confirm is required');
+
+    try {
+      const tenant = await findTenantOrThrow(tenantId);
+      const tenantIdentity = toText(tenant.code || tenant.id);
+      const result = await clearStorageCacheByTenantService(tenantIdentity);
+      strapi.log.info('[platform.clearStorageCacheByTenant] completed', {
+        actorId: readPlatformActorId(ctx),
+        tenantId,
+        removed: result.removed,
+      });
+      ctx.body = {
+        ok: true,
+        data: {
+          action: 'clear-tenant',
+          tenantId,
+          tenantCode: tenant.code,
+          result,
+          snapshot: await getStorageCacheSnapshot(),
+        },
+      };
+    } catch (error: any) {
+      if (error?.message === 'Tenant not found') {
+        return ctx.notFound('Tenant not found');
+      }
+      strapi.log.error('[platform.clearStorageCacheByTenant] unexpected error', error);
+      return ctx.internalServerError('Failed to clear tenant storage cache');
+    }
+  },
+
+  async clearStorageCacheAll(ctx: any) {
+    const confirmed = ctx.request?.body?.confirm === true || toText(ctx.request?.body?.confirm).toLowerCase() === 'yes';
+    if (!confirmed) return ctx.badRequest('confirm is required');
+
+    try {
+      const result = await clearStorageCacheAllService();
+      strapi.log.info('[platform.clearStorageCacheAll] completed', {
+        actorId: readPlatformActorId(ctx),
+        removed: result.removed,
+      });
+      ctx.body = {
+        ok: true,
+        data: {
+          action: 'clear-all',
+          result,
+          snapshot: await getStorageCacheSnapshot(),
+        },
+      };
+    } catch (error) {
+      strapi.log.error('[platform.clearStorageCacheAll] unexpected error', error);
+      return ctx.internalServerError('Failed to clear storage cache');
+    }
+  },
+
+  async listStorageSyncJobs(ctx: any) {
+    try {
+      const status = toText(ctx.request?.query?.status).toUpperCase() || undefined;
+      const tenantId = toPositiveInt(ctx.request?.query?.tenantId) || undefined;
+      const pageSize = Math.max(1, Math.min(100, toPositiveInt(ctx.request?.query?.pageSize) || 20));
+      const page = Math.max(1, toPositiveInt(ctx.request?.query?.page) || 1);
+      const jobs = await listStorageSyncJobs({
+        status: status || undefined,
+        tenantId,
+        page,
+        pageSize,
+      });
+
+      ctx.body = {
+        ok: true,
+        data: {
+          jobs: jobs.data || [],
+          pagination: jobs.pagination || null,
+          stats: await getStorageSyncQueueStats(),
+          worker: getStorageSyncWorkerState(),
+        },
+      };
+    } catch (error) {
+      strapi.log.error('[platform.listStorageSyncJobs] unexpected error', error);
+      return ctx.internalServerError('Failed to list storage sync jobs');
+    }
+  },
+
+  async retryStorageSyncJob(ctx: any) {
+    const jobId = toPositiveInt(ctx.params?.jobId);
+    if (!jobId) return ctx.badRequest('Invalid job id');
+    const confirmed = ctx.request?.body?.confirm === true || toText(ctx.request?.body?.confirm).toLowerCase() === 'yes';
+    if (!confirmed) return ctx.badRequest('confirm is required');
+
+    try {
+      const result = await retryFailedStorageSyncJob(Number(jobId));
+      strapi.log.info('[platform.retryStorageSyncJob] completed', {
+        actorId: readPlatformActorId(ctx),
+        jobId,
+        retried: result,
+      });
+      ctx.body = {
+        ok: true,
+        data: {
+          jobId,
+          retried: result,
+        },
+      };
+    } catch (error) {
+      strapi.log.error('[platform.retryStorageSyncJob] unexpected error', error);
+      return ctx.internalServerError('Failed to retry storage sync job');
+    }
+  },
+
+  async cancelStorageSyncJob(ctx: any) {
+    const jobId = toPositiveInt(ctx.params?.jobId);
+    if (!jobId) return ctx.badRequest('Invalid job id');
+    const confirmed = ctx.request?.body?.confirm === true || toText(ctx.request?.body?.confirm).toLowerCase() === 'yes';
+    if (!confirmed) return ctx.badRequest('confirm is required');
+
+    try {
+      const result = await cancelStorageSyncJob(Number(jobId));
+      strapi.log.info('[platform.cancelStorageSyncJob] completed', {
+        actorId: readPlatformActorId(ctx),
+        jobId,
+        cancelled: result,
+      });
+      ctx.body = {
+        ok: true,
+        data: {
+          jobId,
+          cancelled: result,
+        },
+      };
+    } catch (error) {
+      strapi.log.error('[platform.cancelStorageSyncJob] unexpected error', error);
+      return ctx.internalServerError('Failed to cancel storage sync job');
+    }
+  },
+
+  async pauseStorageSyncWorker(ctx: any) {
+    const confirmed = ctx.request?.body?.confirm === true || toText(ctx.request?.body?.confirm).toLowerCase() === 'yes';
+    if (!confirmed) return ctx.badRequest('confirm is required');
+
+    try {
+      pauseStorageSyncWorker();
+      strapi.log.info('[platform.pauseStorageSyncWorker] completed', {
+        actorId: readPlatformActorId(ctx),
+      });
+      ctx.body = {
+        ok: true,
+        data: {
+          paused: true,
+          worker: getStorageSyncWorkerState(),
+        },
+      };
+    } catch (error) {
+      strapi.log.error('[platform.pauseStorageSyncWorker] unexpected error', error);
+      return ctx.internalServerError('Failed to pause storage sync worker');
+    }
+  },
+
+  async resumeStorageSyncWorker(ctx: any) {
+    try {
+      resumeStorageSyncWorker();
+      strapi.log.info('[platform.resumeStorageSyncWorker] completed', {
+        actorId: readPlatformActorId(ctx),
+      });
+      ctx.body = {
+        ok: true,
+        data: {
+          paused: false,
+          worker: getStorageSyncWorkerState(),
+        },
+      };
+    } catch (error) {
+      strapi.log.error('[platform.resumeStorageSyncWorker] unexpected error', error);
+      return ctx.internalServerError('Failed to resume storage sync worker');
     }
   },
 

@@ -12,6 +12,9 @@ coverage
 .env
 .env.*
 !.env.example
+*.pem
+*.key
+*.crt
 deploy/frontend.env
 
 # Logs and temporary files

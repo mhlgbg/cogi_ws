@@ -9,7 +9,7 @@ import {
 import { useParams } from 'react-router-dom'
 import api from '../../api/axios'
 import { useTenant } from '../../contexts/TenantContext'
-import { resolveMediaUrl } from '../../utils/mediaUrl'
+import { buildProtectedFileUrl, resolveMediaUrl } from '../../utils/mediaUrl'
 import useTenantPageTitle from '../../utils/useTenantPageTitle'
 
 function toAbsoluteUrl(url) {
@@ -45,13 +45,37 @@ function normalizeMedia(value) {
   const relation = normalizeRelation(value)
   if (!relation || typeof relation !== 'object') return relation
 
+  const providerMetadata = relation.provider_metadata && typeof relation.provider_metadata === 'object'
+    ? relation.provider_metadata
+    : (relation.providerMetadata && typeof relation.providerMetadata === 'object' ? relation.providerMetadata : null)
+  const nestedProviderMetadata = relation.attributes?.provider_metadata && typeof relation.attributes.provider_metadata === 'object'
+    ? relation.attributes.provider_metadata
+    : (relation.attributes?.providerMetadata && typeof relation.attributes.providerMetadata === 'object' ? relation.attributes.providerMetadata : null)
+  const fileAssetId = Number(
+    relation.fileAssetId
+    || providerMetadata?.bridgedFromFileAssetId
+    || nestedProviderMetadata?.bridgedFromFileAssetId
+    || 0,
+  ) || null
+  const storageProvider = String(relation.provider || relation.attributes?.provider || '').trim().toLowerCase()
+  const rawUrl = relation.url || relation.attributes?.url || ''
+  const resolvedUrl = buildProtectedFileUrl({
+    fileAssetId,
+    storageProvider,
+    url: rawUrl,
+  }) || toAbsoluteUrl(rawUrl)
+
   return {
     ...relation,
-    url: toAbsoluteUrl(relation.url),
+    fileAssetId,
+    storageProvider,
+    url: resolvedUrl,
     attributes: relation.attributes
       ? {
         ...relation.attributes,
-        url: toAbsoluteUrl(relation.attributes.url),
+        fileAssetId,
+        storageProvider,
+        url: resolvedUrl,
       }
       : relation.attributes,
   }
@@ -163,7 +187,26 @@ function sanitizeHtml(html) {
 }
 
 function getMediaUrl(file) {
-  return toAbsoluteUrl(file?.url || file?.attributes?.url || '')
+  const rawUrl = file?.url || file?.attributes?.url || ''
+  const providerMetadata = file?.provider_metadata && typeof file.provider_metadata === 'object'
+    ? file.provider_metadata
+    : (file?.providerMetadata && typeof file.providerMetadata === 'object' ? file.providerMetadata : null)
+  const nestedProviderMetadata = file?.attributes?.provider_metadata && typeof file.attributes.provider_metadata === 'object'
+    ? file.attributes.provider_metadata
+    : (file?.attributes?.providerMetadata && typeof file.attributes.providerMetadata === 'object' ? file.attributes.providerMetadata : null)
+  const fileAssetId = Number(
+    file?.fileAssetId
+    || providerMetadata?.bridgedFromFileAssetId
+    || nestedProviderMetadata?.bridgedFromFileAssetId
+    || 0,
+  ) || null
+  const storageProvider = String(file?.provider || file?.attributes?.provider || '').trim().toLowerCase()
+
+  return buildProtectedFileUrl({
+    fileAssetId,
+    storageProvider,
+    url: rawUrl,
+  }) || toAbsoluteUrl(rawUrl)
 }
 
 function getMediaName(file) {
@@ -438,6 +481,33 @@ export default function ArticleDetailPage() {
 
         {!loading && !error && article ? (
           <article>
+            <style>{`
+              .article-rich-text-content img,
+              .article-rich-text-content figure {
+                max-width: 100%;
+                height: auto;
+                border-radius: 12px;
+              }
+              .article-rich-text-content figure {
+                margin: 1rem auto;
+              }
+              .article-rich-text-content figcaption {
+                margin-top: 0.5rem;
+                text-align: center;
+                color: #6c757d;
+                font-size: 0.9rem;
+              }
+              .article-rich-text-content table {
+                width: 100%;
+                max-width: 100%;
+                border-collapse: collapse;
+              }
+              .article-rich-text-content th,
+              .article-rich-text-content td {
+                border: 1px solid #dee2e6;
+                padding: 0.5rem;
+              }
+            `}</style>
             <h1 className='h2 mb-2'>{article.title || slug}</h1>
             <div className='text-body-secondary mb-4'>Ngày đăng: {formatPublishedDate(article.publishedAt)}</div>
 
@@ -451,7 +521,7 @@ export default function ArticleDetailPage() {
                     return (
                       <div
                         key={`${block.__component}-${index}`}
-                        className='lh-lg'
+                        className='lh-lg article-rich-text-content'
                         dangerouslySetInnerHTML={{ __html: safeHtml }}
                       />
                     )

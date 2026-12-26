@@ -10,6 +10,8 @@ import { startStravaSyncRunner, stopStravaSyncRunner } from './bootstrap/strava-
 import { ensureLearningCurriculumDatabaseIndexes } from './bootstrap/ensure-learning-curriculum-indexes';
 import { ensureExamDistributionDatabaseIndexes } from './bootstrap/ensure-exam-distribution-indexes';
 import { ensureFeePaymentIntegrityIndexes } from './bootstrap/ensure-fee-payment-integrity-indexes';
+import { validateStorageRuntimeConfig } from './services/storage-runtime-config';
+import { startStorageSyncWorker, stopStorageSyncWorker } from './bootstrap/storage-sync-worker';
 
 const WINDOWS_TEMP_UNLINK_EPERM =
   process.platform === 'win32'
@@ -29,6 +31,21 @@ if (WINDOWS_TEMP_UNLINK_EPERM) {
 
     if (isWindowsTempUnlinkEperm) {
       console.warn('[upload] Ignore Windows temp unlink EPERM after upload cleanup:', error?.path);
+      return;
+    }
+
+    const errorCode = String((error as any)?.code || '').toUpperCase();
+    const isExpectedStorageRuntimeError =
+      ['STORAGE_CIRCUIT_OPEN', 'STORAGE_SYNC_JOB_TIMEOUT', 'STORAGE_QUEUE_TIMEOUT', 'STORAGE_HALF_OPEN_BACKGROUND']
+        .includes(errorCode)
+      || (Number((error as any)?.status || 0) === 503 && message.toLowerCase().includes('storage upstream'));
+
+    if (isExpectedStorageRuntimeError) {
+      console.warn('[storage] Ignore expected transient unhandled rejection:', {
+        code: errorCode || 'UNKNOWN',
+        status: (error as any)?.status || null,
+        message,
+      });
       return;
     }
 
@@ -53,6 +70,8 @@ export default {
    * run jobs, or perform some special logic.
    */
   async bootstrap({ strapi } /* : { strapi: Core.Strapi } */) {
+    validateStorageRuntimeConfig();
+
     const frontendUrlRaw = process.env.FRONTEND_URL?.trim();
     const frontendUrl = frontendUrlRaw?.replace(/\/+$/, '');
 
@@ -118,9 +137,11 @@ export default {
     await startStravaSyncRunner(strapi);
     await startStravaWebhookRunner(strapi);
     await startGameXpEventRunner(strapi);
+    await startStorageSyncWorker(strapi);
   },
 
   async destroy({ strapi } /* : { strapi: Core.Strapi } */) {
+    await stopStorageSyncWorker(strapi);
     await stopGameXpEventRunner(strapi);
     await stopStravaWebhookRunner(strapi);
     await stopStravaSyncRunner(strapi);

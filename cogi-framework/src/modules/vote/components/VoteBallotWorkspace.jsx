@@ -1,196 +1,393 @@
-import { useEffect, useState } from 'react'
-import { CButton, CCard, CCardBody, CCardHeader, CFormCheck, CFormLabel, CSpinner } from '@coreui/react'
-import Select from 'react-select'
-import { getVoteCampaignPreview, getVoteParticipantView, getVoteSubmitContext, submitVote } from '../services/voteService'
-import { ballotStatusLabel, voteTypeLabel } from '../utils/voteLabels'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { CBadge, CButton, CCard, CCardBody, CCardHeader, CSpinner } from '@coreui/react'
+import {
+  getVoteCampaignPreview,
+  getVoteOwnDraft,
+  getVoteParticipantView,
+  getVoteSubmitContext,
+  saveVoteOwnDraft,
+  submitVote,
+} from '../services/voteService'
+import { ballotStatusLabel } from '../utils/voteLabels'
+import VoteCategoryOptionRenderer from './VoteCategoryOptionRenderer'
 
 function message(error) {
-  return error?.response?.data?.error?.message || error?.response?.data?.message || error?.message || 'Không thể gửi phiếu'
+  return error?.response?.data?.error?.message || error?.response?.data?.message || error?.message || 'Không thể xử lý yêu cầu'
 }
 
-function buildSelections(context, selectedIds, rankOptionByPosition) {
-  return context?.campaign?.voteType === 'RANKED'
-    ? Object.entries(rankOptionByPosition)
-        .filter(([, option]) => option)
-        .map(([rankPosition, option]) => ({
-          optionId: Number(option.value),
-          rankPosition: Number(rankPosition),
-        }))
-        .sort((left, right) => left.rankPosition - right.rankPosition)
-    : selectedIds.map((optionId) => ({ optionId }))
+function toSelectionMap(categories = []) {
+  const result = {}
+  categories.forEach((category) => {
+    result[Number(category.categoryId)] = (category.selections || []).map((selection) => ({
+      optionId: Number(selection.optionId),
+      rank: selection.rank === null || selection.rank === undefined ? null : Number(selection.rank),
+    }))
+  })
+  return result
 }
 
-function validateSelections(context, selections) {
-  const campaign = context?.campaign
-  const voteType = campaign?.voteType
-  if (voteType === 'SINGLE' && selections.length !== 1) {
-    throw new Error('Chọn đúng một đối tượng.')
-  }
+function toPayloadCategories(selectionByCategory = {}) {
+  return Object.entries(selectionByCategory).map(([categoryId, selections]) => ({
+    categoryId: Number(categoryId),
+    selections: (Array.isArray(selections) ? selections : []).map((selection) => ({
+      optionId: Number(selection.optionId),
+      rank: selection.rank === null || selection.rank === undefined ? null : Number(selection.rank),
+    })),
+  }))
+}
+
+function hasPendingSelections(selectionByCategory = {}) {
+  return Object.values(selectionByCategory).some((selections) => Array.isArray(selections) && selections.length > 0)
+}
+
+function toSelectionMapFromBallotItems(items = []) {
+  const map = {}
+  items.forEach((item) => {
+    const categoryId = Number(item?.categoryId)
+    if (!Number.isInteger(categoryId) || categoryId <= 0) return
+    if (!Array.isArray(map[categoryId])) map[categoryId] = []
+    map[categoryId].push({
+      optionId: Number(item?.optionId),
+      rank: item?.rankPosition === null || item?.rankPosition === undefined ? null : Number(item.rankPosition),
+    })
+  })
+  return map
+}
+
+function categoryCompletionError(campaign, category, selections) {
+  const voteType = category.voteType
+  const completionPolicy = campaign?.completionPolicy || 'ALL_REQUIRED'
+  const requiredByPolicy = completionPolicy === 'ALL_REQUIRED' ? true : Boolean(category.isRequired)
+  const list = Array.isArray(selections) ? selections : []
+  if (!list.length) return requiredByPolicy ? 'Bắt buộc phải trả lời hạng mục này.' : ''
+  if (voteType === 'SINGLE' && list.length !== 1) return 'Hạng mục SINGLE phải chọn đúng 1 phương án.'
   if (voteType === 'MULTIPLE') {
-    const min = Number(campaign.minSelections || 0)
-    const max = Number(campaign.maxSelections || 0)
-    if ((min > 0 && selections.length < min) || (max > 0 && selections.length > max)) {
-      throw new Error(`Chọn từ ${min || 1} đến ${max || 'n'} đối tượng.`)
-    }
+    const min = Number(category.minSelections || 0)
+    const max = Number(category.maxSelections || 0)
+    if (min > 0 && list.length < min) return `Chọn ít nhất ${min} phương án hoặc bỏ trống toàn bộ.`
+    if (max > 0 && list.length > max) return `Chỉ được chọn tối đa ${max} phương án.`
   }
   if (voteType === 'RANKED') {
-    const required = Number(campaign.rankCount || 0)
-    const ranks = selections.map((item) => item.rankPosition)
-    if (
-      selections.length !== required
-      || new Set(ranks).size !== ranks.length
-      || ranks.some((rank) => !Number.isInteger(rank) || rank < 1 || rank > required)
-    ) {
-      throw new Error(`Chọn đủ ${required} đối tượng và dùng mỗi thứ hạng một lần.`)
+    const rankCount = Number(category.rankCount || 0)
+    if (list.length !== rankCount) return `Cần chọn đủ ${rankCount} thứ hạng hoặc bỏ trống toàn bộ.`
+    const seenRank = new Set()
+    for (const item of list) {
+      const rank = Number(item.rank)
+      if (!Number.isInteger(rank) || rank < 1 || rank > rankCount) return 'Thứ hạng không hợp lệ.'
+      if (seenRank.has(rank)) return 'Trùng thứ hạng trong cùng hạng mục.'
+      seenRank.add(rank)
     }
   }
+  return ''
 }
 
 export default function VoteBallotWorkspace({ campaignId, preview = false, onBack }) {
   const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
+  const [saveState, setSaveState] = useState('')
   const [context, setContext] = useState(null)
   const [view, setView] = useState(null)
-  const [selectedIds, setSelectedIds] = useState([])
-  const [rankOptionByPosition, setRankOptionByPosition] = useState({})
+  const [draftRevision, setDraftRevision] = useState(0)
+  const [draftConfigRevision, setDraftConfigRevision] = useState(0)
+  const [selectionByCategory, setSelectionByCategory] = useState({})
   const [previewBallot, setPreviewBallot] = useState(null)
 
+  const savingTimerRef = useRef(null)
+  const isDirtyRef = useRef(false)
+  const isUnmountedRef = useRef(false)
+  const latestSelectionRef = useRef({})
+  const draftRevisionRef = useRef(0)
+  const draftConfigRevisionRef = useRef(0)
+  const saveInFlightRef = useRef(null)
+  const submitInProgressRef = useRef(false)
+
   useEffect(() => {
-    let mounted = true
+    latestSelectionRef.current = selectionByCategory
+  }, [selectionByCategory])
+
+  function applyDraftRevision(nextDraftRevision, nextConfigRevision) {
+    const resolvedDraftRevision = Number(nextDraftRevision || 0)
+    const resolvedConfigRevision = Number(nextConfigRevision || 0)
+    draftRevisionRef.current = resolvedDraftRevision
+    draftConfigRevisionRef.current = resolvedConfigRevision
+    setDraftRevision(resolvedDraftRevision)
+    setDraftConfigRevision(resolvedConfigRevision)
+  }
+
+  async function loadAll() {
     setLoading(true)
     setError('')
     setSuccess('')
-    setContext(null)
-    setView(null)
-    setSelectedIds([])
-    setRankOptionByPosition({})
-    setPreviewBallot(null)
-
-    async function load() {
-      try {
-        const nextContext = preview
-          ? await getVoteCampaignPreview(campaignId)
-          : await getVoteSubmitContext(campaignId)
-        const participantView = preview ? null : await getVoteParticipantView(campaignId)
-        if (mounted) {
-          setContext(nextContext)
-          setView(participantView)
-        }
-      } catch (requestError) {
-        if (mounted) setError(message(requestError))
-      } finally {
-        if (mounted) setLoading(false)
-      }
-    }
-
-    load()
-    return () => { mounted = false }
-  }, [campaignId, preview])
-
-  function toggleOption(optionId) {
-    setSelectedIds((previous) => {
-      if (previous.includes(optionId)) return previous.filter((value) => value !== optionId)
-      return context?.campaign?.voteType === 'SINGLE' ? [optionId] : [...previous, optionId]
-    })
-  }
-
-  async function handleSubmit(event) {
-    event.preventDefault()
-    setSubmitting(true)
-    setError('')
-    setSuccess('')
+    setSaveState('')
     try {
-      const selections = buildSelections(context, selectedIds, rankOptionByPosition)
-      validateSelections(context, selections)
       if (preview) {
-        const optionMap = new Map(context.options.map((option) => [Number(option.id), option]))
-        setPreviewBallot({
-          id: 'preview',
-          status: 'ACTIVE',
-          submittedAt: new Date().toISOString(),
-          items: selections.map((selection) => {
-            const option = optionMap.get(Number(selection.optionId))
-            return {
-              optionId: selection.optionId,
-              optionTitle: option?.title || `Đối tượng #${selection.optionId}`,
-              optionDescription: option?.description || '',
-              imageUrl: option?.imageUrl || null,
-              rankPosition: selection.rankPosition || null,
-              score: context.campaign.voteType === 'RANKED'
-                ? Number(context.campaign.rankScoreConfig?.[String(selection.rankPosition)] || 0)
-                : 1,
-            }
-          }),
-        })
-        setSuccess('Phiếu thử đã được ghi nhận trong chế độ xem trước.')
+        const previewContext = await getVoteCampaignPreview(campaignId)
+        if (isUnmountedRef.current) return
+        setContext(previewContext)
+        setView(null)
+        applyDraftRevision(0, Number(previewContext?.campaign?.configRevision || 0))
+        setSelectionByCategory({})
+        isDirtyRef.current = false
         return
       }
 
-      await submitVote(campaignId, {
-        selections,
-        retryGrantId: view?.personal?.retryGrantId || context.retryGrantId || null,
+      const [submitContext, participantView, draft] = await Promise.all([
+        getVoteSubmitContext(campaignId),
+        getVoteParticipantView(campaignId),
+        getVoteOwnDraft(campaignId),
+      ])
+      if (isUnmountedRef.current) return
+      setContext(submitContext)
+      setView(participantView)
+      const draftSelections = draft?.exists ? toSelectionMap(draft.categories) : {}
+      setSelectionByCategory(draftSelections)
+      applyDraftRevision(
+        Number(draft?.draftRevision || 0),
+        Number(draft?.configRevision || submitContext?.campaign?.configRevision || 0),
+      )
+      isDirtyRef.current = false
+      if (draft?.exists) {
+        setSaveState(`Bản nháp đã được lưu trên máy chủ lúc ${new Date(draft.updatedAt).toLocaleString('vi-VN')}`)
+      }
+      if (draft?.staleConfig) {
+        setError('Bản nháp đang dùng cấu hình cũ. Vui lòng rà soát và lưu lại trước khi nộp.')
+      }
+    } catch (requestError) {
+      if (!isUnmountedRef.current) setError(message(requestError))
+    } finally {
+      if (!isUnmountedRef.current) setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    isUnmountedRef.current = false
+    loadAll()
+    return () => {
+      isUnmountedRef.current = true
+      if (savingTimerRef.current) clearTimeout(savingTimerRef.current)
+    }
+  }, [campaignId, preview])
+
+  async function flushSaveDraft(force = false) {
+    if (preview) {
+      return {
+        saved: true,
+        draftRevision: draftRevisionRef.current,
+        configRevision: draftConfigRevisionRef.current,
+      }
+    }
+
+    if (saveInFlightRef.current) {
+      await saveInFlightRef.current
+    }
+
+    if (!isDirtyRef.current && !force) {
+      return {
+        saved: true,
+        draftRevision: draftRevisionRef.current,
+        configRevision: draftConfigRevisionRef.current,
+      }
+    }
+
+    setSaving(true)
+    setSaveState('Đang lưu bản nháp lên máy chủ...')
+    const savePromise = (async () => {
+      const res = await saveVoteOwnDraft(campaignId, {
+        expectedRevision: draftRevisionRef.current,
+        configRevision: draftConfigRevisionRef.current || Number(context?.campaign?.configRevision || 0),
+        categories: toPayloadCategories(latestSelectionRef.current),
       })
-      setSuccess('Phiếu đã được ghi nhận')
-      setContext((previous) => ({ ...previous, ownBallotSubmitted: true }))
-      setView(await getVoteParticipantView(campaignId))
-      setSelectedIds([])
-      setRankOptionByPosition({})
+      if (isUnmountedRef.current) return false
+      applyDraftRevision(
+        Number(res?.draftRevision || 0),
+        Number(res?.configRevision || draftConfigRevisionRef.current || Number(context?.campaign?.configRevision || 0)),
+      )
+      setSaveState(`Bản nháp đã được lưu trên máy chủ lúc ${new Date(res?.updatedAt || new Date().toISOString()).toLocaleString('vi-VN')}`)
+      isDirtyRef.current = false
+      return {
+        saved: true,
+        draftRevision: draftRevisionRef.current,
+        configRevision: draftConfigRevisionRef.current,
+      }
+    })()
+    saveInFlightRef.current = savePromise
+    try {
+      return await savePromise
+    } catch (requestError) {
+      if (!isUnmountedRef.current) {
+        setError(message(requestError))
+        setSaveState('Chưa lưu được — thử lại')
+      }
+      return {
+        saved: false,
+        draftRevision: draftRevisionRef.current,
+        configRevision: draftConfigRevisionRef.current,
+      }
+    } finally {
+      if (saveInFlightRef.current === savePromise) {
+        saveInFlightRef.current = null
+      }
+      if (!isUnmountedRef.current) setSaving(false)
+    }
+  }
+
+  function scheduleSave() {
+    if (preview || submitInProgressRef.current) return
+    isDirtyRef.current = true
+    setSaveState('Đang chờ lưu bản nháp...')
+    if (savingTimerRef.current) clearTimeout(savingTimerRef.current)
+    savingTimerRef.current = setTimeout(() => { flushSaveDraft() }, 700)
+  }
+
+  function updateCategorySelections(categoryId, updater) {
+    setSelectionByCategory((previous) => {
+      const currentSelections = Array.isArray(previous[categoryId]) ? previous[categoryId] : []
+      const nextSelections = updater(currentSelections)
+      const next = {
+        ...previous,
+        [categoryId]: nextSelections,
+      }
+      return next
+    })
+    scheduleSave()
+  }
+
+  function toggleSingleOrMultiple(category, optionId) {
+    const categoryId = Number(category.id)
+    updateCategorySelections(categoryId, (current) => {
+      const exists = current.some((item) => Number(item.optionId) === Number(optionId))
+      if (category.voteType === 'SINGLE') {
+        if (exists) return []
+        return [{ optionId: Number(optionId), rank: null }]
+      }
+      if (exists) return current.filter((item) => Number(item.optionId) !== Number(optionId))
+      return [...current, { optionId: Number(optionId), rank: null }]
+    })
+  }
+
+  function updateRankSelection(category, optionId, rankValue) {
+    const categoryId = Number(category.id)
+    updateCategorySelections(categoryId, (current) => {
+      const parsedRank = rankValue === '' || rankValue === null || rankValue === undefined ? null : Number(rankValue)
+      const keep = current.filter((item) => Number(item.optionId) !== Number(optionId))
+      if (parsedRank === null) return keep
+      const rankPruned = keep.filter((item) => Number(item.rank) !== parsedRank)
+      return [...rankPruned, { optionId: Number(optionId), rank: parsedRank }].sort((left, right) => Number(left.rank || 0) - Number(right.rank || 0))
+    })
+  }
+
+  function clearCategorySelection(categoryId) {
+    updateCategorySelections(Number(categoryId), () => [])
+  }
+
+  async function submitOfficial(event) {
+    event.preventDefault()
+    setError('')
+    setSuccess('')
+    if (preview) return
+
+    const categories = context?.categories || []
+    let firstError = ''
+    categories.forEach((category) => {
+      if (firstError) return
+      const currentSelections = selectionByCategory[Number(category.id)] || []
+      const validationError = categoryCompletionError(context.campaign, category, currentSelections)
+      if (validationError) firstError = `${category.title}: ${validationError}`
+    })
+    if (firstError) {
+      setError(firstError)
+      return
+    }
+    if (!hasPendingSelections(selectionByCategory)) {
+      setError('Phiếu không được để trống hoàn toàn.')
+      return
+    }
+
+    if (savingTimerRef.current) clearTimeout(savingTimerRef.current)
+    submitInProgressRef.current = true
+    const saved = await flushSaveDraft(true)
+    if (!saved?.saved) {
+      submitInProgressRef.current = false
+      setError('Bản nháp chưa lưu thành công, chưa thể nộp phiếu.')
+      return
+    }
+
+    setSubmitting(true)
+    try {
+      const submitDraftRevision = Number(saved?.draftRevision || draftRevisionRef.current || 0)
+      const submitConfigRevision = Number(saved?.configRevision || draftConfigRevisionRef.current || Number(context?.campaign?.configRevision || 0))
+      await submitVote(campaignId, {
+        draftRevision: submitDraftRevision,
+        configRevision: submitConfigRevision,
+        retryGrantId: view?.personal?.retryGrantId || context?.retryGrantId || null,
+      })
+      setSuccess('Đã nộp phiếu thành công (được xác nhận từ máy chủ).')
+      await loadAll()
     } catch (requestError) {
       setError(message(requestError))
     } finally {
+      submitInProgressRef.current = false
       setSubmitting(false)
     }
   }
 
-  function retryPreview() {
-    setPreviewBallot(null)
-    setSelectedIds([])
-    setRankOptionByPosition({})
+  async function submitPreview(event) {
+    event.preventDefault()
     setError('')
     setSuccess('')
-  }
-
-  const displayedBallot = preview ? previewBallot : view?.ownBallot
-  const canStartBallot = preview
-    ? !previewBallot
-    : Boolean(view?.personal?.canSubmit || view?.personal?.canRetry)
-  const rankPositions = context?.campaign?.voteType === 'RANKED'
-    ? Array.from({ length: Number(context.campaign.rankCount || 0) }, (_, index) => index + 1)
-    : []
-  const rankedSelectionComplete = context?.campaign?.voteType !== 'RANKED'
-    || rankPositions.every((rank) => rankOptionByPosition[rank])
-  const selectedRankOptionIds = new Set(
-    Object.values(rankOptionByPosition).filter(Boolean).map((option) => Number(option.value)),
-  )
-  const rankedOptions = (context?.options || []).map((option) => ({
-    value: Number(option.id),
-    label: option.title,
-    option,
-  }))
-
-  function formatRankedOption(option, { context: renderContext }) {
-    if (!option?.option) return option?.label || ''
-    const item = option.option
-    if (renderContext === 'value') {
-      return (
-        <div className='d-flex align-items-center gap-2'>
-          {item.imageUrl ? <img src={item.imageUrl} alt='' style={{ width: 28, height: 28, objectFit: 'cover', borderRadius: 4 }} /> : null}
-          <span>{item.title}</span>
-        </div>
-      )
+    const categories = context?.categories || []
+    const items = []
+    for (const category of categories) {
+      const selections = selectionByCategory[Number(category.id)] || []
+      const validationError = categoryCompletionError({ completionPolicy: 'ALLOW_PARTIAL' }, category, selections)
+      if (validationError && selections.length > 0) {
+        setError(`${category.title}: ${validationError}`)
+        return
+      }
+      selections.forEach((selection) => {
+        const option = (category.options || []).find((item) => Number(item.id) === Number(selection.optionId))
+        if (!option) return
+        items.push({
+          categoryId: Number(category.id),
+          categoryTitle: category.title,
+          optionId: Number(option.id),
+          optionTitle: option.title,
+          optionDescription: option.description || '',
+          imageUrl: option.imageUrl || null,
+          rankPosition: selection.rank === null || selection.rank === undefined ? null : Number(selection.rank),
+        })
+      })
     }
-    return (
-      <div className='d-flex align-items-center gap-2 py-1'>
-        {item.imageUrl ? <img src={item.imageUrl} alt='' style={{ width: 44, height: 44, objectFit: 'cover', borderRadius: 6 }} /> : null}
-        <div>
-          <div className='fw-semibold'>{item.title}</div>
-          {item.description ? <div className='small text-muted'>{item.description}</div> : null}
-        </div>
-      </div>
-    )
+    if (!items.length) {
+      setError('Hãy chọn ít nhất một phương án để xem trước phiếu thử.')
+      return
+    }
+    setPreviewBallot({
+      id: 'preview',
+      status: 'ACTIVE',
+      submittedAt: new Date().toISOString(),
+      items,
+    })
+    setSuccess('Phiếu thử đã được ghi nhận trong chế độ xem trước (không lưu máy chủ).')
   }
+
+  const categories = context?.categories || []
+  const displayedBallot = preview ? previewBallot : view?.ownBallot
+  const displayedSelectionMap = useMemo(() => toSelectionMapFromBallotItems(displayedBallot?.items || []), [displayedBallot])
+  const canStartBallot = preview ? true : Boolean(view?.personal?.canSubmit || view?.personal?.canRetry)
+  const hasSubmittedBallot = !preview && Boolean(view?.ownBallot)
+
+  const categoryStatus = useMemo(() => {
+    const status = {}
+    categories.forEach((category) => {
+      const selections = selectionByCategory[Number(category.id)] || []
+      status[Number(category.id)] = categoryCompletionError(context?.campaign, category, selections)
+    })
+    return status
+  }, [categories, selectionByCategory, context])
 
   if (loading) return <div className='d-flex align-items-center gap-2 py-3'><CSpinner size='sm' />Đang tải...</div>
   if (error && !context) return <div className='alert alert-danger mb-0'>{error}</div>
@@ -201,158 +398,133 @@ export default function VoteBallotWorkspace({ campaignId, preview = false, onBac
       <div className='d-flex justify-content-between align-items-start gap-3 mb-3'>
         <div>
           <h5 className='mb-1'>{context.campaign.name}</h5>
-          <div className='small text-muted mb-2'>{voteTypeLabel(context.campaign.voteType)}</div>
+          <div className='small text-muted mb-1'>{context.campaign.completionPolicy === 'ALL_REQUIRED' ? 'Bắt buộc hoàn thành tất cả hạng mục' : 'Cho phép bỏ qua hạng mục không bắt buộc'}</div>
           <div className='text-muted'>{context.campaign.description || '-'}</div>
         </div>
-        {onBack ? <CButton color='light' size='sm' onClick={onBack}>{preview ? 'Quay về quản trị chiến dịch' : 'Quay lại'}</CButton> : null}
+        {onBack ? <CButton color='light' size='sm' onClick={onBack}>{preview ? 'Quay về quản trị' : 'Quay lại'}</CButton> : null}
       </div>
 
       {preview ? (
-        <div className='alert alert-warning'>
-          <strong>Chế độ xem trước</strong> — Các thao tác thử không được ghi nhận vào kết quả bình chọn.
-        </div>
-      ) : null}
+        <div className='alert alert-warning'><strong>Chế độ xem trước</strong> — Không lưu nháp, không nộp phiếu chính thức.</div>
+      ) : (
+        hasSubmittedBallot ? null : (
+          <div className='alert alert-info py-2'>
+            <strong>Phiếu của bạn chưa được nộp.</strong> Bản nháp chưa được tính vào kết quả. Bạn cần nhấn Nộp phiếu và nộp thành công để hoàn tất.
+          </div>
+        )
+      )}
+      {!preview && saveState ? <div className='small text-muted mb-2'>{saveState}</div> : null}
       {error ? <div className='alert alert-danger'>{error}</div> : null}
       {success ? <div className='alert alert-success'>{success}</div> : null}
 
       {displayedBallot ? (
         <CCard className='border mb-3'>
           <CCardHeader className='d-flex justify-content-between align-items-center'>
-            <strong>{preview ? 'Phiếu thử' : 'Phiếu của bạn'}</strong>
+            <strong>{preview ? 'Phiếu thử' : 'Phiếu đã nộp của bạn'}</strong>
             <span className={`badge bg-${displayedBallot.status === 'ACTIVE' ? 'success' : displayedBallot.status === 'INVALIDATED' ? 'secondary' : 'warning'}`}>
               {preview ? 'Phiếu thử' : ballotStatusLabel(displayedBallot.status)}
             </span>
           </CCardHeader>
           <CCardBody>
-            <div className='text-muted mb-3'>Gửi lúc {new Date(displayedBallot.submittedAt).toLocaleString('vi-VN')}</div>
-            {displayedBallot.invalidationReason ? (
-              <div className='alert alert-secondary'>Lý do hủy phiếu: {displayedBallot.invalidationReason}</div>
-            ) : null}
-            {displayedBallot.items.map((item) => (
-              <div key={item.optionId} className='d-flex align-items-center gap-3 py-2 border-bottom'>
-                {item.imageUrl ? <img src={item.imageUrl} alt='' style={{ width: 72, height: 72, objectFit: 'cover', borderRadius: 8 }} /> : null}
-                <div className='flex-grow-1'>
-                  <strong>{item.optionTitle}</strong>
-                  {item.optionDescription ? <div className='small text-muted'>{item.optionDescription}</div> : null}
-                </div>
-                {context.campaign.voteType === 'RANKED' ? (
-                  <div className='text-end'>
-                    <div>Hạng <strong>{item.rankPosition}</strong></div>
-                    <div className='text-muted'>{item.score} điểm</div>
+            <div className='text-muted mb-3'>Thời điểm: {new Date(displayedBallot.submittedAt).toLocaleString('vi-VN')}</div>
+            <div className='d-grid gap-3'>
+              {categories.map((category) => {
+                const selections = displayedSelectionMap[Number(category.id)] || []
+                if (!selections.length) return null
+                return (
+                  <div className='border rounded p-2' key={`submitted-${category.id}`}>
+                    <div className='fw-semibold mb-2'>{category.title}</div>
+                    <VoteCategoryOptionRenderer
+                      category={category}
+                      selections={selections}
+                      readOnly
+                      disabled
+                    />
                   </div>
-                ) : null}
-              </div>
-            ))}
+                )
+              })}
+            </div>
           </CCardBody>
         </CCard>
       ) : null}
 
       {canStartBallot ? (
-        <form onSubmit={handleSubmit}>
+        <form onSubmit={preview ? submitPreview : submitOfficial}>
           {!preview && view?.personal?.canRetry ? (
-            <div className='alert alert-warning'>Bạn đang sử dụng quyền bình chọn lại đã được cấp. Sau khi gửi thành công, quyền này sẽ được tiêu thụ.</div>
+            <div className='alert alert-warning'>Bạn đang sử dụng quyền bình chọn lại đã được cấp. Quyền này sẽ được tiêu thụ khi nộp thành công.</div>
           ) : null}
-          {context.options.length === 0 ? (
-            <div className='text-muted'>Chiến dịch chưa có đối tượng.</div>
-          ) : context.campaign.voteType === 'RANKED' ? (
-            <div className='row g-3'>
-              {rankPositions.map((rank) => {
-                const options = rankedOptions.filter((option) => (
-                  Number(rankOptionByPosition[rank]?.value) === Number(option.value)
-                  || !selectedRankOptionIds.has(Number(option.value))
-                ))
-                const score = context.campaign.rankScoreConfig?.[String(rank)]
-                return (
-                  <div className='col-lg-6' key={rank}>
-                    <CCard className='border h-100'>
-                      <CCardHeader className='d-flex justify-content-between align-items-center'>
-                        <strong>Hạng {rank}</strong>
-                        <span className='badge bg-primary'>{score} điểm</span>
-                      </CCardHeader>
-                      <CCardBody>
-                        <CFormLabel>Chọn đối tượng</CFormLabel>
-                        <Select
-                          options={options}
-                          value={rankOptionByPosition[rank] || null}
-                          onChange={(option) => setRankOptionByPosition((previous) => ({
-                            ...previous,
-                            [rank]: option || null,
-                          }))}
-                          isClearable
-                          isSearchable
-                          isDisabled={submitting}
-                          placeholder='Tìm và chọn đối tượng...'
-                          noOptionsMessage={() => 'Không còn đối tượng phù hợp'}
-                          formatOptionLabel={formatRankedOption}
-                          menuPortalTarget={typeof document !== 'undefined' ? document.body : null}
-                          menuPosition='fixed'
-                          styles={{
-                            menu: (provided) => ({ ...provided, zIndex: 9999 }),
-                            menuPortal: (provided) => ({ ...provided, zIndex: 9999 }),
-                          }}
-                        />
-                        {rankOptionByPosition[rank]?.option?.description ? (
-                          <div className='small text-muted mt-2'>{rankOptionByPosition[rank].option.description}</div>
-                        ) : null}
-                      </CCardBody>
-                    </CCard>
-                  </div>
-                )
-              })}
-            </div>
-          ) : context.options.map((option) => (
-            <div key={option.id} className='d-flex align-items-center gap-3 py-2 border-bottom'>
-              {option.imageUrl ? <img src={option.imageUrl} alt='' style={{ width: 64, height: 64, objectFit: 'cover', borderRadius: 8 }} /> : null}
-              <CFormCheck
-                type={context.campaign.voteType === 'SINGLE' ? 'radio' : 'checkbox'}
-                name={`vote-option-${campaignId}`}
-                label={<span><strong>{option.title}</strong>{option.description ? <span className='text-muted d-block small'>{option.description}</span> : null}</span>}
-                checked={selectedIds.includes(option.id)}
-                onChange={() => toggleOption(option.id)}
-                disabled={submitting}
-              />
-            </div>
-          ))}
-          {context.options.length > 0 ? (
-            <CButton type='submit' color='primary' className='mt-3' disabled={submitting || (context.campaign.voteType === 'RANKED' ? !rankedSelectionComplete : selectedIds.length === 0)}>
-              {submitting ? 'Đang ghi phiếu...' : preview ? 'Gửi phiếu thử' : 'Xác nhận gửi phiếu'}
+          <div className='d-grid gap-3'>
+            {categories.map((category) => {
+              const categoryId = Number(category.id)
+              const selections = selectionByCategory[categoryId] || []
+              const voteType = category.voteType
+              const hasError = categoryStatus[categoryId]
+
+              return (
+                <CCard className='border' key={categoryId}>
+                  <CCardHeader className='d-flex justify-content-between align-items-center'>
+                    <div>
+                      <strong>{category.title}</strong>
+                      <div className='small text-muted'>
+                        {voteType}
+                        {voteType === 'MULTIPLE' ? ` · min ${category.minSelections} / max ${category.maxSelections}` : ''}
+                        {voteType === 'RANKED' ? ` · ${category.rankCount} thứ hạng` : ''}
+                        {!category.isRequired && context.campaign.completionPolicy === 'ALLOW_PARTIAL' ? ' · Không bắt buộc' : ' · Bắt buộc'}
+                      </div>
+                    </div>
+                    <div className='d-flex align-items-center gap-2'>
+                      {!preview && hasError ? <CBadge color='warning'>Chưa hợp lệ</CBadge> : <CBadge color='success'>Sẵn sàng</CBadge>}
+                      <CButton type='button' size='sm' color='light' onClick={() => clearCategorySelection(categoryId)} disabled={submitting || saving}>Bỏ chọn</CButton>
+                    </div>
+                  </CCardHeader>
+                  <CCardBody>
+                    {category.description ? <div className='small text-muted mb-2'>{category.description}</div> : null}
+                    <VoteCategoryOptionRenderer
+                      category={category}
+                      selections={selections}
+                      disabled={submitting || saving}
+                      onToggle={(optionId) => toggleSingleOrMultiple(category, optionId)}
+                      onRankChange={(optionId, rankValue) => updateRankSelection(category, optionId, rankValue)}
+                    />
+                    {!preview && hasError ? <div className='small text-danger mt-2'>{hasError}</div> : null}
+                  </CCardBody>
+                </CCard>
+              )
+            })}
+          </div>
+
+          <div className='d-flex gap-2 mt-3'>
+            <CButton type='submit' color='primary' disabled={submitting || saving}>
+              {submitting ? 'Đang nộp phiếu...' : preview ? 'Gửi phiếu thử' : 'Nộp phiếu bình chọn'}
             </CButton>
-          ) : null}
+            {!preview ? <CButton type='button' color='secondary' variant='outline' onClick={() => flushSaveDraft(true)} disabled={saving || submitting}>Lưu nháp ngay</CButton> : null}
+          </div>
         </form>
-      ) : context.ownBallotSubmitted && !preview ? (
-        <div className='alert alert-info'>Phiếu hợp lệ hiện hành đang được hiển thị ở chế độ chỉ xem.</div>
-      ) : preview && previewBallot ? (
-        <div className='d-flex gap-2 mt-3'>
-          <CButton color='primary' variant='outline' onClick={retryPreview}>Thử lại</CButton>
-          {onBack ? <CButton color='secondary' variant='outline' onClick={onBack}>Quay về quản trị chiến dịch</CButton> : null}
-        </div>
       ) : (
-        <div className='alert alert-secondary'>Bạn không thể gửi hoặc bình chọn lại ở thời điểm hiện tại.</div>
+        displayedBallot ? null : <div className='alert alert-secondary'>Bạn không thể nộp hoặc lưu nháp ở thời điểm hiện tại.</div>
       )}
 
       {!preview && view?.aggregate ? (
         <div className='mt-4'>
-          <h6>Kết quả tổng hợp</h6>
-          {view.aggregate.rows.map((row) => (
-            <div key={row.optionId} className='d-flex justify-content-between py-2 border-bottom'>
-              <span>#{row.rank} {row.title}</span>
-              <strong>{context.campaign.voteType === 'RANKED' ? `${row.score} điểm` : `${row.votes} lượt`}</strong>
-            </div>
-          ))}
-        </div>
-      ) : null}
-
-      {!preview && view?.publishedBallots?.length ? (
-        <div className='mt-4'>
-          <h6>Phiếu chi tiết đã công bố</h6>
-          {view.publishedBallots.map((ballot) => (
-            <div key={ballot.id} className='py-2 border-bottom'>
-              <strong>{ballot.voter.fullName || ballot.voter.username || ballot.voter.email}</strong>
-              <div className='small text-muted'>{ballot.items.map((item) => `${item.optionTitle}${item.rankPosition ? ` (#${item.rankPosition})` : ''}`).join(', ')}</div>
-            </div>
+          <h6>Kết quả đã công bố</h6>
+          {view.aggregate.categories.map((category) => (
+            <CCard className='border mb-2' key={category.categoryId}>
+              <CCardHeader>{category.categoryTitle}</CCardHeader>
+              <CCardBody className='d-grid gap-2'>
+                {category.rows.length === 0 ? <div className='text-muted small'>Chưa có dữ liệu.</div> : category.rows.map((row) => (
+                  <div key={row.optionId} className='border rounded p-2'>
+                    <strong>#{row.rank} {row.title}</strong>
+                    <div className='small text-muted'>
+                      {category.voteType === 'RANKED' ? `${row.score} điểm` : `${row.votes} lượt`} · {row.percentage}%
+                    </div>
+                  </div>
+                ))}
+              </CCardBody>
+            </CCard>
           ))}
         </div>
       ) : null}
     </div>
   )
 }
+

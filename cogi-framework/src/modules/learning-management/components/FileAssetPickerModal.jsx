@@ -30,6 +30,9 @@ export default function FileAssetPickerModal({
   title = 'Chọn file',
   acceptedKind = 'all',
   moduleKey = 'question-bank',
+  uploadModuleKey = '',
+  featureKey = 'learning.question.manage',
+  entityType = '',
 }) {
   const [loading, setLoading] = useState(false)
   const [uploading, setUploading] = useState(false)
@@ -75,7 +78,7 @@ export default function FileAssetPickerModal({
     setLoading(true)
     setError('')
     try {
-      const payload = await getTenantStorageFiles({ page: 1, pageSize: 50, keyword: q || undefined, moduleKey })
+      const payload = await getTenantStorageFiles({ page: 1, pageSize: 50, keyword: q || undefined, moduleKey: moduleKey || undefined })
       setRows(Array.isArray(payload?.data) ? payload.data : [])
     } catch (requestError) {
       setRows([])
@@ -110,8 +113,9 @@ export default function FileAssetPickerModal({
     try {
       const uploaded = await uploadTenantStorageFile({
         file: fileInput,
-        moduleKey,
-        featureKey: 'learning.question.manage',
+        moduleKey: uploadModuleKey || moduleKey,
+        featureKey,
+        entityType: entityType || undefined,
         isPublic: true,
       })
       setSelectedId(String(uploaded?.id || uploaded?.documentId || ''))

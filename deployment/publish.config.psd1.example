@@ -1,0 +1,13 @@
+@{
+    SshHost = 'cogi-prod-01'
+    RemoteIncomingPath = '/opt/cogi/deployment/incoming'
+    OutputRoot = 'E:\Codes\cogi_ws\release-output'
+    FrontendApiBaseUrl = '/api'
+    FrontendMainDomain = ''
+    FrontendBackendUrl = ''
+    # Required for subsequent releases: downloaded manifest of the release currently running in Production.
+    ProductionManifestPath = 'E:\Codes\cogi_ws\release-output\production-current-manifest.json'
+    # Set true only for the explicitly approved first release with no prior Production manifest.
+    # Approved for the first managed COGI release; subsequent releases must provide ProductionManifestPath.
+    InitialReleaseApproved = $true
+}

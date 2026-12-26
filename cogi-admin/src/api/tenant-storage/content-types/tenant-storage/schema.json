@@ -37,6 +37,16 @@
       "default": "local",
       "required": true
     },
+    "storageMode": {
+      "type": "enumeration",
+      "enum": [
+        "LOCAL",
+        "S3_SYNC",
+        "S3_WRITE_BACK"
+      ],
+      "default": "S3_SYNC",
+      "required": true
+    },
     "basePath": {
       "type": "string",
       "required": true

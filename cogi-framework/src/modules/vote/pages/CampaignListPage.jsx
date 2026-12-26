@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { CBadge, CButton, CCard, CCardBody, CCardHeader, CSpinner } from '@coreui/react'
 import { listVoteCampaigns } from '../services/voteService'
-import { campaignStatusLabel, voteTypeLabel } from '../utils/voteLabels'
+import { campaignStatusLabel } from '../utils/voteLabels'
 
 function message(error) {
   return error?.response?.data?.error?.message || error?.response?.data?.message || error?.message || 'Không thể tải chiến dịch'
@@ -54,7 +54,7 @@ export default function CampaignListPage() {
                 <thead>
                   <tr>
                     <th style={{ padding: 8, borderBottom: '1px solid #ddd', textAlign: 'left' }}>Tên chiến dịch</th>
-                    <th style={{ padding: 8, borderBottom: '1px solid #ddd' }}>Hình thức</th>
+                    <th style={{ padding: 8, borderBottom: '1px solid #ddd' }}>Completion policy</th>
                     <th style={{ padding: 8, borderBottom: '1px solid #ddd' }}>Người tham gia</th>
                     <th style={{ padding: 8, borderBottom: '1px solid #ddd' }}>Trạng thái</th>
                     <th style={{ padding: 8, borderBottom: '1px solid #ddd' }}>Thao tác</th>
@@ -69,7 +69,7 @@ export default function CampaignListPage() {
                         <strong>{item.name}</strong>
                         <div className='text-muted small'>{item.description || '-'}</div>
                       </td>
-                      <td style={{ padding: 10, borderBottom: '1px solid #eee' }}>{voteTypeLabel(item.voteType)}</td>
+                      <td style={{ padding: 10, borderBottom: '1px solid #eee' }}>{item.completionPolicy || '-'}</td>
                       <td style={{ padding: 10, borderBottom: '1px solid #eee' }}>{item.participantScopeMode === 'ALL_TENANT' ? 'Toàn bộ thành viên' : 'Danh sách được chỉ định'}</td>
                       <td style={{ padding: 10, borderBottom: '1px solid #eee' }}><CBadge color={statusColor(item.campaignStatus)}>{campaignStatusLabel(item.campaignStatus)}</CBadge></td>
                       <td style={{ padding: 10, borderBottom: '1px solid #eee' }}>

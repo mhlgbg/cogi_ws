@@ -103,3 +103,10 @@ test('vote unit: ranked score config rejects boolean/null/string coercion', () =
   assert.deepEqual(Object.keys(normalized), ['4']);
   assert.equal(normalized[4], 4);
 });
+
+test('vote unit: ranked score config tolerates legacy double-serialized object', () => {
+  const normalized = voteFoundation.normalizeScoreConfig({
+    rank_score_config: '"{\\"1\\":5,\\"2\\":3,\\"3\\":1}"',
+  });
+  assert.deepEqual({ ...normalized }, { 1: 5, 2: 3, 3: 1 });
+});
