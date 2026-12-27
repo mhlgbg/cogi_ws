@@ -9,6 +9,7 @@ import { getSharedS3Client } from './storage-s3-client-manager';
 import { runWithStorageScheduler } from './storage-s3-scheduler';
 import { writePendingFile } from './storage-pending';
 import { enqueueStorageSyncJob } from './storage-sync-queue';
+import { applyS3DownloadBandwidthLimit, applyS3UploadBandwidthLimit, buildStorageResourceGroupKey, disposeS3TransferBody } from './storage-bandwidth-limiter';
 
 const FILE_ASSET_UID = 'api::file-asset.file-asset';
 const TENANT_STORAGE_UID = 'api::tenant-storage.tenant-storage';
@@ -97,6 +98,22 @@ function getFileSize(file: UploadedFileLike): number {
   return Number.isFinite(size) && size >= 0 ? Math.floor(size) : 0;
 }
 
+async function getActualFileSize(file: UploadedFileLike): Promise<number> {
+  if (file.buffer && Buffer.isBuffer(file.buffer)) return file.buffer.length;
+  const sourcePath = getFileSourcePath(file);
+  if (sourcePath) {
+    try {
+      const stats = await fs.stat(sourcePath);
+      if (stats.isFile()) {
+        return Math.max(0, Math.floor(Number(stats.size || 0)));
+      }
+    } catch {
+      // fallback to file.size when temp file is unavailable
+    }
+  }
+  return getFileSize(file);
+}
+
 async function readUploadedFileBuffer(file: UploadedFileLike) {
   if (file.buffer && Buffer.isBuffer(file.buffer)) return file.buffer;
   const sourcePath = getFileSourcePath(file);
@@ -169,6 +186,42 @@ function resolveStorageMode(storageConfig: any, provider: string): 'LOCAL' | 'S3
   if (explicit === 'LOCAL' || explicit === 'S3_SYNC' || explicit === 'S3_WRITE_BACK') return explicit as any;
   if (provider === 'local') return 'LOCAL';
   return 'S3_SYNC';
+}
+
+export function readStorageConfigMaxFileSizeBytes(storageConfig: any): number | null {
+  const rawValue = storageConfig?.maxFileSizeBytes ?? storageConfig?.max_file_size_bytes;
+  if (rawValue === null || rawValue === undefined || rawValue === '') return null;
+  const parsed = Number(rawValue);
+  if (!Number.isFinite(parsed) || parsed <= 0) return null;
+  return Math.floor(parsed);
+}
+
+export function isStorageFileSizeLimitExceededError(error: any) {
+  const code = toText(error?.code || error?.Code || error?.name).toUpperCase();
+  return code === 'STORAGE_FILE_SIZE_LIMIT_EXCEEDED';
+}
+
+export function isStoragePendingAdmissionError(error: any) {
+  const code = toText(error?.code || error?.Code || error?.name).toUpperCase();
+  return code === 'STORAGE_PENDING_MIN_FREE_BYTES'
+    || code === 'STORAGE_PENDING_QUOTA_EXCEEDED'
+    || code === 'STORAGE_PENDING_ADMISSION_REJECTED';
+}
+
+function assertStorageFileSizeWithinLimit(input: {
+  storageConfig: any;
+  fileSizeBytes: number;
+}) {
+  const maxFileSizeBytes = readStorageConfigMaxFileSizeBytes(input.storageConfig);
+  const fileSizeBytes = Math.max(0, Math.floor(Number(input.fileSizeBytes || 0)));
+  if (!maxFileSizeBytes || fileSizeBytes <= maxFileSizeBytes) return;
+
+  throw Object.assign(new Error(`Tệp vượt quá giới hạn ${maxFileSizeBytes} bytes của cấu hình storage`), {
+    code: 'STORAGE_FILE_SIZE_LIMIT_EXCEEDED',
+    status: 413,
+    maxFileSizeBytes,
+    fileSizeBytes,
+  });
 }
 
 export function resolveCredentialFromAlias(alias: string): { accessKeyId: string; secretAccessKey: string } {
@@ -403,6 +456,7 @@ export function resolveS3ClientForStorageConfig(storageConfig: any, overrideBuck
 export async function testS3StorageConnection(storageConfig: any) {
   const configId = normalizeRelationRef(storageConfig?.id);
   const { client, bucket, endpoint, region, credentialRef } = resolveS3ClientForStorageConfig(storageConfig);
+  const resourceGroupKey = buildStorageResourceGroupKey({ endpoint, region, bucket, credentialRef });
   const testObjectKey = `tenant-storage-tests/${new Date().toISOString().slice(0, 10)}/${crypto.randomBytes(6).toString('hex')}/connection-check.txt`;
   const payload = Buffer.from(`cogi-s3-connection-test-${Date.now()}\n`);
 
@@ -429,16 +483,27 @@ export async function testS3StorageConnection(storageConfig: any) {
   }
 
   try {
+    const limitedBody = applyS3UploadBandwidthLimit({
+      body: payload,
+      resourceGroupKey,
+    });
     await sendS3Command({
       operation: 'PUT',
       queue: 'foreground',
       sourceModule: 'storage-connection-test',
-      run: () => client.send(new PutObjectCommand({
-        Bucket: bucket,
-        Key: testObjectKey,
-        Body: payload,
-        ContentType: 'text/plain; charset=utf-8',
-      })),
+      run: async () => {
+        try {
+          return await client.send(new PutObjectCommand({
+            Bucket: bucket,
+            Key: testObjectKey,
+            Body: limitedBody,
+            ContentLength: payload.length,
+            ContentType: 'text/plain; charset=utf-8',
+          }));
+        } finally {
+          disposeS3TransferBody(limitedBody);
+        }
+      },
     });
     steps.upload = { status: 'PASS', message: `Uploaded to ${testObjectKey}` };
   } catch (error: any) {
@@ -458,11 +523,15 @@ export async function testS3StorageConnection(storageConfig: any) {
         })),
       });
       const body = response.Body as any;
-      const output = body && typeof body.transformToByteArray === 'function'
-        ? Buffer.from(await body.transformToByteArray())
+      const limitedBody = applyS3DownloadBandwidthLimit({
+        bodyStream: body,
+        resourceGroupKey,
+      }) || body;
+      const output = limitedBody && typeof (limitedBody as any).transformToByteArray === 'function'
+        ? Buffer.from(await (limitedBody as any).transformToByteArray())
         : Buffer.from(await (async () => {
             const chunks: Buffer[] = [];
-            for await (const chunk of body as AsyncIterable<any>) {
+            for await (const chunk of limitedBody as AsyncIterable<any>) {
               chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
             }
             return Buffer.concat(chunks);
@@ -540,8 +609,8 @@ async function uploadS3File(options: UploadLocalFileOptions, storageConfig: any)
 
   const originalName = getOriginalFileName(file);
   const mimeType = getMimeType(file);
-  const size = getFileSize(file);
-  if (size < 0) {
+  const reportedSize = getFileSize(file);
+  if (reportedSize < 0) {
     throw new Error('file size must be non-negative');
   }
 
@@ -560,16 +629,17 @@ async function uploadS3File(options: UploadLocalFileOptions, storageConfig: any)
     forcePathStyle: s3Settings.forcePathStyle,
     credentialRef: s3Settings.credentialRef,
   });
+  const resourceGroupKey = buildStorageResourceGroupKey({
+    endpoint,
+    region,
+    bucket,
+    credentialRef: s3Settings.credentialRef,
+  });
 
   const key = objectKey.replace(/\\/g, '/').replace(/^\/+/, '');
   const payload = await readUploadedFileBuffer(file);
+  const size = payload.length;
   const checksum = crypto.createHash('sha256').update(payload).digest('hex');
-  const putCommand = new PutObjectCommand({
-    Bucket: bucket,
-    Key: key,
-    Body: payload,
-    ContentType: mimeType,
-  });
 
   const storageMode = resolveStorageMode(storageConfig, 's3');
   if (storageMode === 'S3_WRITE_BACK') {
@@ -652,12 +722,30 @@ async function uploadS3File(options: UploadLocalFileOptions, storageConfig: any)
     return created;
   }
 
+  const limitedPutBody = applyS3UploadBandwidthLimit({
+    body: payload,
+    resourceGroupKey,
+  });
+  const putCommand = new PutObjectCommand({
+    Bucket: bucket,
+    Key: key,
+    Body: limitedPutBody,
+    ContentLength: payload.length,
+    ContentType: mimeType,
+  });
+
   await sendS3Command({
     operation: 'PUT',
     queue: 'foreground',
     tenantCode,
     sourceModule: moduleKey,
-    run: () => client.send(putCommand),
+    run: async () => {
+      try {
+        return await client.send(putCommand);
+      } finally {
+        disposeS3TransferBody(limitedPutBody);
+      }
+    },
   });
 
   const uploadedByRef = normalizeRelationRef(options.uploadedBy);
@@ -731,13 +819,18 @@ export async function uploadLocalFile(options: UploadLocalFileOptions) {
   const storageConfig = await resolveDefaultTenantStorageConfig(options.tenant);
   const provider = toText(storageConfig?.provider || resolveStorageProvider()).toLowerCase() || 'local';
   const storageMode = resolveStorageMode(storageConfig, provider);
-   const payload = await readUploadedFileBuffer(options.file);
-   const checksum = crypto.createHash('sha256').update(payload).digest('hex');
-   const existing = await findFileAssetByTenantChecksum(tenantId, checksum);
-   if (existing?.id) {
-     return existing;
-   }
-  await ensureTenantStorageQuota(storageConfig, getFileSize(options.file));
+  const actualFileSize = await getActualFileSize(options.file);
+  assertStorageFileSizeWithinLimit({
+    storageConfig,
+    fileSizeBytes: actualFileSize,
+  });
+  const payload = await readUploadedFileBuffer(options.file);
+  const checksum = crypto.createHash('sha256').update(payload).digest('hex');
+  const existing = await findFileAssetByTenantChecksum(tenantId, checksum);
+  if (existing?.id) {
+    return existing;
+  }
+  await ensureTenantStorageQuota(storageConfig, actualFileSize);
 
   if (provider === 's3' && storageMode !== 'LOCAL') {
     return uploadS3File(options, storageConfig);
@@ -762,8 +855,8 @@ export async function uploadLocalFile(options: UploadLocalFileOptions) {
 
   const originalName = getOriginalFileName(file);
   const mimeType = getMimeType(file);
-  const size = getFileSize(file);
-  if (size < 0) {
+  const reportedSize = getFileSize(file);
+  if (reportedSize < 0) {
     throw new Error('file size must be non-negative');
   }
 
@@ -790,6 +883,7 @@ export async function uploadLocalFile(options: UploadLocalFileOptions) {
 
   await fs.mkdir(absoluteDir, { recursive: true });
   await fs.writeFile(absolutePath, payload);
+  const size = payload.length;
 
   const uploadedByRef = normalizeRelationRef(options.uploadedBy);
   const storageConfigRef = normalizeRelationRef(options.tenant?.storageDefaultConfigId);
@@ -1016,6 +1110,10 @@ export async function uploadBufferAtObjectKey(options: {
   if (!Buffer.isBuffer(options.buffer)) throw new Error('buffer is required');
 
   const storageConfig = await resolveDefaultTenantStorageConfig(options.tenant);
+  assertStorageFileSizeWithinLimit({
+    storageConfig,
+    fileSizeBytes: options.buffer.length,
+  });
   const provider = toText(storageConfig?.provider || resolveStorageProvider()).toLowerCase() || 'local';
   const payload = options.buffer;
   const checksum = crypto.createHash('sha256').update(payload).digest('hex');
@@ -1032,6 +1130,12 @@ export async function uploadBufferAtObjectKey(options: {
       region: settings.region,
       bucket: settings.bucket,
       forcePathStyle: settings.forcePathStyle,
+      credentialRef: settings.credentialRef,
+    });
+    const resourceGroupKey = buildStorageResourceGroupKey({
+      endpoint,
+      region,
+      bucket,
       credentialRef: settings.credentialRef,
     });
 
@@ -1109,12 +1213,23 @@ export async function uploadBufferAtObjectKey(options: {
       queue: 'background',
       tenantCode,
       sourceModule: toText(options.moduleKey) || 'storage',
-      run: () => client.send(new PutObjectCommand({
-        Bucket: bucket,
-        Key: objectKey,
-        Body: payload,
-        ContentType: options.mimeType,
-      })),
+      run: async () => {
+        const limitedBody = applyS3UploadBandwidthLimit({
+          body: payload,
+          resourceGroupKey,
+        });
+        try {
+          return await client.send(new PutObjectCommand({
+            Bucket: bucket,
+            Key: objectKey,
+            Body: limitedBody,
+            ContentLength: payload.length,
+            ContentType: options.mimeType,
+          }));
+        } finally {
+          disposeS3TransferBody(limitedBody);
+        }
+      },
     });
 
     const basePublicUrl = toText(settings.publicBaseUrl).replace(/\/+$/, '');
@@ -1210,6 +1325,9 @@ export default {
   uploadLocalFile,
   uploadLocalFiles,
   testS3StorageConnection,
+  readStorageConfigMaxFileSizeBytes,
+  isStorageFileSizeLimitExceededError,
+  isStoragePendingAdmissionError,
   findFileAssetByTenantChecksum,
   findFileAssetByTenantObjectKey,
   headS3ObjectAtKey,

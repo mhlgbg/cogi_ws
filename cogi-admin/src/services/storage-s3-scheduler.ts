@@ -1,6 +1,7 @@
 import { getStorageRuntimeConfig } from './storage-runtime-config';
 import { recordStorageMetric } from './storage-metrics';
 import { sanitizeStorageLogValue } from './storage-log-sanitizer';
+import { reportStorageAdaptiveEvent } from './storage-bandwidth-limiter';
 
 type QueueName = 'foreground' | 'background';
 type CircuitState = 'CLOSED' | 'OPEN' | 'HALF_OPEN';
@@ -63,6 +64,18 @@ let halfOpenProbeStats = {
 let upstreamConsecutiveFailureCount = 0;
 let upstreamLastFailureAt = 0;
 let upstreamLastSuccessAt = 0;
+let consecutivePutThrottlingCount = 0;
+let currentCircuitCooldownSeconds = 0;
+let currentCircuitNextRetryAt = 0;
+let lastUpstreamError: {
+  operation: StorageOperation;
+  code: string;
+  message: string;
+  httpStatus: number | null;
+  requestId: string | null;
+  at: number;
+} | null = null;
+let lastSuccessfulPutAt = 0;
 
 const MAX_QUEUE_SIZE = 2000;
 const DEFAULT_QUEUE_TIMEOUT_MS = 30_000;
@@ -161,8 +174,10 @@ function computeBackoffMs(attempt: number) {
 
 function canStartTask(queue: QueueName) {
   const config = getStorageRuntimeConfig();
+  const runningForeground = Math.max(0, runningTotal - runningBackground);
   if (runningTotal >= config.s3MaxConcurrency) return false;
   if (queue === 'background' && runningBackground >= config.s3BackgroundConcurrency) return false;
+  if (queue === 'foreground' && runningForeground >= config.s3ForegroundConcurrency) return false;
   return true;
 }
 
@@ -207,8 +222,11 @@ function markCircuitTransition(next: CircuitState, reason: string) {
     circuitTransitionCounts.closed += 1;
   }
   const config = getStorageRuntimeConfig();
+  const effectiveCooldownSeconds = currentCircuitCooldownSeconds > 0
+    ? currentCircuitCooldownSeconds
+    : config.circuitBreakerCooldownSeconds;
   const cooldownUntil = next === 'OPEN'
-    ? new Date(now + config.circuitBreakerCooldownSeconds * 1000).toISOString()
+    ? new Date(now + effectiveCooldownSeconds * 1000).toISOString()
     : null;
   logInfo('[storage.scheduler] circuit transition', {
     previousState: previous,
@@ -223,9 +241,19 @@ function markCircuitTransition(next: CircuitState, reason: string) {
   });
 }
 
-function openCircuit() {
+function openCircuit(operation: StorageOperation, throttled: boolean) {
   const config = getStorageRuntimeConfig();
   if (!config.circuitBreakerEnabled) return;
+  if (operation === 'PUT' && throttled) {
+    consecutivePutThrottlingCount += 1;
+    const exponent = Math.max(0, consecutivePutThrottlingCount - 1);
+    const adaptiveCooldown = Math.floor(config.circuitBreakerCooldownSeconds * Math.pow(2, exponent));
+    const maxCooldownSeconds = Number(config.circuitBreakerMaxCooldownSeconds || config.circuitBreakerCooldownSeconds);
+    currentCircuitCooldownSeconds = Math.min(maxCooldownSeconds, Math.max(config.circuitBreakerCooldownSeconds, adaptiveCooldown));
+  } else {
+    currentCircuitCooldownSeconds = config.circuitBreakerCooldownSeconds;
+  }
+  currentCircuitNextRetryAt = nowMs() + currentCircuitCooldownSeconds * 1000;
   markCircuitTransition('OPEN', 'throttled-background-failure');
 }
 
@@ -237,14 +265,22 @@ function refreshCircuitState() {
     return;
   }
   if (circuitState !== 'OPEN') return;
-  if (nowMs() - circuitOpenedAt >= config.circuitBreakerCooldownSeconds * 1000) {
+  const cooldownSeconds = currentCircuitCooldownSeconds > 0 ? currentCircuitCooldownSeconds : config.circuitBreakerCooldownSeconds;
+  if (nowMs() - circuitOpenedAt >= cooldownSeconds * 1000) {
     markCircuitTransition('HALF_OPEN', 'cooldown-elapsed');
   }
 }
 
-function closeCircuit() {
+function closeCircuit(operation: StorageOperation) {
   markCircuitTransition('CLOSED', 'successful-probe');
   circuitOpenedAt = 0;
+  currentCircuitNextRetryAt = 0;
+  if (operation === 'PUT') {
+    consecutivePutThrottlingCount = 0;
+    const config = getStorageRuntimeConfig();
+    currentCircuitCooldownSeconds = config.circuitBreakerCooldownSeconds;
+    lastSuccessfulPutAt = nowMs();
+  }
 }
 
 function classifySchedulerErrorSource(error: any): ErrorSource {
@@ -281,6 +317,19 @@ async function executeTask<T>(task: Task<T>) {
   let lastError: any = null;
   let throttled = false;
   let usesHalfOpenBackgroundProbe = false;
+  let latestSdkFailureAttempt: {
+    attempt: number;
+    retryable: boolean;
+    throttled: boolean;
+    upstreamHttpStatus: number | null;
+    upstreamRequestId: string | null;
+    upstreamResponseReceived: boolean;
+    upstreamRequestDispatched: boolean;
+    sdkInvocationStarted: boolean;
+    errorName: string;
+    errorCode: string;
+    sanitizedErrorMessage: string;
+  } | null = null;
 
   if (queue === 'background') runningBackground += 1;
   runningTotal += 1;
@@ -314,7 +363,7 @@ async function executeTask<T>(task: Task<T>) {
 
       try {
         const output = await task.options.run(attempt);
-        if (circuitState === 'HALF_OPEN') closeCircuit();
+        if (circuitState === 'HALF_OPEN') closeCircuit(operation);
         if (usesHalfOpenBackgroundProbe) {
           halfOpenProbeStats.succeeded += 1;
           halfOpenProbeStats.lastSucceededAt = nowMs();
@@ -322,6 +371,11 @@ async function executeTask<T>(task: Task<T>) {
         const durationMs = nowMs() - startedAt;
         upstreamConsecutiveFailureCount = 0;
         upstreamLastSuccessAt = nowMs();
+        reportStorageAdaptiveEvent({
+          operation,
+          throttled: false,
+          success: true,
+        });
         recordStorageMetric({
           operation,
           success: true,
@@ -337,10 +391,65 @@ async function executeTask<T>(task: Task<T>) {
         throttled = throttled || classification.throttled;
         const retryable = Boolean(classification.retryable);
         const isLast = attempt >= config.s3MaxAttempts;
+        const upstreamHttpStatus = Number(error?.$metadata?.httpStatusCode || error?.status || error?.statusCode || 0) || null;
+        const upstreamRequestId = toText(error?.$metadata?.requestId || '') || null;
+        const upstreamResponseReceived = upstreamHttpStatus !== null || Boolean(upstreamRequestId);
+        latestSdkFailureAttempt = {
+          attempt,
+          retryable,
+          throttled: Boolean(classification.throttled),
+          upstreamHttpStatus,
+          upstreamRequestId,
+          upstreamResponseReceived,
+          upstreamRequestDispatched: upstreamResponseReceived,
+          sdkInvocationStarted: true,
+          errorName: toText(error?.name) || 'Error',
+          errorCode: toText(error?.Code || error?.code || ''),
+          sanitizedErrorMessage: toText(error?.message || ''),
+        };
 
         if (classification.throttled && queue === 'background') {
-          openCircuit();
+          openCircuit(operation, true);
+          reportStorageAdaptiveEvent({
+            operation,
+            throttled: true,
+            success: false,
+          });
+          logWarn('[storage.scheduler] circuit opened by throttled upstream failure', {
+            reason: 'throttled-background-failure',
+            operation,
+            queue,
+            tenantCode: task.options.tenantCode || null,
+            syncJobId: task.options.syncJobId || null,
+            fileAssetId: task.options.fileAssetId || null,
+            sourceModule: task.options.sourceModule || null,
+            requestOrigin: task.options.requestOrigin || null,
+            correlationId: task.options.correlationId || null,
+            errorSource: 'UPSTREAM',
+            errorName: latestSdkFailureAttempt.errorName,
+            errorCode: latestSdkFailureAttempt.errorCode,
+            sanitizedErrorMessage: latestSdkFailureAttempt.sanitizedErrorMessage,
+            upstreamHttpStatus: latestSdkFailureAttempt.upstreamHttpStatus,
+            upstreamRequestId: latestSdkFailureAttempt.upstreamRequestId,
+            upstreamRequestDispatched: latestSdkFailureAttempt.upstreamRequestDispatched,
+            upstreamResponseReceived: latestSdkFailureAttempt.upstreamResponseReceived,
+            schedulerAttemptStarted: true,
+            sdkInvocationStarted: true,
+            attempt,
+            retryable,
+            throttled: true,
+            failureCountBeforeIncrement: upstreamConsecutiveFailureCount,
+            circuitState,
+          });
         }
+        lastUpstreamError = {
+          operation,
+          code: toText(error?.Code || error?.code || ''),
+          message: toText(error?.message || ''),
+          httpStatus: upstreamHttpStatus,
+          requestId: upstreamRequestId,
+          at: nowMs(),
+        };
 
         if (!retryable || isLast) break;
 
@@ -384,10 +493,24 @@ async function executeTask<T>(task: Task<T>) {
         halfOpenProbeInFlight: halfOpenBackgroundProbeInFlight,
         failureCount: upstreamConsecutiveFailureCount,
         retryAllowedAt: circuitOpenedAt
-          ? new Date(circuitOpenedAt + config.circuitBreakerCooldownSeconds * 1000).toISOString()
+          ? new Date(circuitOpenedAt + (currentCircuitCooldownSeconds || config.circuitBreakerCooldownSeconds) * 1000).toISOString()
           : null,
         upstreamRequestDispatched: false,
+        upstreamResponseReceived: false,
+        schedulerAttemptStarted: true,
+        sdkInvocationStarted: false,
         attempt: retries + 1,
+        priorDispatchedAttempt: latestSdkFailureAttempt?.attempt || null,
+        priorUpstreamHttpStatus: latestSdkFailureAttempt?.upstreamHttpStatus || null,
+        priorUpstreamRequestId: latestSdkFailureAttempt?.upstreamRequestId || null,
+        priorUpstreamRequestDispatched: latestSdkFailureAttempt?.upstreamRequestDispatched ?? null,
+        priorUpstreamResponseReceived: latestSdkFailureAttempt?.upstreamResponseReceived ?? null,
+        priorSdkInvocationStarted: latestSdkFailureAttempt?.sdkInvocationStarted ?? null,
+        priorUpstreamErrorName: latestSdkFailureAttempt?.errorName || null,
+        priorUpstreamErrorCode: latestSdkFailureAttempt?.errorCode || null,
+        priorUpstreamErrorMessage: latestSdkFailureAttempt?.sanitizedErrorMessage || null,
+        priorRetryable: latestSdkFailureAttempt?.retryable ?? null,
+        priorThrottled: latestSdkFailureAttempt?.throttled ?? null,
       });
       task.reject(lastError);
       return;
@@ -398,6 +521,19 @@ async function executeTask<T>(task: Task<T>) {
       upstreamConsecutiveFailureCount += 1;
       upstreamLastFailureAt = nowMs();
     }
+    if (errorSource === 'INTERNAL_RUNTIME') {
+      reportStorageAdaptiveEvent({
+        operation,
+        throttled: false,
+        success: false,
+      });
+    }
+    const upstreamHttpStatus = Number(lastError?.$metadata?.httpStatusCode || lastError?.status || 0) || null;
+    const upstreamRequestId = toText(lastError?.$metadata?.requestId || '');
+    const upstreamResponseReceived = upstreamHttpStatus !== null || Boolean(upstreamRequestId);
+    const upstreamRequestDispatched = errorSource === 'UPSTREAM'
+      ? true
+      : (latestSdkFailureAttempt?.upstreamRequestDispatched ?? upstreamResponseReceived);
     const metadata = {
       operation,
       queue,
@@ -411,14 +547,18 @@ async function executeTask<T>(task: Task<T>) {
       errorCode: toText(lastError?.Code || lastError?.code || ''),
       sanitizedErrorMessage: toText(lastError?.message || ''),
       errorSource,
-      upstreamHttpStatus: Number(lastError?.$metadata?.httpStatusCode || lastError?.status || 0) || null,
-      upstreamRequestId: toText(lastError?.$metadata?.requestId || ''),
+      upstreamHttpStatus,
+      upstreamRequestId,
       circuitState,
       failureCount: upstreamConsecutiveFailureCount,
-      upstreamRequestDispatched: true,
+      upstreamRequestDispatched,
+      upstreamResponseReceived,
+      schedulerAttemptStarted: true,
+      sdkInvocationStarted: true,
       attempt: retries + 1,
       totalRetryDelay: null,
       durationMs,
+      currentCooldownSeconds: currentCircuitCooldownSeconds || config.circuitBreakerCooldownSeconds,
     };
     logError('[storage.scheduler] request failed', metadata);
     task.reject(lastError || new Error('Storage scheduler execution failed'));
@@ -508,6 +648,9 @@ export async function runWithStorageScheduler<T>(options: RunOptions<T>): Promis
 export function getStorageSchedulerSnapshot() {
   refreshCircuitState();
   const config = getStorageRuntimeConfig();
+  const effectiveCooldownSeconds = currentCircuitCooldownSeconds > 0
+    ? currentCircuitCooldownSeconds
+    : config.circuitBreakerCooldownSeconds;
   return {
     enabled: config.schedulerEnabled,
     circuitBreakerEnabled: config.circuitBreakerEnabled,
@@ -530,6 +673,16 @@ export function getStorageSchedulerSnapshot() {
       consecutiveCount: upstreamConsecutiveFailureCount,
       lastFailureAt: upstreamLastFailureAt ? new Date(upstreamLastFailureAt).toISOString() : null,
       lastSuccessAt: upstreamLastSuccessAt ? new Date(upstreamLastSuccessAt).toISOString() : null,
+      consecutivePutThrottlingCount,
+      lastSuccessfulPutAt: lastSuccessfulPutAt ? new Date(lastSuccessfulPutAt).toISOString() : null,
+      lastError: lastUpstreamError ? {
+        operation: lastUpstreamError.operation,
+        code: lastUpstreamError.code || null,
+        message: lastUpstreamError.message || null,
+        httpStatus: lastUpstreamError.httpStatus,
+        requestId: lastUpstreamError.requestId,
+        at: new Date(lastUpstreamError.at).toISOString(),
+      } : null,
     },
     halfOpenProbe: {
       inFlight: halfOpenBackgroundProbeInFlight,
@@ -540,7 +693,9 @@ export function getStorageSchedulerSnapshot() {
       lastSucceededAt: halfOpenProbeStats.lastSucceededAt ? new Date(halfOpenProbeStats.lastSucceededAt).toISOString() : null,
       lastFailedAt: halfOpenProbeStats.lastFailedAt ? new Date(halfOpenProbeStats.lastFailedAt).toISOString() : null,
     },
-    cooldownSeconds: config.circuitBreakerCooldownSeconds,
+    cooldownSeconds: effectiveCooldownSeconds,
+    nextRetryAt: currentCircuitNextRetryAt ? new Date(currentCircuitNextRetryAt).toISOString() : null,
+    maxCooldownSeconds: Number(config.circuitBreakerMaxCooldownSeconds || config.circuitBreakerCooldownSeconds),
     runningTotal,
     runningBackground,
     runningForeground: Math.max(0, runningTotal - runningBackground),
@@ -548,9 +703,9 @@ export function getStorageSchedulerSnapshot() {
     queuedBackground: backgroundQueue.length,
     totalConcurrency: config.s3MaxConcurrency,
     backgroundConcurrency: config.s3BackgroundConcurrency,
+    foregroundConcurrency: config.s3ForegroundConcurrency,
     requestsPerSecond: config.s3RequestsPerSecond,
     maxAttempts: config.s3MaxAttempts,
     scope: 'process',
   };
 }
-

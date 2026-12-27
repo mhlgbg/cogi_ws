@@ -16,6 +16,21 @@ const platformApi = axios.create({
   },
 })
 
+const inFlightRequests = new Map()
+
+function withRequestDedupe(key, factory) {
+  const normalizedKey = String(key || '').trim()
+  if (!normalizedKey) return factory()
+  if (inFlightRequests.has(normalizedKey)) {
+    return inFlightRequests.get(normalizedKey)
+  }
+  const promise = Promise.resolve()
+    .then(() => factory())
+    .finally(() => inFlightRequests.delete(normalizedKey))
+  inFlightRequests.set(normalizedKey, promise)
+  return promise
+}
+
 platformApi.interceptors.request.use((config) => {
   const nextConfig = { ...config }
   nextConfig.headers = nextConfig.headers || {}
@@ -75,20 +90,50 @@ export function getApiMessage(error, fallback) {
 }
 
 export async function getPlatformSystemInfo() {
-  const response = await platformApi.get('/platform/system-info')
-  return response?.data?.data || null
+  return withRequestDedupe('GET:/platform/system-info', async () => {
+    const response = await platformApi.get('/platform/system-info')
+    return response?.data?.data || null
+  })
 }
 
 export async function listStorageSyncJobs(params = {}) {
-  const response = await platformApi.get('/platform/storage/sync-jobs', {
-    params: {
-      ...(params?.status ? { status: params.status } : {}),
-      ...(params?.tenantId ? { tenantId: params.tenantId } : {}),
-      ...(params?.page ? { page: params.page } : {}),
-      ...(params?.pageSize ? { pageSize: params.pageSize } : {}),
-    },
+  const requestParams = {
+    ...(params?.status ? { status: params.status } : {}),
+    ...(params?.tenantId ? { tenantId: params.tenantId } : {}),
+    ...(params?.page ? { page: params.page } : {}),
+    ...(params?.pageSize ? { pageSize: params.pageSize } : {}),
+  }
+  return withRequestDedupe(`GET:/platform/storage/sync-jobs:${JSON.stringify(requestParams)}`, async () => {
+    const response = await platformApi.get('/platform/storage/sync-jobs', {
+      params: requestParams,
+    })
+    return response?.data?.data || { jobs: [], stats: {}, worker: {} }
   })
-  return response?.data?.data || { jobs: [], stats: {}, worker: {} }
+}
+
+export async function listStorageResourceGroups() {
+  return withRequestDedupe('GET:/platform/storage/resource-groups', async () => {
+    const response = await platformApi.get('/platform/storage/resource-groups')
+    return response?.data?.data || { groups: [], units: null }
+  })
+}
+
+export async function updateStorageResourceGroup(resourceGroupId, payload) {
+  const response = await platformApi.put(`/platform/storage/resource-groups/${encodeURIComponent(resourceGroupId)}`, payload)
+  return response?.data?.data || null
+}
+
+export async function listStorageResourceGroupAudits(resourceGroupId, params = {}) {
+  const requestParams = {
+    ...(params?.limit ? { limit: params.limit } : {}),
+  }
+  return withRequestDedupe(`GET:/platform/storage/resource-groups/${encodeURIComponent(resourceGroupId)}/audits:${JSON.stringify(requestParams)}`, async () => {
+    const response = await platformApi.get(`/platform/storage/resource-groups/${encodeURIComponent(resourceGroupId)}/audits`, {
+      params: requestParams,
+    })
+    return response?.data?.data || { audits: [] }
+  })
+
 }
 
 export async function retryStorageSyncJob(jobId) {
@@ -102,13 +147,17 @@ export async function cancelStorageSyncJob(jobId) {
 }
 
 export async function pauseStorageSyncWorker() {
-  const response = await platformApi.post('/platform/storage/sync-worker/pause', { confirm: true })
-  return response?.data?.data || null
+  return withRequestDedupe('POST:/platform/storage/sync-worker/pause', async () => {
+    const response = await platformApi.post('/platform/storage/sync-worker/pause', { confirm: true })
+    return response?.data?.data || null
+  })
 }
 
 export async function resumeStorageSyncWorker() {
-  const response = await platformApi.post('/platform/storage/sync-worker/resume')
-  return response?.data?.data || null
+  return withRequestDedupe('POST:/platform/storage/sync-worker/resume', async () => {
+    const response = await platformApi.post('/platform/storage/sync-worker/resume', { confirm: true })
+    return response?.data?.data || null
+  })
 }
 
 export async function getPlatformPageBuilderModuleCatalog(params = {}) {

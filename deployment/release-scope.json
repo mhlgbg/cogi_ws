@@ -3,6 +3,7 @@
     "website-public",
     "page-builder",
     "cogi-vote-v2",
+    "storage-v2",
     "content-resource-public",
     "dhcd-major-dictionary",
     "deployment-automation"
@@ -17,6 +18,7 @@
     "cogi-admin/database/migrations/",
     "cogi-admin/scripts/",
     "cogi-admin/src/",
+    "cogi-admin/types/",
     "cogi-admin/package.json",
     "cogi-admin/package-lock.json",
     "cogi-framework/Dockerfile",

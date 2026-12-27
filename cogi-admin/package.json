@@ -28,6 +28,7 @@
     "seed:page-builder-feature": "node ./scripts/seed-page-builder-feature.js",
     "test:tenant-storage-upload-access": "node --test ./scripts/tenant-storage-upload-access.test.js",
     "test:tenant-storage-policy-regression": "node --test ./scripts/tenant-storage-policy-regression.test.js",
+    "test:storage-upload-endpoint-regression": "node --test ./scripts/storage-upload-endpoint-regression.test.js",
     "test:my-feature-context-regression": "node --test ./scripts/my-feature-context-regression.test.js",
     "test:community-reaction-list": "node --test ./scripts/community-reaction-list.test.js",
     "test:resource-management-backend": "node --test ./scripts/resource-management-backend.test.js",

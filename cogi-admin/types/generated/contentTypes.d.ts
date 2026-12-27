@@ -12239,6 +12239,7 @@ export interface ApiTenantStorageTenantStorage
     name: Schema.Attribute.String &
       Schema.Attribute.Required &
       Schema.Attribute.Unique;
+    maxFileSizeBytes: Schema.Attribute.BigInteger;
     notes: Schema.Attribute.Text;
     provider: Schema.Attribute.Enumeration<
       ['local', 's3', 'minio', 'wasabi', 'azure', 'gcs']

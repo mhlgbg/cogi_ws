@@ -1,5 +1,6 @@
 import api from '../../../api/axios'
 import { buildProtectedFileUrl, resolveMediaUrl } from '../../../utils/mediaUrl'
+import { uploadTenantStorageFile as uploadTenantFileAsset } from './tenantStorageService'
 
 function toAbsoluteUrl(url) {
   return resolveMediaUrl(url)
@@ -326,15 +327,13 @@ export async function uploadMediaFiles(files = []) {
 
   const uploadedRows = []
   for (const file of selectedFiles) {
-    const formData = new FormData()
-    formData.append('file', file)
-    formData.append('moduleKey', 'article')
-    formData.append('featureKey', 'article.manage')
-    formData.append('entityType', 'article')
-    formData.append('isPublic', 'true')
-
-    const response = await api.post('/tenant/storage/upload', formData)
-    const fileAsset = response?.data?.data || null
+    const fileAsset = await uploadTenantFileAsset({
+      file,
+      moduleKey: 'article',
+      featureKey: 'article.manage',
+      entityType: 'article',
+      isPublic: true,
+    })
     const fileAssetId = Number(fileAsset?.id || 0) || null
     if (!fileAssetId) continue
 

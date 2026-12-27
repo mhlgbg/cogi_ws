@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
 import net from 'node:net';
+import fs from 'node:fs/promises';
 import storageService from '../../../services/storage-service';
 import { sendStoredFileResponse } from '../../../utils/file-asset-delivery';
 import { findEntityByRef, resolveCurrentTenantId } from '../../../utils/tenant-scope';
@@ -38,6 +39,16 @@ function toBoolean(value: unknown, fallback = true): boolean {
 function resolveUploadFile(value: any): any {
   if (Array.isArray(value)) return value[0] || null;
   return value || null;
+}
+
+async function cleanupUploadedTempFile(file: any) {
+  const filePath = toText(file?.filepath || file?.path || file?.tempFilePath);
+  if (!filePath) return;
+  try {
+    await fs.unlink(filePath);
+  } catch {
+    // ignore temp cleanup failures
+  }
 }
 
 function isPrivateAddress(address: string): boolean {
@@ -276,7 +287,7 @@ async function resolveSummaryStorageConfig(tenant: any) {
           },
         },
       },
-      select: ['id', 'provider', 'quotaGB', 'usedBytes'],
+      select: ['id', 'provider', 'quotaGB', 'usedBytes', 'maxFileSizeBytes'],
     });
 
     if (storageConfig?.id) return storageConfig;
@@ -290,7 +301,7 @@ async function resolveSummaryStorageConfig(tenant: any) {
         },
       },
     },
-    select: ['id', 'provider', 'quotaGB', 'usedBytes', 'isDefault', 'isActive'],
+    select: ['id', 'provider', 'quotaGB', 'usedBytes', 'maxFileSizeBytes', 'isDefault', 'isActive'],
   });
 
   return (storageConfigs || []).sort((left: any, right: any) => {
@@ -491,6 +502,7 @@ export default {
           provider: toText(storageConfig?.provider) || 'local',
           quotaGB,
           usedBytes,
+          maxFileSizeBytes: Number(storageConfig?.maxFileSizeBytes || storageConfig?.max_file_size_bytes || 0) || null,
           usedGB,
           percentUsed,
           fileCount,
@@ -584,6 +596,40 @@ export default {
         },
       };
     } catch (error: any) {
+      if (storageService.isStorageFileSizeLimitExceededError(error)) {
+        await cleanupUploadedTempFile(ctx.request?.files?.file);
+        ctx.status = 413;
+        ctx.body = {
+          error: {
+            code: 'STORAGE_FILE_SIZE_LIMIT_EXCEEDED',
+            message: String(error?.message || 'Kích thước tệp vượt quá giới hạn của storage'),
+            details: {
+              maxFileSizeBytes: Number(error?.maxFileSizeBytes || 0) || null,
+              fileSizeBytes: Number(error?.fileSizeBytes || 0) || null,
+            },
+          },
+        };
+        return;
+      }
+      if (storageService.isStoragePendingAdmissionError(error)) {
+        await cleanupUploadedTempFile(ctx.request?.files?.file);
+        const code = String(error?.code || 'STORAGE_PENDING_ADMISSION_REJECTED').trim().toUpperCase();
+        const details = error?.details && typeof error.details === 'object' ? error.details : null;
+        ctx.status = 507;
+        ctx.body = {
+          error: {
+            code,
+            message: code === 'STORAGE_PENDING_MIN_FREE_BYTES'
+              ? 'Không đủ dung lượng trống an toàn để nhận tệp mới vào Pending Storage'
+              : code === 'STORAGE_PENDING_QUOTA_EXCEEDED'
+                ? 'Dung lượng Pending Storage đã đạt ngưỡng cho phép'
+                : 'Pending Storage tạm thời không thể nhận thêm dữ liệu',
+            details,
+          },
+        };
+        return;
+      }
+
       const message = String(error?.message || '');
 
       if (
@@ -805,6 +851,40 @@ export default {
         },
       };
     } catch (error: any) {
+      if (storageService.isStorageFileSizeLimitExceededError(error)) {
+        await cleanupUploadedTempFile(ctx.request?.files?.file);
+        ctx.status = 413;
+        ctx.body = {
+          error: {
+            code: 'STORAGE_FILE_SIZE_LIMIT_EXCEEDED',
+            message: String(error?.message || 'Kích thước tệp vượt quá giới hạn của storage'),
+            details: {
+              maxFileSizeBytes: Number(error?.maxFileSizeBytes || 0) || null,
+              fileSizeBytes: Number(error?.fileSizeBytes || 0) || null,
+            },
+          },
+        };
+        return;
+      }
+      if (storageService.isStoragePendingAdmissionError(error)) {
+        await cleanupUploadedTempFile(ctx.request?.files?.file);
+        const code = String(error?.code || 'STORAGE_PENDING_ADMISSION_REJECTED').trim().toUpperCase();
+        const details = error?.details && typeof error.details === 'object' ? error.details : null;
+        ctx.status = 507;
+        ctx.body = {
+          error: {
+            code,
+            message: code === 'STORAGE_PENDING_MIN_FREE_BYTES'
+              ? 'Không đủ dung lượng trống an toàn để nhận tệp mới vào Pending Storage'
+              : code === 'STORAGE_PENDING_QUOTA_EXCEEDED'
+                ? 'Dung lượng Pending Storage đã đạt ngưỡng cho phép'
+                : 'Pending Storage tạm thời không thể nhận thêm dữ liệu',
+            details,
+          },
+        };
+        return;
+      }
+
       const message = String(error?.message || '');
 
       if (

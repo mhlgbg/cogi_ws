@@ -12,6 +12,9 @@ let workerPaused = false;
 let workerRuntime: {
   enabled: boolean;
   running: boolean;
+  desiredEnabled: boolean;
+  forceDisabled: boolean;
+  pauseRequested: boolean;
   instanceId: string;
   pid: number | null;
   intervalMs: number;
@@ -28,6 +31,9 @@ let workerRuntime: {
 } = {
   enabled: true,
   running: false,
+  desiredEnabled: true,
+  forceDisabled: false,
+  pauseRequested: false,
   instanceId: '',
   pid: null,
   intervalMs: 0,
@@ -129,22 +135,51 @@ export function getStorageSyncWorkerState() {
   const lastErrorMs = toDate(workerRuntime.lastErrorAt)?.getTime() || 0;
   const stallThresholdMs = Math.max(15_000, Math.max(1, workerRuntime.intervalMs || 1000) * 4);
 
-  let status: 'Running' | 'Paused' | 'Disabled' | 'Stalled' | 'Error' = 'Disabled';
+  let runtimeHealth: 'Running' | 'Disabled' | 'Stalled' | 'Error' = 'Disabled';
   if (!workerRuntime.enabled) {
-    status = 'Disabled';
-  } else if (workerPaused) {
-    status = 'Paused';
+    runtimeHealth = 'Disabled';
   } else if (workerRuntime.running && lastTickMs > 0 && nowMs - lastTickMs > stallThresholdMs) {
-    status = 'Stalled';
+    runtimeHealth = 'Stalled';
   } else if (workerRuntime.running && workerRuntime.lastError && (!lastSuccessMs || lastErrorMs >= lastSuccessMs)) {
-    status = 'Error';
+    runtimeHealth = 'Error';
   } else if (workerRuntime.running) {
+    runtimeHealth = 'Running';
+  }
+
+  let controlStatus: 'DISABLED' | 'PAUSING' | 'PAUSED' | 'RUNNING' = 'PAUSED';
+  if (workerRuntime.forceDisabled) {
+    controlStatus = workerRuntime.running || workerRuntime.busy ? 'PAUSING' : 'DISABLED';
+  } else if (!workerRuntime.desiredEnabled) {
+    controlStatus = workerRuntime.running || workerRuntime.busy ? 'PAUSING' : 'PAUSED';
+  } else if (workerPaused || workerRuntime.pauseRequested) {
+    controlStatus = workerRuntime.running || workerRuntime.busy ? 'PAUSING' : 'PAUSED';
+  } else {
+    controlStatus = 'RUNNING';
+  }
+
+  let status: 'Running' | 'Paused' | 'Disabled' | 'Stalled' | 'Error' = 'Disabled';
+  if (controlStatus === 'DISABLED') {
+    status = 'Disabled';
+  } else if (controlStatus === 'PAUSING' || controlStatus === 'PAUSED') {
+    status = 'Paused';
+  } else if (runtimeHealth === 'Stalled') {
+    status = 'Stalled';
+  } else if (runtimeHealth === 'Error') {
+    status = 'Error';
+  } else if (runtimeHealth === 'Running') {
     status = 'Running';
+  } else {
+    status = 'Paused';
   }
 
   return {
     status,
+    controlStatus,
+    runtimeHealth,
     paused: workerPaused,
+    desiredEnabled: workerRuntime.desiredEnabled,
+    forceDisabled: workerRuntime.forceDisabled,
+    pauseRequested: workerRuntime.pauseRequested,
     enabled: workerRuntime.enabled,
     running: workerRuntime.running,
     instanceId: workerRuntime.instanceId,
@@ -164,10 +199,33 @@ export function getStorageSyncWorkerState() {
 
 export function pauseStorageSyncWorker() {
   workerPaused = true;
+  workerRuntime = {
+    ...workerRuntime,
+    pauseRequested: true,
+  };
 }
 
 export function resumeStorageSyncWorker() {
   workerPaused = false;
+  workerRuntime = {
+    ...workerRuntime,
+    pauseRequested: false,
+  };
+}
+
+export function reportStorageSyncWorkerControl(input: {
+  desiredEnabled?: boolean;
+  forceDisabled?: boolean;
+  pauseRequested?: boolean;
+  enabled?: boolean;
+}) {
+  workerRuntime = {
+    ...workerRuntime,
+    desiredEnabled: input.desiredEnabled === undefined ? workerRuntime.desiredEnabled : input.desiredEnabled === true,
+    forceDisabled: input.forceDisabled === undefined ? workerRuntime.forceDisabled : input.forceDisabled === true,
+    pauseRequested: input.pauseRequested === undefined ? workerRuntime.pauseRequested : input.pauseRequested === true,
+    enabled: input.enabled === undefined ? workerRuntime.enabled : input.enabled === true,
+  };
 }
 
 export function reportStorageSyncWorkerStarted(input: { enabled: boolean; running: boolean; instanceId: string; pid: number; intervalMs: number }) {
@@ -175,6 +233,7 @@ export function reportStorageSyncWorkerStarted(input: { enabled: boolean; runnin
     ...workerRuntime,
     enabled: input.enabled,
     running: input.running,
+    pauseRequested: workerPaused,
     instanceId: toText(input.instanceId),
     pid: Number.isInteger(Number(input.pid)) ? Number(input.pid) : process.pid,
     intervalMs: Math.max(0, Number(input.intervalMs || 0)),
@@ -468,7 +527,7 @@ export async function markStorageSyncJobFailed(input: {
     const consumesAttempt = shouldConsumeStorageSyncAttempt(input.error);
     const attempt = consumesAttempt ? currentAttempt + 1 : currentAttempt;
     const classification = classifyStorageError(input.error);
-    const shouldRetry = attempt < maxAttempts && !['ACCESS_DENIED', 'OBJECT_NOT_FOUND'].includes(classification);
+    const shouldRetry = attempt < maxAttempts && !['ACCESS_DENIED', 'OBJECT_NOT_FOUND', 'FILE_SIZE_LIMIT_EXCEEDED'].includes(classification);
 
     if (shouldRetry) {
       const delaySeconds = consumesAttempt

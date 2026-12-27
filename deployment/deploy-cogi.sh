@@ -231,7 +231,7 @@ release_migrations=()
 while IFS= read -r migration; do
   [[ -n "$migration" ]] || continue
   release_migrations+=("$migration")
-  [[ "$migration" =~ ^20261219_00[12]_.+\.js$ || "$migration" =~ ^20261225_00[12]_.+\.js$ ]] || fail "Release migration outside approved Vote scope: $migration"
+  [[ "$migration" =~ ^20261219_00[12]_.+\.js$ || "$migration" =~ ^20261225_00[12]_.+\.js$ || "$migration" == "20261227_001_add_storage_resource_groups.js" || "$migration" == "20261227_002_add_sync_worker_toggle_to_storage_resource_groups.js" || "$migration" == "20261227_003_add_max_file_size_bytes_to_tenant_storages.js" ]] || fail "Release migration outside approved scope: $migration"
 done < "$release_migrations_file"
 pending_migrations=()
 while IFS= read -r migration; do

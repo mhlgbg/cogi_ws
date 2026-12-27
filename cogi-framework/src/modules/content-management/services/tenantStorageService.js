@@ -6,6 +6,12 @@ function normalizePositiveId(value) {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : null
 }
 
+const STORAGE_SUMMARY_TTL_MS = 5000
+let storageSummaryCache = {
+  expiresAt: 0,
+  value: null,
+}
+
 function normalizePagination(payload) {
   const pagination = payload?.pagination && typeof payload.pagination === 'object' ? payload.pagination : {}
   const page = Number(pagination.page || 1)
@@ -56,23 +62,51 @@ function normalizeFileAsset(item) {
 }
 
 export function getApiMessage(error, fallback) {
+  const errorCode = String(error?.response?.data?.error?.code || '').trim().toUpperCase()
+  const details = error?.response?.data?.error?.details || null
+
+  if (errorCode === 'STORAGE_FILE_SIZE_LIMIT_EXCEEDED') {
+    const maxFileSizeBytes = Number(details?.maxFileSizeBytes || 0) || 0
+    const maxFileSizeMb = maxFileSizeBytes > 0
+      ? `${(maxFileSizeBytes / 1000000).toFixed(3).replace(/\.?0+$/, '')} MB`
+      : 'giới hạn đã cấu hình'
+    return `Tệp vượt quá kích thước tối đa cho phép (${maxFileSizeMb}).`
+  }
+
+  if (errorCode === 'STORAGE_PENDING_MIN_FREE_BYTES') {
+    return 'Hệ thống tạm thời không đủ dung lượng trống an toàn để nhận tệp mới. Vui lòng liên hệ quản trị viên.'
+  }
+
+  if (errorCode === 'STORAGE_PENDING_QUOTA_EXCEEDED') {
+    return 'Dung lượng vùng lưu tạm đã đạt ngưỡng cho phép. Vui lòng thử lại sau hoặc liên hệ quản trị viên.'
+  }
+
   return error?.response?.data?.error?.message || error?.response?.data?.message || error?.message || fallback
 }
 
 export async function getTenantStorageSummary() {
+  if (storageSummaryCache.value && storageSummaryCache.expiresAt > Date.now()) {
+    return storageSummaryCache.value
+  }
+
   const response = await api.get('/tenant/storage/summary')
   const data = response?.data?.data || {}
-
-  return {
+  const summary = {
     provider: String(data.provider || 'local').trim().toLowerCase() || 'local',
     quotaGB: Number(data.quotaGB || 0) || 0,
     usedBytes: Number(data.usedBytes || 0) || 0,
+    maxFileSizeBytes: Number(data.maxFileSizeBytes || 0) || null,
     usedGB: Number(data.usedGB || 0) || 0,
     percentUsed: Number(data.percentUsed || 0) || 0,
     fileCount: Number(data.fileCount || 0) || 0,
     activeFileCount: Number(data.activeFileCount || 0) || 0,
     deletedFileCount: Number(data.deletedFileCount || 0) || 0,
   }
+  storageSummaryCache = {
+    expiresAt: Date.now() + STORAGE_SUMMARY_TTL_MS,
+    value: summary,
+  }
+  return summary
 }
 
 export async function getTenantStorageFiles(params = {}) {
@@ -88,8 +122,29 @@ export async function getTenantStorageFiles(params = {}) {
 }
 
 export async function uploadTenantStorageFile(payload) {
+  const file = payload?.file
+  const fileSize = Number(file?.size || 0)
+  if (Number.isFinite(fileSize) && fileSize > 0) {
+    try {
+      const summary = await getTenantStorageSummary()
+      const maxFileSizeBytes = Number(summary?.maxFileSizeBytes || 0) || null
+      if (maxFileSizeBytes && fileSize > maxFileSizeBytes) {
+        const maxFileSizeMb = (maxFileSizeBytes / 1000000).toFixed(3).replace(/\.?0+$/, '')
+        throw new Error(`Tệp vượt quá giới hạn ${maxFileSizeMb} MB của cấu hình lưu trữ hiện tại`)
+      }
+    } catch (error) {
+      const code = String(error?.response?.data?.error?.code || error?.code || '').trim().toUpperCase()
+      if (code === 'STORAGE_FILE_SIZE_LIMIT_EXCEEDED') {
+        throw error
+      }
+      if (String(error?.message || '').includes('vượt quá giới hạn')) {
+        throw error
+      }
+    }
+  }
+
   const formData = new FormData()
-  formData.append('file', payload.file)
+  formData.append('file', file)
   formData.append('moduleKey', String(payload.moduleKey || '').trim())
   if (payload.featureKey) formData.append('featureKey', String(payload.featureKey).trim())
   if (Array.isArray(payload.featureKeys)) {
@@ -103,6 +158,7 @@ export async function uploadTenantStorageFile(payload) {
   if (payload.isPublic !== undefined) formData.append('isPublic', payload.isPublic ? 'true' : 'false')
 
   const response = await api.post('/tenant/storage/upload', formData)
+  storageSummaryCache.expiresAt = 0
   return normalizeFileAsset(response?.data?.data)
 }
 

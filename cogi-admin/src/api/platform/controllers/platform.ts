@@ -33,16 +33,23 @@ import {
 import { getPendingStorageSnapshot } from '../../../services/storage-pending';
 import { readStorageMetricsSnapshot } from '../../../services/storage-metrics';
 import { getS3ClientManagerSnapshot } from '../../../services/storage-s3-client-manager';
-import { getStorageRuntimeConfig } from '../../../services/storage-runtime-config';
+import { getStorageRuntimeConfig, getStorageRuntimeConfigSourceSnapshot } from '../../../services/storage-runtime-config';
+import { getStorageBandwidthLimiterSnapshot } from '../../../services/storage-bandwidth-limiter';
+import {
+  applyActiveStorageRuntimeConfig,
+  getStorageResourceGroupAuditLogs,
+  listStorageResourceGroups,
+  setActiveStorageSyncWorkerEnabled,
+  updateStorageResourceGroup,
+} from '../../../services/storage-resource-groups';
 import {
   getStorageSyncQueueStats,
   listStorageSyncJobs,
   retryFailedStorageSyncJob,
   cancelStorageSyncJob,
-  pauseStorageSyncWorker,
-  resumeStorageSyncWorker,
   getStorageSyncWorkerState,
 } from '../../../services/storage-sync-queue';
+import { reconcileStorageSyncWorkerRuntime } from '../../../bootstrap/storage-sync-worker';
 import { createUserTenant } from '../../admin/services/invite-user';
 import { getPageBuilderModuleCatalog } from '../services/page-builder-module-catalog';
 
@@ -401,6 +408,19 @@ function readTenantStoragePayload(body: any, options?: { partial?: boolean }) {
     payload.usedBytes = '0';
   }
 
+  if (Object.prototype.hasOwnProperty.call(body || {}, 'maxFileSizeBytes')) {
+    const rawValue = body?.maxFileSizeBytes;
+    if (rawValue === null || rawValue === undefined || rawValue === '') {
+      payload.maxFileSizeBytes = null;
+    } else {
+      const parsed = toNonNegativeInt(rawValue);
+      if (parsed === null || parsed <= 0) {
+        throw new Error('maxFileSizeBytes must be a positive integer or null');
+      }
+      payload.maxFileSizeBytes = String(parsed);
+    }
+  }
+
   if (Object.prototype.hasOwnProperty.call(body || {}, 'isActive')) {
     const parsed = toBoolean(body?.isActive);
     if (parsed === null) throw new Error('isActive must be a boolean');
@@ -432,6 +452,7 @@ function buildTenantStorageRow(item: any, defaultStorageConfigId: number | null)
     publicBaseUrl: toText(item?.publicBaseUrl) || null,
     quotaGB: toText(item?.quotaGB) || '5',
     usedBytes: toText(item?.usedBytes) || '0',
+    maxFileSizeBytes: toText(item?.maxFileSizeBytes || item?.max_file_size_bytes) || null,
     isActive: item?.isActive !== false,
     isDefault: Boolean(id && defaultStorageConfigId && id === defaultStorageConfigId),
     settings: item?.settings ?? null,
@@ -1173,6 +1194,8 @@ export default {
         getStorageSyncQueueStats(),
       ]);
       const clientManager = getS3ClientManagerSnapshot();
+      const runtimeSource = getStorageRuntimeConfigSourceSnapshot();
+      const bandwidth = getStorageBandwidthLimiterSnapshot();
 
       ctx.body = {
         ok: true,
@@ -1209,16 +1232,30 @@ export default {
               circuitBreakerEnabled: storageConfig.circuitBreakerEnabled,
               httpCacheEnabled: storageConfig.httpCacheEnabled,
               metricsEnabled: storageConfig.metricsEnabled,
+              syncWorkerEnabled: storageConfig.syncWorkerEnabled,
+              syncWorkerForceDisabled: storageConfig.syncWorkerForceDisabled,
               s3MaxConcurrency: storageConfig.s3MaxConcurrency,
               s3BackgroundConcurrency: storageConfig.s3BackgroundConcurrency,
+              s3ForegroundConcurrency: storageConfig.s3ForegroundConcurrency,
               s3RequestsPerSecond: storageConfig.s3RequestsPerSecond,
               s3MaxAttempts: storageConfig.s3MaxAttempts,
+              s3UploadBytesPerSecond: storageConfig.s3UploadBytesPerSecond,
+              s3DownloadBytesPerSecond: storageConfig.s3DownloadBytesPerSecond,
+              s3AggregateBytesPerSecond: storageConfig.s3AggregateBytesPerSecond,
+              s3AdaptiveEnabled: storageConfig.s3AdaptiveEnabled,
+              s3AdaptiveMinUploadBytesPerSecond: storageConfig.s3AdaptiveMinUploadBytesPerSecond,
+              s3AdaptiveMinDownloadBytesPerSecond: storageConfig.s3AdaptiveMinDownloadBytesPerSecond,
+              s3AdaptiveDecreaseFactor: storageConfig.s3AdaptiveDecreaseFactor,
+              s3AdaptiveIncreaseStepBytesPerSecond: storageConfig.s3AdaptiveIncreaseStepBytesPerSecond,
+              circuitBreakerMaxCooldownSeconds: storageConfig.circuitBreakerMaxCooldownSeconds,
             },
             health: scheduler,
             cache,
             pending,
             performance: metrics,
             clientManager,
+            runtimeSource,
+            bandwidth,
             syncQueue,
             syncWorker: getStorageSyncWorkerState(),
           },
@@ -1246,6 +1283,8 @@ export default {
             pending: await getPendingStorageSnapshot(),
             performance: readStorageMetricsSnapshot(),
             clientManager: getS3ClientManagerSnapshot(),
+            runtimeSource: getStorageRuntimeConfigSourceSnapshot(),
+            bandwidth: getStorageBandwidthLimiterSnapshot(),
             syncQueue: await getStorageSyncQueueStats(),
             syncWorker: getStorageSyncWorkerState(),
           },
@@ -2545,6 +2584,7 @@ export default {
         || String(error?.message || '').includes('storageMode must be one of:')
         || error?.message === 'quotaGB must be a non-negative number'
         || error?.message === 'usedBytes must be a non-negative integer'
+        || error?.message === 'maxFileSizeBytes must be a positive integer or null'
         || error?.message === 'settings must be valid JSON'
         || error?.message === 'isActive must be a boolean'
       ) {
@@ -2595,6 +2635,7 @@ export default {
         || String(error?.message || '').includes('storageMode must be one of:')
         || error?.message === 'quotaGB must be a non-negative number'
         || error?.message === 'usedBytes must be a non-negative integer'
+        || error?.message === 'maxFileSizeBytes must be a positive integer or null'
         || error?.message === 'settings must be valid JSON'
         || error?.message === 'isActive must be a boolean'
       ) {
@@ -2796,6 +2837,77 @@ export default {
     }
   },
 
+  async listStorageResourceGroups(ctx: any) {
+    try {
+      ctx.body = {
+        ok: true,
+        data: {
+          groups: await listStorageResourceGroups(),
+          units: {
+            providerBandwidth: 'bytes_per_second',
+            cogiLimitBandwidth: 'bytes_per_second',
+            adaptiveMinimumBandwidth: 'bytes_per_second',
+            adaptiveIncreaseStep: 'bytes_per_second',
+          },
+          runtimeSource: getStorageRuntimeConfigSourceSnapshot(),
+        },
+      };
+    } catch (error: any) {
+      if (String(error?.message || '').includes('table is missing')) {
+        return ctx.badRequest(error.message);
+      }
+      strapi.log.error('[platform.listStorageResourceGroups] unexpected error', error);
+      return ctx.internalServerError('Failed to load storage resource groups');
+    }
+  },
+
+  async updateStorageResourceGroup(ctx: any) {
+    const resourceGroupId = toPositiveInt(ctx.params?.resourceGroupId);
+    if (!resourceGroupId) return ctx.badRequest('Invalid resource group id');
+    try {
+      const updated = await updateStorageResourceGroup({
+        id: Number(resourceGroupId),
+        actorUserId: readPlatformActorId(ctx),
+        payload: ctx.request?.body || {},
+      });
+      await applyActiveStorageRuntimeConfig('RUNTIME');
+      await reconcileStorageSyncWorkerRuntime(strapi);
+      ctx.body = {
+        ok: true,
+        data: {
+          group: updated,
+          runtimeSource: getStorageRuntimeConfigSourceSnapshot(),
+          worker: getStorageSyncWorkerState(),
+        },
+      };
+    } catch (error: any) {
+      const message = String(error?.message || 'Failed to update storage resource group');
+      if (message.includes('not found')) return ctx.notFound(message);
+      if (message.includes('table is missing') || message.includes('must be') || message.includes('Invalid')) return ctx.badRequest(message);
+      strapi.log.error('[platform.updateStorageResourceGroup] unexpected error', error);
+      return ctx.internalServerError('Failed to update storage resource group');
+    }
+  },
+
+  async listStorageResourceGroupAudits(ctx: any) {
+    const resourceGroupId = toPositiveInt(ctx.params?.resourceGroupId);
+    if (!resourceGroupId) return ctx.badRequest('Invalid resource group id');
+    try {
+      const limit = Math.max(1, Math.min(100, toPositiveInt(ctx.request?.query?.limit) || 20));
+      ctx.body = {
+        ok: true,
+        data: {
+          audits: await getStorageResourceGroupAuditLogs(Number(resourceGroupId), limit),
+        },
+      };
+    } catch (error: any) {
+      const message = String(error?.message || 'Failed to load storage resource group audits');
+      if (message.includes('table is missing')) return ctx.badRequest(message);
+      strapi.log.error('[platform.listStorageResourceGroupAudits] unexpected error', error);
+      return ctx.internalServerError('Failed to load storage resource group audits');
+    }
+  },
+
   async retryStorageSyncJob(ctx: any) {
     const jobId = toPositiveInt(ctx.params?.jobId);
     if (!jobId) return ctx.badRequest('Invalid job id');
@@ -2853,18 +2965,27 @@ export default {
     if (!confirmed) return ctx.badRequest('confirm is required');
 
     try {
-      pauseStorageSyncWorker();
+      const actorId = readPlatformActorId(ctx);
+      const group = await setActiveStorageSyncWorkerEnabled({
+        enabled: false,
+        actorUserId: actorId,
+      });
+      await applyActiveStorageRuntimeConfig('RUNTIME');
+      await reconcileStorageSyncWorkerRuntime(strapi);
       strapi.log.info('[platform.pauseStorageSyncWorker] completed', {
-        actorId: readPlatformActorId(ctx),
+        actorId,
       });
       ctx.body = {
         ok: true,
         data: {
-          paused: true,
+          group,
+          runtimeSource: getStorageRuntimeConfigSourceSnapshot(),
           worker: getStorageSyncWorkerState(),
         },
       };
-    } catch (error) {
+    } catch (error: any) {
+      const message = String(error?.message || 'Failed to pause storage sync worker');
+      if (message.includes('table is missing') || message.includes('not found')) return ctx.badRequest(message);
       strapi.log.error('[platform.pauseStorageSyncWorker] unexpected error', error);
       return ctx.internalServerError('Failed to pause storage sync worker');
     }
@@ -2872,18 +2993,27 @@ export default {
 
   async resumeStorageSyncWorker(ctx: any) {
     try {
-      resumeStorageSyncWorker();
+      const actorId = readPlatformActorId(ctx);
+      const group = await setActiveStorageSyncWorkerEnabled({
+        enabled: true,
+        actorUserId: actorId,
+      });
+      await applyActiveStorageRuntimeConfig('RUNTIME');
+      await reconcileStorageSyncWorkerRuntime(strapi);
       strapi.log.info('[platform.resumeStorageSyncWorker] completed', {
-        actorId: readPlatformActorId(ctx),
+        actorId,
       });
       ctx.body = {
         ok: true,
         data: {
-          paused: false,
+          group,
+          runtimeSource: getStorageRuntimeConfigSourceSnapshot(),
           worker: getStorageSyncWorkerState(),
         },
       };
-    } catch (error) {
+    } catch (error: any) {
+      const message = String(error?.message || 'Failed to resume storage sync worker');
+      if (message.includes('table is missing') || message.includes('not found')) return ctx.badRequest(message);
       strapi.log.error('[platform.resumeStorageSyncWorker] unexpected error', error);
       return ctx.internalServerError('Failed to resume storage sync worker');
     }

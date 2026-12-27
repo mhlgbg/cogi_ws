@@ -49,20 +49,37 @@
 ## 7) System Info and Admin Operations
 - Backend APIs:
   - `GET /platform/storage/sync-jobs`
+  - `GET /platform/storage/resource-groups`
+  - `PUT /platform/storage/resource-groups/:resourceGroupId`
+  - `GET /platform/storage/resource-groups/:resourceGroupId/audits`
   - `POST /platform/storage/sync-jobs/:jobId/retry`
   - `POST /platform/storage/sync-jobs/:jobId/cancel`
   - `POST /platform/storage/sync-worker/pause`
   - `POST /platform/storage/sync-worker/resume`
 - Frontend System Info page shows sync/pending/cache status and basic controls.
+- Frontend Storage Operations page (`/platform/storage-operations`) allows platform admins to tune persisted runtime bandwidth/concurrency and inspect runtime adaptive metrics/audit trail.
+- Bandwidth unit convention:
+  - Database/API internal values remain **bytes/second**.
+  - Storage Operations UI displays provider bandwidth in **Mbps** and COGI limits/adaptive values in **KB/s** (with conversion only at UI boundary).
+  - UI shows COGI upload/download limit percentage versus provider bandwidth for quick capacity review.
+- Worker control convention:
+  - `sync_worker_enabled` is persisted in DB and applied to runtime without backend restart.
+  - `STORAGE_SYNC_WORKER_FORCE_DISABLED` can force-disable worker at deployment level regardless of DB value.
+  - Pause/resume APIs update DB + audit, then reconcile worker runtime immediately (no duplicate loop creation; active in-flight transfers are drained safely).
 - Runtime observability includes:
+  - Process-local S3 bandwidth limiter for upload/download with shared aggregate budget by resource group key (`endpoint|region|bucket|credentialRef`).
+  - Write-back PUT uses per-attempt fresh pending read stream and explicit `ContentLength` to keep AWS SDK/S3-compatible streaming headers valid.
+  - S3 client uses `STORAGE_S3_REQUEST_CHECKSUM_CALCULATION` (`WHEN_REQUIRED` default) for checksum middleware compatibility with S3-compatible providers.
   - Circuit breaker transitions (`OPEN -> HALF_OPEN -> CLOSED`) and transition counters.
   - Circuit-delay counters (requests delayed by internal gatekeeping while upstream is unstable).
   - Half-open probe counters (sent/succeeded/failed) to verify recovery attempts are actually reaching S3.
   - Queue age metrics (`oldestPendingAgeSeconds`, `oldestRetryWaitAgeSeconds`) and latest successful sync timestamp.
+  - Worker control status (`DISABLED`, `PAUSING`, `PAUSED`, `RUNNING`) and runtime health snapshot.
 - Scheduler runtime logs are emitted as sanitized structured JSON:
   - `circuit transition`: `previousState`, `nextState`, `reason`, `failureCount`, `cooldownUntil`.
+  - `circuit opened by throttled upstream failure`: first throttled upstream attempt details (`attempt`, `upstreamHttpStatus`, `errorCode`, `upstreamRequestId`, `failureCountBeforeIncrement`) before gatekeeping blocks retries.
   - `request failed`: operation, tenant/job/file context, duration, sanitized error info, upstream status/request-id, circuit state, dispatch flag, attempt.
-  - `request delayed by circuit gatekeeping`: delay reason and next allowed retry timestamp.
+  - `request delayed by circuit gatekeeping`: delay reason and next allowed retry timestamp, plus `prior*` fields pointing to the dispatched upstream attempt that opened the circuit.
 
 ## 8) Backup and Data Protection
 - Pending Storage contains business data not yet durable on S3.
@@ -88,3 +105,15 @@
   - `test:tenant-storage-upload-access`: pass
 - Remaining for release review:
   - full integration/regression scenarios from Phase 7 acceptance checklist.
+
+## 11) Storage Config File-size Limit
+- `tenant_storages.max_file_size_bytes` (nullable) defines per-file max size for that storage config.
+- Unit convention: `1 MB = 1,000,000 bytes` (decimal MB).
+- `null` means no per-storage override limit (global upload limits still apply).
+- Backend enforces limit before durable storage actions:
+  - no `FileAsset` creation,
+  - no sync job enqueue,
+  - no pending/cache write,
+  - no upstream S3 `PUT`.
+- Exceeded requests return HTTP `413` with code `STORAGE_FILE_SIZE_LIMIT_EXCEEDED` and max/file size details.
+- Write-back worker detects legacy pending jobs exceeding current limit and marks them failed without retry loops; pending file is preserved for manual handling.

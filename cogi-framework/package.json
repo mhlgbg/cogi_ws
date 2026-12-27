@@ -9,6 +9,7 @@
     "build:chat-widget": "vite build --config vite.chat-widget.config.js",
     "build:chat-widget:prod": "vite build --config vite.chat-widget.config.js && echo Built chat widget to public/chat-widget.js",
     "lint": "eslint .",
+    "test:storage-operations-worker-control": "node ./scripts/platform-storage-operations-worker-control.test.mjs",
     "test:dhcd-major-dictionary": "node ./scripts/dhcdMajorDictionary.test.mjs",
     "test:page-builder-runtime": "node ./scripts/page-builder-runtime.test.mjs",
     "preview": "vite preview"

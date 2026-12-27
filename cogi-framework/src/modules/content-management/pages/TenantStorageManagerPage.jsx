@@ -196,6 +196,15 @@ export default function TenantStorageManagerPage() {
       return
     }
 
+    const maxFileSizeBytes = Number(summary?.maxFileSizeBytes || 0) || null
+    const selectedFileSize = Number(uploadFile?.size || 0)
+    if (maxFileSizeBytes && selectedFileSize > maxFileSizeBytes) {
+      const maxFileSizeMb = (maxFileSizeBytes / 1000000).toFixed(3).replace(/\.?0+$/, '')
+      setError(`Tệp vượt quá giới hạn ${maxFileSizeMb} MB của cấu hình lưu trữ hiện tại`)
+      setSuccess('')
+      return
+    }
+
     setUploading(true)
     setError('')
     setSuccess('')
@@ -372,6 +381,14 @@ export default function TenantStorageManagerPage() {
                   <div className='border rounded-3 p-3 h-100'>
                     <div className='small text-body-secondary'>File đã xóa</div>
                     <div className='fw-semibold'>{summary?.deletedFileCount || 0}</div>
+                  </div>
+                </CCol>
+                <CCol md={4} xl={2}>
+                  <div className='border rounded-3 p-3 h-100'>
+                    <div className='small text-body-secondary'>Giới hạn mỗi file</div>
+                    <div className='fw-semibold'>
+                      {summary?.maxFileSizeBytes ? `${(Number(summary.maxFileSizeBytes) / 1000000).toFixed(3).replace(/\.?0+$/, '')} MB` : 'Không giới hạn riêng'}
+                    </div>
                   </div>
                 </CCol>
                 <CCol md={8} xl={12}>

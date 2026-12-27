@@ -100,14 +100,22 @@ sudo /opt/cogi/deployment/scripts/rollback-cogi.sh \
 
 ## Approved database migration scope
 
-The approved Vote release scope currently includes these PostgreSQL migrations:
+The approved release scope currently includes these PostgreSQL migrations:
+
+Vote scope:
 
 - `20261219_001_add_vote_foundation_tables.js`
 - `20261219_002_vote_foundation_r1_constraints.js`
 - `20261225_001_vote_v2_reset_and_schema.js`
 - `20261225_002_vote_v2_add_category_display_mode.js`
 
-`20261225_001` is the agreed Vote v2 reset migration used to remove old Vote v1 test data and establish the Vote v2 schema baseline. `20261225_002` is additive and non-destructive (`vote_categories.display_mode`). Rollback still restores the full pre-deploy database backup rather than running migration `down()` methods.
+Storage V2 scope:
+
+- `20261227_001_add_storage_resource_groups.js`
+- `20261227_002_add_sync_worker_toggle_to_storage_resource_groups.js`
+- `20261227_003_add_max_file_size_bytes_to_tenant_storages.js`
+
+`20261225_001` is the agreed Vote v2 reset migration used to remove old Vote v1 test data and establish the Vote v2 schema baseline. `20261225_002` and the Storage V2 migration set above are additive/non-destructive in schema behavior. Rollback still restores the full pre-deploy database backup rather than running migration `down()` methods.
 
 ## Retention
 

@@ -397,6 +397,33 @@ export default {
       },
     },
     {
+      method: 'GET',
+      path: '/platform/storage/resource-groups',
+      handler: 'platform.listStorageResourceGroups',
+      config: {
+        auth: false,
+        middlewares: ['global::is-platform-admin'],
+      },
+    },
+    {
+      method: 'PUT',
+      path: '/platform/storage/resource-groups/:resourceGroupId',
+      handler: 'platform.updateStorageResourceGroup',
+      config: {
+        auth: false,
+        middlewares: ['global::is-platform-admin'],
+      },
+    },
+    {
+      method: 'GET',
+      path: '/platform/storage/resource-groups/:resourceGroupId/audits',
+      handler: 'platform.listStorageResourceGroupAudits',
+      config: {
+        auth: false,
+        middlewares: ['global::is-platform-admin'],
+      },
+    },
+    {
       method: 'POST',
       path: '/platform/storage/sync-jobs/:jobId/retry',
       handler: 'platform.retryStorageSyncJob',

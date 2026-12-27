@@ -2,14 +2,17 @@ import os from 'node:os';
 import { HeadObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
 import { getSharedS3Client } from '../services/storage-s3-client-manager';
 import { runWithStorageScheduler } from '../services/storage-s3-scheduler';
-import { readPendingFileBuffer, deletePendingFile } from '../services/storage-pending';
+import { applyS3UploadBandwidthLimit, buildStorageResourceGroupKey, disposeS3TransferBody, getStorageBandwidthLimiterSnapshot } from '../services/storage-bandwidth-limiter';
+import { createPendingReadStream, openPendingFileReadStream, readPendingFileBuffer, deletePendingFile } from '../services/storage-pending';
 import { writeStorageCache } from '../services/storage-cache';
+import { getStorageRuntimeConfig } from '../services/storage-runtime-config';
 import {
   claimNextStorageSyncJob,
   heartbeatStorageSyncJob,
   markStorageSyncJobFailed,
   markStorageSyncJobSynced,
   reportStorageSyncWorkerError,
+  reportStorageSyncWorkerControl,
   reportStorageSyncWorkerRecovery,
   reportStorageSyncWorkerStarted,
   reportStorageSyncWorkerStopped,
@@ -18,7 +21,7 @@ import {
   resolveStorageSyncRunnerId,
   getStorageSyncWorkerState,
 } from '../services/storage-sync-queue';
-import { readS3ConfigFromStorage, resolveCredentialFromAlias } from '../services/storage-service';
+import { readS3ConfigFromStorage, readStorageConfigMaxFileSizeBytes, resolveCredentialFromAlias } from '../services/storage-service';
 
 const TENANT_STORAGE_UID = 'api::tenant-storage.tenant-storage';
 const FILE_ASSET_UID = 'api::file-asset.file-asset';
@@ -26,6 +29,8 @@ const DEFAULT_INTERVAL_SECONDS = 3;
 const DEFAULT_MAX_CONCURRENCY = 1;
 const DEFAULT_MAX_ATTEMPTS = 3;
 const DEFAULT_JOB_TIMEOUT_MS = 120_000;
+const TIMEOUT_HEADROOM_MS = 30_000;
+const TIMEOUT_MIN_MS = 60_000;
 
 type WorkerState = {
   timer: NodeJS.Timeout | null;
@@ -55,17 +60,33 @@ function toPositiveInt(value: unknown, fallback: number): number {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
-function toBool(value: unknown, fallback: boolean) {
-  const normalized = toText(value).toLowerCase();
-  if (!normalized) return fallback;
-  if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
-  if (['0', 'false', 'no', 'off'].includes(normalized)) return false;
-  return fallback;
+function readUpstreamHttpStatus(value: any): number | null {
+  const status = Number(value?.$metadata?.httpStatusCode || value?.status || value?.statusCode || 0);
+  return Number.isFinite(status) && status > 0 ? status : null;
+}
+
+function readUpstreamRequestId(value: any): string | null {
+  const requestId = toText(value?.$metadata?.requestId || value?.requestId || '');
+  return requestId || null;
+}
+
+function readLimiterAttemptSnapshot(resourceGroupKey: string) {
+  const snapshot = getStorageBandwidthLimiterSnapshot();
+  const group = (snapshot.groups || []).find((item: any) => toText(item?.resourceGroupKey) === resourceGroupKey) || null;
+  return {
+    activeUploadStreams: Number(snapshot.activeUploadStreams || 0),
+    uploadedBytes: Number(group?.uploadedBytes || 0),
+  };
 }
 
 function resolveConfig() {
-  const enabled = toBool(process.env.STORAGE_SYNC_WORKER_ENABLED, true);
+  const runtimeConfig = getStorageRuntimeConfig();
+  const desiredEnabled = runtimeConfig.syncWorkerEnabled !== false;
+  const forceDisabled = runtimeConfig.syncWorkerForceDisabled === true;
+  const enabled = desiredEnabled && !forceDisabled;
   return {
+    desiredEnabled,
+    forceDisabled,
     enabled,
     intervalMs: toPositiveInt(process.env.STORAGE_SYNC_WORKER_INTERVAL_SECONDS, DEFAULT_INTERVAL_SECONDS) * 1000,
     maxConcurrency: Math.max(1, toPositiveInt(process.env.STORAGE_SYNC_WORKER_MAX_CONCURRENCY, DEFAULT_MAX_CONCURRENCY)),
@@ -73,6 +94,21 @@ function resolveConfig() {
     jobTimeoutMs: Math.max(10_000, toPositiveInt(process.env.STORAGE_SYNC_WORKER_JOB_TIMEOUT_MS, DEFAULT_JOB_TIMEOUT_MS)),
     runnerId: resolveStorageSyncRunnerId() || `${os.hostname()}:${process.pid}`,
   };
+}
+
+export function resolveStorageSyncJobTimeoutMs(input: {
+  configuredTimeoutMs: number;
+  fileSizeBytes: number;
+}) {
+  const configuredTimeoutMs = Math.max(10_000, Number(input.configuredTimeoutMs || DEFAULT_JOB_TIMEOUT_MS));
+  const fileSizeBytes = Math.max(0, Number(input.fileSizeBytes || 0));
+  if (fileSizeBytes <= 0) return configuredTimeoutMs;
+
+  const runtimeConfig = getStorageRuntimeConfig();
+  const adaptiveMinUploadBps = Math.max(1, Number(runtimeConfig.s3AdaptiveMinUploadBytesPerSecond || 1));
+  const transferSeconds = Math.ceil(fileSizeBytes / adaptiveMinUploadBps);
+  const adaptiveTimeoutMs = (transferSeconds * 1000) + TIMEOUT_HEADROOM_MS;
+  return Math.max(configuredTimeoutMs, adaptiveTimeoutMs, TIMEOUT_MIN_MS);
 }
 
 async function writeReadCacheAfterSync(input: {
@@ -260,7 +296,22 @@ async function processJob(job: any, runnerId: string, maxAttempts: number, jobTi
       throw Object.assign(new Error('S3 settings are incomplete for write-back sync'), { code: 'S3_SETTINGS_INCOMPLETE', status: 400 });
     }
 
-    const payload = await readPendingFileBuffer(toText(job.pending_relative_path));
+    const pendingRelativePath = toText(job.pending_relative_path);
+    const pendingDescriptor = await createPendingReadStream(pendingRelativePath);
+    const effectiveFileSize = Math.max(Number(job?.file_size || 0), Number(pendingDescriptor?.size || 0));
+    const maxFileSizeBytes = readStorageConfigMaxFileSizeBytes(storageConfig);
+    if (maxFileSizeBytes && effectiveFileSize > maxFileSizeBytes) {
+      throw Object.assign(new Error(`Sync job file size exceeds storage config limit (${maxFileSizeBytes} bytes)`), {
+        code: 'STORAGE_FILE_SIZE_LIMIT_EXCEEDED',
+        status: 413,
+        maxFileSizeBytes,
+        fileSizeBytes: effectiveFileSize,
+      });
+    }
+    const effectiveJobTimeoutMs = resolveStorageSyncJobTimeoutMs({
+      configuredTimeoutMs: jobTimeoutMs,
+      fileSizeBytes: effectiveFileSize,
+    });
     const credentials = resolveCredentialFromAlias(credentialRef);
     const client = getSharedS3Client({
       identity: {
@@ -275,18 +326,24 @@ async function processJob(job: any, runnerId: string, maxAttempts: number, jobTi
     const tenantCode = toText(fileAsset?.tenant?.code || fileAsset?.tenant || '');
     const sourceModule = toText(fileAsset?.moduleKey) || 'storage-write-back';
     const objectKey = toText(job.object_key);
+    const resourceGroupKey = buildStorageResourceGroupKey({
+      endpoint,
+      region,
+      bucket,
+      credentialRef,
+    });
 
     const remoteCheck = await checkRemoteObjectBeforeUpload({
       client,
       bucket,
       objectKey,
-      fileSize: Number(job.file_size || payload.length || 0),
+      fileSize: Number(job.file_size || pendingDescriptor.size || 0),
       checksum: toText(job.checksum || fileAsset?.checksum || ''),
       tenantCode,
       syncJobId: Number(job.id || 0) || null,
       fileAssetId: fileAsset?.id,
       sourceModule,
-      timeoutMs: jobTimeoutMs,
+      timeoutMs: effectiveJobTimeoutMs,
     });
 
     if (remoteCheck.safeToReuse) {
@@ -301,15 +358,15 @@ async function processJob(job: any, runnerId: string, maxAttempts: number, jobTi
         storageConfig,
         bucket,
         objectKey,
-        payload,
+        payload: await readPendingFileBuffer(pendingRelativePath),
         objectVersion: remoteCheck.objectVersion,
       });
-      await deletePendingFile(toText(job.pending_relative_path));
+      await deletePendingFile(pendingRelativePath);
       return;
     }
 
     const response = await sendWithTimeout<any>({
-      timeoutMs: jobTimeoutMs,
+      timeoutMs: effectiveJobTimeoutMs,
       run: (abortSignal) => runWithStorageScheduler({
         operation: 'PUT',
         queue: 'background',
@@ -318,16 +375,84 @@ async function processJob(job: any, runnerId: string, maxAttempts: number, jobTi
         fileAssetId: fileAsset?.id,
         sourceModule,
         signal: abortSignal,
-        run: () => client.send(new PutObjectCommand({
-          Bucket: bucket,
-          Key: objectKey,
-          Body: payload,
-          ContentType: toText(fileAsset?.mimeType) || 'application/octet-stream',
-          Metadata: {
-            'cogi-checksum': toText(job.checksum || fileAsset?.checksum || ''),
-            'cogi-file-size': String(Number(job.file_size || payload.length || 0)),
-          },
-        }), { abortSignal }),
+        run: async () => {
+          const pendingFile = await openPendingFileReadStream(pendingRelativePath);
+          const attemptStartedAt = Date.now();
+          const beforeLimiter = readLimiterAttemptSnapshot(resourceGroupKey);
+          const metadataKeys = ['cogi-checksum', 'cogi-file-size'];
+          strapi.log.info('[storage.writeback.put-attempt] start', {
+            schedulerAttemptStartedAt: new Date(attemptStartedAt).toISOString(),
+            syncJobId: Number(job?.id || 0) || null,
+            fileAssetId: Number(fileAsset?.id || 0) || null,
+            jobStorageConfigId: Number(job?.storage_config_id || 0) || null,
+            effectiveStorageConfigId: Number(storageConfig?.id || 0) || null,
+            endpoint,
+            region,
+            bucket,
+            credentialRef,
+            objectKey,
+            bodyKind: 'file-read-stream+bandwidth-limiter',
+            contentLength: Number(pendingFile.size || 0),
+            contentType: toText(fileAsset?.mimeType) || 'application/octet-stream',
+            metadataKeys,
+            activeUploadStreamsBefore: beforeLimiter.activeUploadStreams,
+            uploadedBytesBefore: beforeLimiter.uploadedBytes,
+          });
+          const limitedBody = applyS3UploadBandwidthLimit({
+            body: pendingFile.stream,
+            resourceGroupKey,
+            signal: abortSignal,
+          });
+          try {
+            const response = await client.send(new PutObjectCommand({
+              Bucket: bucket,
+              Key: objectKey,
+              Body: limitedBody,
+              ContentLength: Number(pendingFile.size || 0),
+              ContentType: toText(fileAsset?.mimeType) || 'application/octet-stream',
+              Metadata: {
+                'cogi-checksum': toText(job.checksum || fileAsset?.checksum || ''),
+                'cogi-file-size': String(Number(job.file_size || pendingFile.size || 0)),
+              },
+            }), { abortSignal });
+            const afterLimiter = readLimiterAttemptSnapshot(resourceGroupKey);
+            strapi.log.info('[storage.writeback.put-attempt] success', {
+              syncJobId: Number(job?.id || 0) || null,
+              fileAssetId: Number(fileAsset?.id || 0) || null,
+              jobStorageConfigId: Number(job?.storage_config_id || 0) || null,
+              effectiveStorageConfigId: Number(storageConfig?.id || 0) || null,
+              objectKey,
+              httpStatus: readUpstreamHttpStatus(response),
+              upstreamErrorCode: null,
+              upstreamRequestId: readUpstreamRequestId(response),
+              durationMs: Math.max(0, Date.now() - attemptStartedAt),
+              bytesConsumedAttempt: Math.max(0, afterLimiter.uploadedBytes - beforeLimiter.uploadedBytes),
+              activeUploadStreamsBefore: beforeLimiter.activeUploadStreams,
+              activeUploadStreamsAfter: afterLimiter.activeUploadStreams,
+            });
+            return response;
+          } catch (error: any) {
+            const afterLimiter = readLimiterAttemptSnapshot(resourceGroupKey);
+            strapi.log.warn('[storage.writeback.put-attempt] failed', {
+              syncJobId: Number(job?.id || 0) || null,
+              fileAssetId: Number(fileAsset?.id || 0) || null,
+              jobStorageConfigId: Number(job?.storage_config_id || 0) || null,
+              effectiveStorageConfigId: Number(storageConfig?.id || 0) || null,
+              objectKey,
+              httpStatus: readUpstreamHttpStatus(error),
+              upstreamErrorCode: toText(error?.Code || error?.code || error?.name || '') || null,
+              upstreamRequestId: readUpstreamRequestId(error),
+              durationMs: Math.max(0, Date.now() - attemptStartedAt),
+              bytesConsumedAttempt: Math.max(0, afterLimiter.uploadedBytes - beforeLimiter.uploadedBytes),
+              activeUploadStreamsBefore: beforeLimiter.activeUploadStreams,
+              activeUploadStreamsAfter: afterLimiter.activeUploadStreams,
+            });
+            throw error;
+          } finally {
+            disposeS3TransferBody(limitedBody);
+            disposeS3TransferBody(pendingFile.stream);
+          }
+        },
       }),
     });
 
@@ -342,10 +467,10 @@ async function processJob(job: any, runnerId: string, maxAttempts: number, jobTi
       storageConfig,
       bucket,
       objectKey,
-      payload,
+      payload: await readPendingFileBuffer(pendingRelativePath),
       objectVersion: toText((response as any)?.ETag || '') || null,
     });
-    await deletePendingFile(toText(job.pending_relative_path));
+    await deletePendingFile(pendingRelativePath);
   } catch (error) {
     try {
       await markStorageSyncJobFailed({
@@ -363,7 +488,22 @@ async function processJob(job: any, runnerId: string, maxAttempts: number, jobTi
   }
 }
 
-async function tickWorker(config: ReturnType<typeof resolveConfig>) {
+function finalizeStoppedIfIdle() {
+  if (!state.stopping) return;
+  if (state.inTick) return;
+  if (state.active.size > 0) return;
+  state.running = false;
+  reportStorageSyncWorkerStopped();
+}
+
+async function tickWorker() {
+  const config = resolveConfig();
+  if (!config.enabled) {
+    state.stopping = true;
+    clearTimer();
+    finalizeStoppedIfIdle();
+    return;
+  }
   if (state.stopping || state.inTick) return;
   if (getStorageSyncWorkerState().paused) return;
   state.inTick = true;
@@ -385,7 +525,10 @@ async function tickWorker(config: ReturnType<typeof resolveConfig>) {
           reportStorageSyncWorkerError(error);
           strapi.log.error('[storage-sync-worker] process job failed', error);
         })
-        .finally(() => state.active.delete(Number(job.id)));
+        .finally(() => {
+          state.active.delete(Number(job.id));
+          finalizeStoppedIfIdle();
+        });
       state.active.set(Number(job.id), promise);
     }
     reportStorageSyncWorkerTick({
@@ -403,6 +546,7 @@ async function tickWorker(config: ReturnType<typeof resolveConfig>) {
     });
   } finally {
     state.inTick = false;
+    finalizeStoppedIfIdle();
   }
 }
 
@@ -415,6 +559,12 @@ function clearTimer() {
 
 export async function startStorageSyncWorker(strapiRef: any) {
   const config = resolveConfig();
+  reportStorageSyncWorkerControl({
+    desiredEnabled: config.desiredEnabled,
+    forceDisabled: config.forceDisabled,
+    enabled: config.enabled,
+    pauseRequested: !config.enabled,
+  });
   reportStorageSyncWorkerStarted({
     enabled: config.enabled,
     running: false,
@@ -439,9 +589,9 @@ export async function startStorageSyncWorker(strapiRef: any) {
   });
   strapiRef.log.info(`[storage-sync-worker] started interval=${config.intervalMs}ms concurrency=${config.maxConcurrency} runnerId=${config.runnerId}`);
   state.timer = setInterval(() => {
-    void tickWorker(config);
+    void tickWorker();
   }, config.intervalMs);
-  await tickWorker(config);
+  await tickWorker();
 }
 
 export async function stopStorageSyncWorker(strapiRef: any) {
@@ -452,5 +602,55 @@ export async function stopStorageSyncWorker(strapiRef: any) {
   state.running = false;
   reportStorageSyncWorkerStopped();
   strapiRef.log.info('[storage-sync-worker] stopped');
+}
+
+export async function reconcileStorageSyncWorkerRuntime(strapiRef?: any) {
+  const logger = strapiRef;
+  const config = resolveConfig();
+  reportStorageSyncWorkerControl({
+    desiredEnabled: config.desiredEnabled,
+    forceDisabled: config.forceDisabled,
+    enabled: config.enabled,
+    pauseRequested: !config.enabled,
+  });
+
+  if (!config.enabled) {
+    state.stopping = true;
+    clearTimer();
+    finalizeStoppedIfIdle();
+    if (!state.running) {
+      logger?.log?.info?.('[storage-sync-worker] control state disabled');
+    } else {
+      logger?.log?.info?.('[storage-sync-worker] pausing worker (draining active jobs)');
+    }
+    return;
+  }
+
+  state.stopping = false;
+  if (state.running) {
+    if (!state.timer) {
+      clearTimer();
+      state.timer = setInterval(() => {
+        void tickWorker();
+      }, config.intervalMs);
+    }
+    return;
+  }
+
+  state.runnerId = config.runnerId;
+  state.running = true;
+  reportStorageSyncWorkerStarted({
+    enabled: true,
+    running: true,
+    instanceId: config.runnerId,
+    pid: process.pid,
+    intervalMs: config.intervalMs,
+  });
+  logger?.log?.info?.(`[storage-sync-worker] resumed interval=${config.intervalMs}ms concurrency=${config.maxConcurrency} runnerId=${config.runnerId}`);
+  clearTimer();
+  state.timer = setInterval(() => {
+    void tickWorker();
+  }, config.intervalMs);
+  await tickWorker();
 }
 

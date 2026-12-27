@@ -1,10 +1,12 @@
 import fs from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
 type PendingAdmission = {
   accepted: boolean;
   reason?: string;
+  details?: Record<string, unknown> | null;
 };
 
 const pendingReservations = new Map<string, number>();
@@ -31,7 +33,7 @@ function resolvePendingConfig() {
   return {
     maxBytes: Math.max(1024 ** 2, toInt(process.env.STORAGE_PENDING_MAX_BYTES, 20 * 1024 ** 3)),
     warningBytes: Math.max(1024 ** 2, toInt(process.env.STORAGE_PENDING_WARNING_BYTES, 15 * 1024 ** 3)),
-    minFreeBytes: Math.max(1024 ** 2, toInt(process.env.STORAGE_PENDING_MIN_FREE_BYTES, 30 * 1024 ** 3)),
+    minFreeBytes: Math.max(1024 ** 2, toInt(process.env.STORAGE_PENDING_MIN_FREE_BYTES, 5 * 1024 ** 3)),
   };
 }
 
@@ -106,18 +108,36 @@ async function scanPendingUsage() {
 async function reservePendingSpace(key: string, bytes: number) {
   const usage = await scanPendingUsage();
   const config = resolvePendingConfig();
+  let measuredFreeBytes: number | null = null;
   try {
     const stats = await (fs as any).statfs(usage.root as any);
     const freeBytes = Number((stats as any)?.bavail || 0) * Number((stats as any)?.bsize || 0);
+    measuredFreeBytes = Number.isFinite(freeBytes) && freeBytes >= 0 ? freeBytes : null;
     if (Number.isFinite(freeBytes) && freeBytes > 0 && freeBytes < config.minFreeBytes) {
-      return { accepted: false, reason: 'STORAGE_PENDING_MIN_FREE_BYTES' } as PendingAdmission;
+      return {
+        accepted: false,
+        reason: 'STORAGE_PENDING_MIN_FREE_BYTES',
+        details: {
+          freeBytes,
+          minFreeBytes: config.minFreeBytes,
+        },
+      } as PendingAdmission;
     }
   } catch {
     // skip free-space rejection if platform does not expose statfs
   }
   const reserved = Array.from(pendingReservations.values()).reduce((sum, value) => sum + value, 0);
   if (usage.totalBytes + reserved + bytes > config.maxBytes) {
-    return { accepted: false, reason: 'STORAGE_PENDING_QUOTA_EXCEEDED' } as PendingAdmission;
+    return {
+      accepted: false,
+      reason: 'STORAGE_PENDING_QUOTA_EXCEEDED',
+      details: {
+        maxBytes: config.maxBytes,
+        usageBytes: usage.totalBytes + reserved,
+        requestedBytes: bytes,
+        freeBytes: measuredFreeBytes,
+      },
+    } as PendingAdmission;
   }
   pendingReservations.set(key, bytes);
   return { accepted: true } as PendingAdmission;
@@ -140,9 +160,16 @@ export async function writePendingFile(input: {
   const reservationKey = `${Date.now()}-${Math.random()}`;
   const admission = await reservePendingSpace(reservationKey, input.buffer.length);
   if (!admission.accepted) {
-    throw Object.assign(new Error('Pending storage capacity exceeded'), {
-      code: admission.reason || 'STORAGE_PENDING_ADMISSION_REJECTED',
+    const reason = admission.reason || 'STORAGE_PENDING_ADMISSION_REJECTED';
+    const defaultMessage = reason === 'STORAGE_PENDING_MIN_FREE_BYTES'
+      ? 'Pending storage free space is below the minimum safety threshold'
+      : reason === 'STORAGE_PENDING_QUOTA_EXCEEDED'
+        ? 'Pending storage quota exceeded'
+        : 'Pending storage capacity exceeded';
+    throw Object.assign(new Error(defaultMessage), {
+      code: reason,
       status: 507,
+      details: (admission as any).details || null,
     });
   }
 
@@ -203,6 +230,14 @@ export async function createPendingReadStream(pendingRelativePath: string) {
     absolutePath,
     size: Number(stats.size || 0),
     lastModified: new Date(stats.mtime),
+  };
+}
+
+export async function openPendingFileReadStream(pendingRelativePath: string) {
+  const pending = await createPendingReadStream(pendingRelativePath);
+  return {
+    ...pending,
+    stream: createReadStream(pending.absolutePath),
   };
 }
 

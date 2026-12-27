@@ -229,6 +229,7 @@ function normalizeStorageConfigResponse(storageConfig: any, defaultStorageConfig
     publicBaseUrl: toText(storageConfig?.publicBaseUrl) || null,
     quotaGB: toText(storageConfig?.quotaGB) || '5',
     usedBytes: toText(storageConfig?.usedBytes) || '0',
+    maxFileSizeBytes: toText(storageConfig?.maxFileSizeBytes || storageConfig?.max_file_size_bytes) || null,
     isDefault: Boolean(id && defaultStorageConfigId && id === defaultStorageConfigId),
     isActive: storageConfig?.isActive !== false,
     settings: storageConfig?.settings ?? null,
@@ -404,6 +405,20 @@ function readStorageConfigPayload(ctx: any, { partial = false }: { partial?: boo
     payload.usedBytes = '0';
   }
 
+  if (Object.prototype.hasOwnProperty.call(data, 'maxFileSizeBytes')) {
+    const rawValue = data.maxFileSizeBytes;
+    if (rawValue === null || rawValue === undefined || rawValue === '') {
+      payload.maxFileSizeBytes = null;
+    } else {
+      const parsed = toNonNegativeInt(rawValue);
+      if (parsed === null || parsed <= 0) {
+        throw new Error('maxFileSizeBytes must be a positive integer or null');
+      }
+
+      payload.maxFileSizeBytes = String(parsed);
+    }
+  }
+
   if (Object.prototype.hasOwnProperty.call(data, 'isActive')) {
     const parsed = toBoolean(data.isActive);
     if (parsed === null) throw new Error('isActive must be a boolean');
@@ -565,6 +580,7 @@ function shouldReturnBadRequest(errorMessage: string) {
     'provider must be one of:',
     'quotaGB must be a non-negative number',
     'usedBytes must be a non-negative integer',
+    'maxFileSizeBytes must be a positive integer or null',
     'settings must be valid JSON',
     'isActive must be a boolean',
   ].some((fragment) => errorMessage.includes(fragment));

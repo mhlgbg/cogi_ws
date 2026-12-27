@@ -1,5 +1,6 @@
 import api from '../../../api/axios'
 import { buildProtectedFileUrl, resolveMediaUrl } from '../../../utils/mediaUrl'
+import { uploadTenantStorageFile } from '../../content-management/services/tenantStorageService'
 
 function unwrapData(payload) {
   if (payload && typeof payload === 'object' && 'data' in payload) return payload.data
@@ -290,22 +291,20 @@ export async function uploadCommunityPostImages(files, options = {}) {
 
   const moduleKey = String(options.moduleKey || options.category || 'community').trim() || 'community'
   const featureKey = String(options.featureKey || 'community-post.manage').trim() || 'community-post.manage'
-  const formData = new FormData()
-  rows.forEach((file) => formData.append('file', file))
-  formData.append('moduleKey', moduleKey)
-  formData.append('featureKey', featureKey)
-  formData.append('entityType', String(options.entityType || 'community-post').trim() || 'community-post')
-  formData.append('isPublic', String(options.isPublic !== undefined ? options.isPublic : true))
-  if (options.entityId) formData.append('entityId', String(options.entityId))
-
-  const response = await api.post('/tenant/storage/upload', formData)
-  const rawPayload = response?.data?.data ?? response?.data ?? []
-
-  const uploadedRows = Array.isArray(rawPayload)
-    ? rawPayload
-    : rawPayload && typeof rawPayload === 'object'
-      ? [rawPayload]
-      : []
+  const uploadedRows = []
+  for (const file of rows) {
+    const uploaded = await uploadTenantStorageFile({
+      file,
+      moduleKey,
+      featureKey,
+      entityType: String(options.entityType || 'community-post').trim() || 'community-post',
+      entityId: options.entityId ? String(options.entityId) : '',
+      isPublic: options.isPublic !== undefined ? options.isPublic : true,
+    })
+    if (uploaded) {
+      uploadedRows.push(uploaded)
+    }
+  }
 
   return uploadedRows.map(normalizeMedia).filter(Boolean)
 }

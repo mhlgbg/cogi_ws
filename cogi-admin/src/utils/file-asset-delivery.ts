@@ -10,6 +10,7 @@ import { getStorageRuntimeConfig } from '../services/storage-runtime-config';
 import { readStorageCache, writeStorageCache } from '../services/storage-cache';
 import { sanitizeStorageLogValue } from '../services/storage-log-sanitizer';
 import { createPendingReadStream } from '../services/storage-pending';
+import { applyS3DownloadBandwidthLimit, buildStorageResourceGroupKey } from '../services/storage-bandwidth-limiter';
 
 function toText(value: unknown): string {
   if (value === null || value === undefined) return '';
@@ -278,6 +279,12 @@ export async function sendStoredFileResponse(ctx: any, fileMeta: any, options: {
     }
 
     const { client } = getS3ClientFromMetadata(resolvedFileMeta, { bucket, credentialRef: metadata.credentialRef });
+    const resourceGroupKey = buildStorageResourceGroupKey({
+      endpoint: metadata.endpoint || storageS3Settings.endpoint,
+      region: metadata.region || storageS3Settings.region,
+      bucket,
+      credentialRef: metadata.credentialRef || storageS3Settings.credentialRef,
+    });
     const objectVersion = toText(metadata.versionId || metadata.etag || resolvedFileMeta?.checksum || resolvedFileMeta?.updatedAt || '');
     const tenantIdentity = toText(resolvedFileMeta?.tenant?.code || resolvedFileMeta?.tenant?.id || resolvedFileMeta?.tenant || 'tenant');
     const providerIdentity = toText(resolvedFileMeta?.storageConfig?.id || resolvedFileMeta?.storageConfig || 's3');
@@ -338,7 +345,11 @@ export async function sendStoredFileResponse(ctx: any, fileMeta: any, options: {
     }
     const disposition = options.downloadFileName ? 'attachment' : 'inline';
     ctx.set('Content-Disposition', `${disposition}; filename="${toText(options.downloadFileName || resolvedFileMeta?.fileName || resolvedFileMeta?.originalName || options.fallbackFileName || resolvedFileMeta?.id || 'file').replace(/"/g, '')}"`);
-    const nodeStream = toNodeStream(response.Body as any);
+    const upstreamNodeStream = toNodeStream(response.Body as any);
+    const nodeStream = applyS3DownloadBandwidthLimit({
+      bodyStream: upstreamNodeStream,
+      resourceGroupKey,
+    }) || upstreamNodeStream;
     const pass = new PassThrough();
     const chunks: Buffer[] = [];
     let total = 0;

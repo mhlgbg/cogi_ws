@@ -62,6 +62,9 @@
       "type": "biginteger",
       "default": "0"
     },
+    "maxFileSizeBytes": {
+      "type": "biginteger"
+    },
     "isDefault": {
       "type": "boolean",
       "default": true

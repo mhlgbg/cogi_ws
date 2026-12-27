@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { CAlert, CBadge, CButton, CCard, CCardBody, CCardHeader, CSpinner, CTable, CTableBody, CTableDataCell, CTableHead, CTableHeaderCell, CTableRow } from '@coreui/react'
 import {
   cancelStorageSyncJob,
@@ -119,6 +120,9 @@ export default function PlatformSystemInfoPage() {
 
               <hr />
               <h6 className='mb-3'>Storage Sync</h6>
+              <div className='mb-2'>
+                <Link to='/platform/storage-operations'>Mở Storage Operations →</Link>
+              </div>
               <CTable responsive bordered>
                 <CTableBody>
                   <CTableRow><CTableDataCell><strong>Worker status</strong></CTableDataCell><CTableDataCell>{text(syncWorker?.status, 'Disabled')}</CTableDataCell></CTableRow>

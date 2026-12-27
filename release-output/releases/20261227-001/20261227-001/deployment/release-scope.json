@@ -1,0 +1,40 @@
+{
+  "releaseComponents": [
+    "website-public",
+    "page-builder",
+    "cogi-vote-v2",
+    "storage-v2",
+    "content-resource-public",
+    "dhcd-major-dictionary",
+    "deployment-automation"
+  ],
+  "allowedPaths": [
+    ".gitattributes",
+    ".github/copilot-instructions.md",
+    "deployment/",
+    "cogi-admin/Dockerfile",
+    "cogi-admin/docker/",
+    "cogi-admin/docker-compose.backend.yml",
+    "cogi-admin/database/migrations/",
+    "cogi-admin/scripts/",
+    "cogi-admin/src/",
+    "cogi-admin/types/",
+    "cogi-admin/package.json",
+    "cogi-admin/package-lock.json",
+    "cogi-framework/Dockerfile",
+    "cogi-framework/.dockerignore",
+    "cogi-framework/src/",
+    "cogi-framework/scripts/",
+    "cogi-framework/package.json",
+    "cogi-framework/package-lock.json",
+    "cogi-nginx/",
+    "docs/modules/vote/",
+    "docs/modules/page_builder/",
+    "docs/modules/content/",
+    "docs/modules/storage/"
+  ],
+  "featureSeedCommands": [
+    "npm run seed:modules -- content vote",
+    "npm run seed:dhcd-major-dictionary"
+  ]
+}

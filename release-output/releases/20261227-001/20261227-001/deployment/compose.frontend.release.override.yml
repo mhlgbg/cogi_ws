@@ -1,0 +1,3 @@
+services:
+  cogi-frontend:
+    image: ${COGI_FRONTEND_IMAGE}

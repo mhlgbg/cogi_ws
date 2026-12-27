@@ -157,6 +157,16 @@ function formatStorageSettingsPreview(value) {
   return `${text.slice(0, 97)}...`
 }
 
+const DECIMAL_MB_BYTES = 1000000
+
+function bytesToMbText(value) {
+  const parsed = Number(value || 0)
+  if (!Number.isFinite(parsed) || parsed <= 0) return ''
+  const mb = parsed / DECIMAL_MB_BYTES
+  if (Number.isInteger(mb)) return String(mb)
+  return String(Number(mb.toFixed(3)))
+}
+
 function createTenantStorageFormState(storageConfig) {
   const provider = String(storageConfig?.provider || 'local').trim().toLowerCase() || 'local'
   const fallbackMode = provider === 'local' ? 'LOCAL' : 'S3_SYNC'
@@ -168,6 +178,7 @@ function createTenantStorageFormState(storageConfig) {
     publicBaseUrl: String(storageConfig?.publicBaseUrl || ''),
     quotaGB: String(storageConfig?.quotaGB ?? '5'),
     usedBytes: String(storageConfig?.usedBytes ?? '0'),
+    maxFileSizeMb: bytesToMbText(storageConfig?.maxFileSizeBytes),
     isActive: storageConfig?.isActive !== false,
     settingsText: formatJsonEditor(storageConfig?.settings),
     notes: String(storageConfig?.notes || ''),
@@ -189,6 +200,11 @@ function validateTenantStorageForm(form) {
   const usedBytes = String(form?.usedBytes || '').trim()
   if (!/^\d+$/.test(usedBytes || '0')) {
     return 'Used bytes phai la so nguyen khong am'
+  }
+
+  const maxFileSizeMb = String(form?.maxFileSizeMb || '').trim()
+  if (maxFileSizeMb && (!Number.isFinite(Number(maxFileSizeMb)) || Number(maxFileSizeMb) <= 0)) {
+    return 'Kich thuoc toi da moi file (MB) phai la so duong hoac de trong'
   }
 
   const settingsText = String(form?.settingsText || '').trim()
@@ -653,6 +669,11 @@ export default function TenantManager() {
         publicBaseUrl: String(storageForm.publicBaseUrl || '').trim() || null,
         quotaGB: String(storageForm.quotaGB || '').trim() || null,
         usedBytes: String(storageForm.usedBytes || '0').trim() || '0',
+        maxFileSizeBytes: (() => {
+          const value = String(storageForm.maxFileSizeMb || '').trim()
+          if (!value) return null
+          return String(Math.floor(Number(value) * DECIMAL_MB_BYTES))
+        })(),
         isActive: Boolean(storageForm.isActive),
         settings: parsedSettings,
         notes: String(storageForm.notes || '').trim() || null,
@@ -1148,7 +1169,6 @@ export default function TenantManager() {
                   ))}
                 </CFormSelect>
               </CCol>
-
               <CCol md={2}>
                 <div className='d-flex flex-column gap-2'>
                   <CButton
@@ -1457,6 +1477,7 @@ export default function TenantManager() {
                     <CTableHeaderCell>Public URL</CTableHeaderCell>
                     <CTableHeaderCell style={{ width: 100 }}>Quota</CTableHeaderCell>
                     <CTableHeaderCell style={{ width: 120 }}>Used bytes</CTableHeaderCell>
+                    <CTableHeaderCell>Max file (MB)</CTableHeaderCell>
                     <CTableHeaderCell>Settings</CTableHeaderCell>
                     <CTableHeaderCell style={{ width: 140 }}>Trang thai</CTableHeaderCell>
                     <CTableHeaderCell style={{ width: 120 }}>Thao tac</CTableHeaderCell>
@@ -1465,7 +1486,7 @@ export default function TenantManager() {
                 <CTableBody>
                   {storageConfigs.length === 0 ? (
                     <CTableRow>
-                      <CTableDataCell colSpan={10} className='text-center text-medium-emphasis'>
+                      <CTableDataCell colSpan={11} className='text-center text-medium-emphasis'>
                         Chua co storage config nao.
                       </CTableDataCell>
                     </CTableRow>
@@ -1483,6 +1504,7 @@ export default function TenantManager() {
                       <CTableDataCell>{item.publicBaseUrl || '-'}</CTableDataCell>
                       <CTableDataCell>{item.quotaGB || '0'}</CTableDataCell>
                       <CTableDataCell>{item.usedBytes || '0'}</CTableDataCell>
+                      <CTableDataCell>{bytesToMbText(item.maxFileSizeBytes) || '-'}</CTableDataCell>
                       <CTableDataCell className='small text-medium-emphasis'>{formatStorageSettingsPreview(item.settings)}</CTableDataCell>
                       <CTableDataCell>
                         <div className='d-flex flex-column gap-1'>
@@ -1629,6 +1651,19 @@ export default function TenantManager() {
                         value={storageForm.usedBytes}
                         onChange={(event) => setStorageForm((prev) => ({ ...prev, usedBytes: event.target.value }))}
                         disabled={Boolean(storageActionKey)}
+                      />
+                    </CCol>
+                    <CCol md={4}>
+                      <CFormLabel htmlFor='storage-form-max-file-size-mb'>Kich thuoc toi da moi file (MB)</CFormLabel>
+                      <CFormInput
+                        id='storage-form-max-file-size-mb'
+                        type='number'
+                        min='0'
+                        step='0.001'
+                        value={storageForm.maxFileSizeMb}
+                        onChange={(event) => setStorageForm((prev) => ({ ...prev, maxFileSizeMb: event.target.value }))}
+                        disabled={Boolean(storageActionKey)}
+                        placeholder='De trong de khong gioi han rieng'
                       />
                     </CCol>
                     <CCol md={4} className='d-flex align-items-end'>

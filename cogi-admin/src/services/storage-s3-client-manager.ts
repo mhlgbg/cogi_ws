@@ -35,11 +35,13 @@ function hashInput(value: string): string {
 }
 
 function buildCacheKey(identity: ClientIdentityInput, credentials: Credentials): string {
+  const runtimeConfig = getStorageRuntimeConfig();
   const raw = JSON.stringify({
     endpoint: identity.endpoint,
     region: identity.region,
     forcePathStyle: identity.forcePathStyle,
     credentialRef: identity.credentialRef,
+    requestChecksumCalculation: runtimeConfig.s3RequestChecksumCalculation,
     accessKeyHash: hashInput(credentials.accessKeyId),
     secretKeyHash: hashInput(credentials.secretAccessKey),
   });
@@ -96,6 +98,7 @@ export function getSharedS3Client(input: {
     credentials,
     requestHandler: createRequestHandler(),
     maxAttempts: 1,
+    requestChecksumCalculation: getStorageRuntimeConfig().s3RequestChecksumCalculation,
   });
 
   clientCache.set(cacheKey, {

@@ -12,6 +12,7 @@ import { ensureExamDistributionDatabaseIndexes } from './bootstrap/ensure-exam-d
 import { ensureFeePaymentIntegrityIndexes } from './bootstrap/ensure-fee-payment-integrity-indexes';
 import { validateStorageRuntimeConfig } from './services/storage-runtime-config';
 import { startStorageSyncWorker, stopStorageSyncWorker } from './bootstrap/storage-sync-worker';
+import { applyActiveStorageRuntimeConfig, buildStorageRuntimeConfigSummary } from './services/storage-resource-groups';
 
 const WINDOWS_TEMP_UNLINK_EPERM =
   process.platform === 'win32'
@@ -71,6 +72,15 @@ export default {
    */
   async bootstrap({ strapi } /* : { strapi: Core.Strapi } */) {
     validateStorageRuntimeConfig();
+    try {
+      await applyActiveStorageRuntimeConfig('DB');
+      const summary = await buildStorageRuntimeConfigSummary();
+      strapi.log.info('[storage.runtime] effective configuration loaded', summary);
+    } catch (error: any) {
+      strapi.log.warn('[storage.runtime] using ENV/default config because DB runtime config load failed', {
+        message: String(error?.message || error || 'Unknown error'),
+      });
+    }
 
     const frontendUrlRaw = process.env.FRONTEND_URL?.trim();
     const frontendUrl = frontendUrlRaw?.replace(/\/+$/, '');

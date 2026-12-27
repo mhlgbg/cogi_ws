@@ -12,12 +12,15 @@ export type StorageErrorCategory =
   | 'PROVIDER_UNAVAILABLE'
   | 'ACCESS_DENIED'
   | 'OBJECT_NOT_FOUND'
+  | 'FILE_SIZE_LIMIT_EXCEEDED'
   | 'UNKNOWN_ERROR';
 
 export function classifyStorageError(error: any): StorageErrorCategory {
   const code = toText(error?.code || error?.Code || error?.name).toLowerCase();
   const message = toText(error?.message).toLowerCase();
   const status = Number(error?.$metadata?.httpStatusCode || error?.statusCode || error?.status || 0);
+
+  if (code === 'storage_file_size_limit_exceeded') return 'FILE_SIZE_LIMIT_EXCEEDED';
 
   if (
     status === 429
